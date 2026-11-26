@@ -1008,6 +1008,12 @@ class Agent:
         # Guard context carries configured child-secret names even before the
         # loop adds its protected tests and state allowlist.
         self.guard_context: dict[str, Any] = provider_guard_context(settings)
+        # The delegate path's worker may write exactly its two report files.
+        _state = Path(workspace).absolute() / ".subagent"
+        self.guard_context["state_allow"] = [
+            str(_state / "result.json"),
+            str(_state / "test_change_request.md"),
+        ]
         self.agent_id = agent_id
         self.approval_key = approval_key
         self.name = name

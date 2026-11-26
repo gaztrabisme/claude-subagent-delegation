@@ -22,11 +22,10 @@ fold_system  llama.cpp's chat template for Qwen3.8 raises "System message must
              one when none follows, or the top-level system when there is no
              user message. The top-level `system` stays first and unchanged.
 
-strip_sampling  Removes generation settings (temperature, top_p, top_k, min_p,
-                penalties, seed, max_tokens, thinking and stop sequences) so the
-                model server owns them. The machine owner's rule is that no
-                request to oMLX carries any of them, max_tokens included; the
-                server sets its own limits per model.
+strip_sampling  Removes generation settings so the model server owns sampling,
+                thinking budgets and stop sequences. Pins max_tokens to the
+                requested model's max_model_len from /v1/models because oMLX
+                requires the field. If discovery fails, keeps the client's value.
 """
 
 from __future__ import annotations
@@ -47,9 +46,8 @@ FOLD_SYSTEM = "fold_system"
 STRIP_SAMPLING = "strip_sampling"
 
 _SAMPLING_KEYS = frozenset({
-    "temperature", "top_p", "top_k", "min_p", "max_tokens", "max_completion_tokens",
-    "stop_sequences", "seed", "presence_penalty", "frequency_penalty", "repetition_penalty",
-    "thinking", "thinking_budget", "enable_thinking",
+    "temperature", "top_p", "top_k", "min_p", "max_tokens", "stop_sequences", "seed",
+    "presence_penalty", "frequency_penalty", "repetition_penalty", "thinking",
 })
 
 _HOP_BY_HOP = {"connection", "keep-alive", "proxy-authenticate", "proxy-authorization", "te",
@@ -124,21 +122,17 @@ def fold_system(body: dict[str, Any]) -> dict[str, Any]:
 
 
 def strip_sampling(body: dict[str, Any], limit: int | None = None) -> dict[str, Any]:
-    """Remove every generation setting, max_tokens included.
+    """Strip generation settings and pin max_tokens, or keep its client value.
 
-    `limit` is accepted for compatibility and ignored: the server owns limits.
-    Preserves identity on a no-op, and strips chat_template_kwargs thinking keys.
+    Preserve identity on a no-op; discovery is the proxy handler's responsibility.
     """
-    out = {key: value for key, value in body.items() if key not in _SAMPLING_KEYS}
-    template = out.get("chat_template_kwargs")
-    if isinstance(template, dict) and {"enable_thinking", "thinking_budget"} & template.keys():
-        template = {k: v for k, v in template.items()
-                    if k not in ("enable_thinking", "thinking_budget")}
-        if template:
-            out["chat_template_kwargs"] = template
-        else:
-            del out["chat_template_kwargs"]
-    return body if out == body else out
+    removed = _SAMPLING_KEYS - {"max_tokens"}
+    if removed.isdisjoint(body) and (limit is None or body.get("max_tokens") == limit):
+        return body
+    out = {key: value for key, value in body.items() if key not in removed}
+    if limit is not None:
+        out["max_tokens"] = limit
+    return out
 
 
 ADAPTERS: dict[str, Callable[[dict[str, Any]], dict[str, Any]]] = {

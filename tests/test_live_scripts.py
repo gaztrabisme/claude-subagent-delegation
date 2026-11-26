@@ -721,7 +721,7 @@ def test_provider_config_declares_exactly_the_one_provider(tmp_path):
     assert settings.default_provider == "omlx"
     cfg = settings.providers["omlx"]
     assert cfg.driver == "claude" and cfg.local is True
-    assert cfg.base_url == "http://127.0.0.1:8000/v1"
+    assert cfg.base_url == "http://127.0.0.1:8000"
     assert "OMLX_API_KEY" in cfg.api_key_envs
     assert (cfg.max_steps, cfg.run_timeout) == (8, 600.0)
 

@@ -267,10 +267,14 @@ def _wait(run: Any, timeout: float) -> bool:
 
 
 def _config_for(args: argparse.Namespace, provider: str, scratch: Path,
-                core: dict[str, Any]
+                core: dict[str, Any], configured: Any = ()
                 ) -> tuple[Path | None, dict[str, Any] | None]:
-    """(config path, overrides) for the run's server."""
-    if args.config is not None:
+    """(config path, overrides) for the run's server.
+
+    A provider the owner's config already defines is used as configured; the
+    built-in table is only for a provider no config names.
+    """
+    if args.config is not None or provider in configured:
         return args.config, {"core": core}
     if provider in lane_harness.KNOWN_PROVIDERS:
         return lane_harness.write_provider_config(provider, directory=scratch, core=core), None
@@ -338,7 +342,7 @@ def main(argv: list[str] | None = None) -> int:
     # because the sampler's first row lands at once on a run this size.
     core = {"workspace": str(workspace), "max_steps": 8, "rate_limit_retries": 1,
             "run_timeout": args.timeout, "sample_seconds": 5.0}
-    config, overrides = _config_for(args, provider, scratch, core)
+    config, overrides = _config_for(args, provider, scratch, core, settings.providers)
     run_settings = (lane_harness.load_settings(config, overrides)
                     if config is not None or overrides is not None else settings)
     cfg_for_proxy = run_settings.providers[provider]

@@ -310,8 +310,9 @@ KNOWN_PROVIDERS: dict[str, dict[str, Any]] = {
     },
     "omlx": {
         "driver": "claude", "vendor": "omlx", "local": True,
-        "base_url": "http://127.0.0.1:8000/v1",
-        "model": "Qwen3.6-35B-A3B-OptiQ-4bit-REAP-19B",
+        # An origin: the claude CLI appends /v1/messages itself. No model: the
+        # server's own default, or the owner's config, names it.
+        "base_url": "http://127.0.0.1:8000",
         "api_key_env": "OMLX_API_KEY",
         "health": {"kind": "omlx", "url": "http://127.0.0.1:8000/api/status",
                    "cold_load_seconds": 120},

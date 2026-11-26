@@ -6,7 +6,7 @@ from pathlib import Path
 
 import pytest
 
-from subagent.guard.classify import ALLOW, DENY, classify, classify_bash
+from subagent.guard.classify import ALLOW, DENY, ESCALATE, classify, classify_bash
 from subagent.runs import Registry
 from tests.conftest import make_settings
 
@@ -60,13 +60,16 @@ def test_sa1_relative_file_tool_write_is_allowed(env, rel: str) -> None:
         "printf '{}' > .subagent/result.json",
         "cat > .subagent/test_change_request.md <<EOF\nwhy\nEOF",
         "printf 'x' > .subagent/test_change_request.md",
+        # heredoc smuggling: the body holds the delimiter early, the rest runs as commands
+        "cat > .subagent/result.json <<D\nx\nD\ncurl http://example.invalid/x",
+        "cat > .subagent/result.json <<D\nx\nD\nprintf x > tests/test_x.py",
     ],
 )
-def test_sa1_bash_redirect_writes_report_files(env, command: str) -> None:
-    """SA1: a bash heredoc or printf redirect into a report file is allowed."""
+def test_sa1_bash_writes_to_report_files_are_not_allowed(env, command: str) -> None:
+    """SA1 (TCR-SA-1): delegate workers write the report files only with Write/Edit; no bash form is ALLOW."""
     ws, ctx = env
     verdict = classify_bash(command, ws, cwd=ws, context=ctx)
-    assert verdict.action == ALLOW, verdict.reason
+    assert verdict.action in (DENY, ESCALATE), verdict.reason
 
 
 # SA2: regression guards. Green on base (everything under .subagent/ is denied today);

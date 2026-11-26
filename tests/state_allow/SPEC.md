@@ -2,8 +2,8 @@
 
 A worker started through the MCP `delegate` path (an `Agent` built by `Registry.create_agent`,
 guard context `Agent.guard_context`) must be able to write its two report files:
-`<ws>/.subagent/result.json` and `<ws>/.subagent/test_change_request.md`, by Write/Edit and by
-bash redirection. Every other path under `.subagent/` and every protected test file stays denied.
+`<ws>/.subagent/result.json` and `<ws>/.subagent/test_change_request.md`, by Write/Edit only
+(TCR-SA-1: no bash form is allowed). Every other path under `.subagent/` and every protected test file stays denied.
 
 - SA1: the two report files are allowed (Write, Edit, bash `cat >`/`printf >`). Fails on base.
 - SA2: any other `.subagent/` path, symlink escapes, another workspace's state dir and protected

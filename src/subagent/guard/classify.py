@@ -811,11 +811,6 @@ def classify_bash(command: str, workspace: Path, cwd: Path | None = None,
         if denial is not None:
             return denial
 
-    if context and state_allow:
-        report = _state_report_write(command, cwd, state_allow)
-        if report is not None:
-            return Verdict(ALLOW, f"writes the state report file {report.name}", facts)
-
     separate_segments = len(segments) > 1 and unsupported is None and not substitution
     leaked = _sensitive_argument(argv, cwd, context)
     if leaked is None:
@@ -1608,72 +1603,27 @@ def _context_state_write(
 
 
 def _state_allow_escapes(path: Path, state_root: frozenset[Path]) -> bool:
-    """True when an allowlisted state file resolves (symlink) to somewhere else.
+    """True when an allowlisted state file is not a plain file in the real state dir.
 
-    A report file may only be written in place: `.subagent/result.json` that is a
-    link out of the state directory is never the file the worker is allowed.
+    The state dir must be a real directory (no symlink in any component of the
+    workspace-relative part), the file must not be a symlink, and an existing file
+    must not be hardlinked elsewhere (st_nlink > 1).
     """
     try:
-        real = Path(os.path.realpath(path))
         for root in state_root:
-            same_dir = real.parent == Path(os.path.realpath(root))
-            if same_dir and real.name.lower() == path.name.lower():
-                return False
+            if os.path.normpath(str(path.parent)) != os.path.normpath(str(root)):
+                continue
+            if root.is_symlink() or not root.is_dir():
+                if root.exists() or root.is_symlink():
+                    return True
+            elif Path(os.path.realpath(root)) != root.parent.resolve() / root.name:
+                return True
+            if path.is_symlink():
+                return True
+            return bool(path.exists() and path.stat().st_nlink > 1)
     except (OSError, RuntimeError):
         pass
     return True
-
-
-def _state_report_write(command: str, cwd: Path, state_allow: frozenset[Path]) -> Path | None:
-    """The allowlisted report file a plain `printf`/`echo`/`cat` redirect writes, or None.
-
-    Only these shapes are cleared: `printf|echo ARGS > FILE`, and
-    `cat > FILE <<DELIM` (or `cat <<DELIM > FILE`) with the body ending in DELIM.
-    FILE must be exactly one of `state_allow`; no substitution anywhere.
-    Anything else returns None and goes through the normal rules.
-    """
-    if SUBSTITUTION.search(command) or "\\" in command.split("\n", 1)[0]:
-        return None
-    first, _, body = command.partition("\n")
-    tokens, _error = _tokenize(first)
-    if not tokens:
-        return None
-    heredoc = None
-    if "<<" in tokens:
-        i = tokens.index("<<")
-        if i + 1 >= len(tokens):
-            return None
-        heredoc = tokens[i + 1]
-        tokens = tokens[:i] + tokens[i + 2:]
-        lines = body.rstrip("\n").split("\n")
-        if not body or lines[-1] != heredoc or _is_operator(heredoc):
-            return None
-    elif body:
-        return None
-    outs = [i for i, t in enumerate(tokens) if t in (">", ">>")]
-    if len(outs) != 1:
-        return None
-    i = outs[0]
-    target_words = tokens[i + 1:]
-    cmd = tokens[:i]
-    if len(target_words) != 1 or not cmd:
-        return None
-    if any(_is_operator(t) for t in cmd + target_words):
-        return None
-    if heredoc is not None:
-        if cmd != ["cat"]:
-            return None
-    elif cmd[0] not in ("printf", "echo"):
-        return None
-    word = target_words[0]
-    if _unresolvable(word):
-        return None
-    path = Path(os.path.normpath(str(_resolve(word, cwd))))
-    if path not in state_allow:
-        return None
-    if _state_allow_escapes(path, frozenset({path.parent})):
-        return None
-    return path
 
 
 def _context_denial(

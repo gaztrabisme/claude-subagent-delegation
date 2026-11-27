@@ -507,16 +507,20 @@ def _usage_sum(usages):
 
 
 def _cost_sum(costs):
-    """The run-end costs, summed. A flat-plan run costs None at run end (its
-    month's fee is only spread at report time), so one such run leaves the
-    recorded provider_usd null; `subagent report` and the bench then allocate
-    it (report.worker_usd) instead of treating it as zero."""
-    provider = [c.get("provider_usd") for c in costs if isinstance(c, dict)]
-    cf = [c.get("counterfactual_usd") for c in costs if isinstance(c, dict)]
+    """The run-end costs, summed. A block whose cost is not a dict (None: pricing
+    raised, or the driver returned no cost) is unknown, not $0, and so is an empty
+    list (no block, no known cost): both counterfactual_usd and provider_usd are
+    then None. A flat-plan run costs None at run end (its month's fee is only
+    spread at report time), so one such run leaves provider_usd null; `subagent
+    report` and the bench then allocate it (report.worker_usd) instead of treating
+    it as zero. When every entry is a dict with a value present, the values are
+    summed and a real 0.0 stays 0.0."""
+    if not costs or any(not isinstance(c, dict) for c in costs):
+        return {"provider_usd": None, "counterfactual_usd": None}
+    provider = [c.get("provider_usd") for c in costs]
+    cf = [c.get("counterfactual_usd") for c in costs]
     counterfactual = None if any(x is None for x in cf) else float(sum(cf))
-    provider_usd = (
-        None if not provider or any(p is None for p in provider) else float(sum(provider))
-    )
+    provider_usd = None if any(p is None for p in provider) else float(sum(provider))
     return {"provider_usd": provider_usd, "counterfactual_usd": counterfactual}
 
 

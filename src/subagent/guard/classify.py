@@ -1614,6 +1614,12 @@ def _report_name_escape(target: Path, workspace: Path, state_allow: frozenset[Pa
         return True
 
 
+def _is_state_allow_entry(target: Path, state_allow: frozenset[Path]) -> bool:
+    """True when `target` is exactly one allowlist entry (case-folded): no prefix match."""
+    folded = _folded_parts(Path(os.path.normpath(str(target))))
+    return any(folded == _folded_parts(Path(os.path.normpath(str(p)))) for p in state_allow)
+
+
 def _state_allow_escapes(path: Path, state_root: frozenset[Path]) -> bool:
     """True when an allowlisted state file is not a plain file in the real state tree.
 
@@ -2178,11 +2184,12 @@ def _classify(
             if context and _report_name_escape(target, workspace, state_allow):
                 return Verdict(
                     DENY,
-                    f"refused: a report file name reached through a link out of the workspace",
+                    "refused: a report file name reached through a link out of the workspace",
                     {"tool": name, "path": str(target)},
                 )
             if context and _under_folded(target, state_root) and (
-                not _under_folded(target, state_allow) or _state_allow_escapes(target, state_root)
+                not _is_state_allow_entry(target, state_allow)
+                or _state_allow_escapes(target, state_root)
             ):
                 return Verdict(
                     DENY,

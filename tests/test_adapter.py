@@ -126,12 +126,12 @@ def test_adapter_strip_sampling_removes_each_setting_individually(key):
     assert adapter.strip_sampling(body, 262144) == expected
 
 
-def test_adapter_strip_sampling_without_limit_preserves_client_max_tokens(sampling_body):
+def test_adapter_strip_sampling_without_limit_drops_client_max_tokens(sampling_body):
     expected = {key: value for key, value in sampling_body.items()
-                if key not in SAMPLING_SETTINGS or key == "max_tokens"}
+                if key not in SAMPLING_SETTINGS}
     assert adapter.strip_sampling(sampling_body) == expected
     body = {**CLAUDE_CODE_BODY, "max_tokens": 1024}
-    assert adapter.strip_sampling(body) is body
+    assert adapter.strip_sampling(body) == CLAUDE_CODE_BODY
     assert adapter.strip_sampling(body, 1024) is body
 
 
@@ -156,12 +156,22 @@ def test_adapter_strip_sampling_passes_non_object_bodies_through(raw):
 
 
 @pytest.mark.parametrize("path", [
-    "/v1/models", "/v1/chat/completions", "/v1/messages/count_tokens",
+    "/v1/models", "/v1/chat/completions",
     "/other/v1/messages", "/v1/messages/other",
 ])
 def test_adapter_strip_sampling_passes_other_paths_through(path, sampling_body):
     raw = json.dumps(sampling_body).encode()
     assert adapter.adapt_body("strip_sampling", path, raw) is raw
+
+
+def test_adapter_strip_sampling_strips_count_tokens_without_a_pin(sampling_body):
+    """TCR-STRIP-1: count_tokens loses every generation setting, max_tokens included: the
+    client value must not pass and nothing is pinned."""
+    raw = json.dumps(sampling_body).encode()
+    out = json.loads(adapter.adapt_body("strip_sampling", "/v1/messages/count_tokens", raw))
+    assert out == {key: value for key, value in sampling_body.items()
+                   if key not in SAMPLING_SETTINGS}
+    assert "max_tokens" not in out
 
 
 def test_adapter_sequence_folds_system_then_strips_sampling(sampling_body):
@@ -178,7 +188,10 @@ def test_adapter_sequence_preserves_fold_system_on_count_tokens(sampling_body):
     raw = json.dumps(sampling_body).encode()
     out = json.loads(adapter.adapt_body(
         "fold_system,strip_sampling", "/v1/messages/count_tokens", raw, 262144))
-    assert out == adapter.fold_system(sampling_body)
+    folded = adapter.fold_system(sampling_body)
+    assert out == {key: value for key, value in folded.items()
+                   if key not in SAMPLING_SETTINGS}
+    assert "max_tokens" not in out
 
 
 def test_adapter_sequence_applies_transforms_in_listed_order(monkeypatch):
@@ -212,6 +225,20 @@ def _post_body(url, body, *, path="/v1/messages", headers=None):
         })
         resp = conn.getresponse()
         assert resp.status == 200 and json.loads(resp.read()) == {"type": "message"}
+    finally:
+        conn.close()
+
+
+def _post_status(url, body, *, path="/v1/messages", headers=None):
+    parts = urlsplit(url)
+    conn = http.client.HTTPConnection(parts.hostname, parts.port, timeout=10)
+    try:
+        conn.request("POST", path, body=json.dumps(body), headers={
+            "content-type": "application/json", **(headers or {}),
+        })
+        resp = conn.getresponse()
+        resp.read()
+        return resp.status
     finally:
         conn.close()
 
@@ -258,16 +285,15 @@ def test_adapter_proxy_delivers_pinned_body_using_omlx_example(
     (200, {"data": None}),
     (200, {"data": [None, {"id": CLAUDE_CODE_BODY["model"], "max_model_len": 0}]}),
 ])
-def test_adapter_proxy_preserves_client_limit_when_discovery_fails(
+def test_adapter_proxy_refuses_message_when_discovery_fails(
     mock_endpoint, sampling_body, models_response, caplog,
 ):
     mock_endpoint.routes["/omlx/v1/models"] = models_response
     mock_endpoint.routes["/omlx/v1/messages"] = (200, {"type": "message"})
     url = adapter.proxy_url("strip_sampling", mock_endpoint.url("omlx"))
-    _post_body(url, sampling_body, headers={"Authorization": "Bearer local"})
-    expected = {key: value for key, value in sampling_body.items()
-                if key not in SAMPLING_SETTINGS or key == "max_tokens"}
-    assert json.loads(mock_endpoint.bodies["/omlx/v1/messages"]) == expected
+    status = _post_status(url, sampling_body, headers={"Authorization": "Bearer local"})
+    assert status == 502
+    assert mock_endpoint.hits["/omlx/v1/messages"] == 0
     assert mock_endpoint.hits["/omlx/v1/models"] == 1
     assert len(caplog.records) == 1
     assert sampling_body["model"] in caplog.text
@@ -276,7 +302,7 @@ def test_adapter_proxy_preserves_client_limit_when_discovery_fails(
 
 
 @pytest.mark.parametrize("error", [OSError, http.client.HTTPException])
-def test_adapter_proxy_forwards_message_after_discovery_transport_error(
+def test_adapter_proxy_refuses_message_after_discovery_transport_error(
     mock_endpoint, sampling_body, monkeypatch, caplog, error,
 ):
     request = http.client.HTTPConnection.request
@@ -289,10 +315,8 @@ def test_adapter_proxy_forwards_message_after_discovery_transport_error(
     monkeypatch.setattr(http.client.HTTPConnection, "request", broken_discovery)
     mock_endpoint.routes["/omlx/v1/messages"] = (200, {"type": "message"})
     url = adapter.proxy_url("strip_sampling", mock_endpoint.url("omlx"))
-    _post_body(url, sampling_body)
-    expected = {key: value for key, value in sampling_body.items()
-                if key not in SAMPLING_SETTINGS or key == "max_tokens"}
-    assert json.loads(mock_endpoint.bodies["/omlx/v1/messages"]) == expected
+    assert _post_status(url, sampling_body) == 502
+    assert mock_endpoint.hits["/omlx/v1/messages"] == 0
     assert len(caplog.records) == 1 and sampling_body["model"] in caplog.text
     assert "sensitive upstream detail" not in caplog.text
 
@@ -334,11 +358,12 @@ def test_adapter_proxy_keeps_cached_limits_after_a_failed_refresh(mock_endpoint,
     _post_body(url, sampling_body)
     assert mock_endpoint.hits[models_path] == 1
     mock_endpoint.routes[models_path] = (503, {"error": "unavailable"})
-    _post_body(url, {**sampling_body, "model": "not-listed"})
-    assert json.loads(mock_endpoint.bodies[messages_path])["max_tokens"] == 1024
+    assert _post_status(url, {**sampling_body, "model": "not-listed"}) == 502
+    assert mock_endpoint.hits[messages_path] == 1
     assert mock_endpoint.hits[models_path] == 2
     _post_body(url, sampling_body)
     assert json.loads(mock_endpoint.bodies[messages_path])["max_tokens"] == 262144
+    assert mock_endpoint.hits[messages_path] == 2
     assert mock_endpoint.hits[models_path] == 2
 
 
@@ -354,14 +379,14 @@ def test_adapter_proxy_shares_failed_discovery_between_concurrent_requests(
 
     def post():
         start.wait(timeout=5)
-        _post_body(url, sampling_body)
+        return _post_status(url, sampling_body)
 
     with ThreadPoolExecutor(max_workers=4) as pool:
         futures = [pool.submit(post) for _ in range(4)]
-        for future in futures:
-            future.result(timeout=5)
+        statuses = [future.result(timeout=5) for future in futures]
+    assert statuses == [502] * 4
     assert mock_endpoint.hits[models_path] == 1
-    assert mock_endpoint.hits["/omlx/v1/messages"] == 4
+    assert mock_endpoint.hits["/omlx/v1/messages"] == 0
 
 
 def test_adapter_proxy_cache_hit_does_not_wait_for_other_model_discovery(
@@ -383,24 +408,26 @@ def test_adapter_proxy_cache_hit_does_not_wait_for_other_model_discovery(
     mock_endpoint.routes[models_path] = (503, {"error": "unavailable"})
     mock_endpoint.on_hit[models_path] = pending_discovery
     with ThreadPoolExecutor(max_workers=2) as pool:
-        missing = pool.submit(_post_body, url, {**sampling_body, "model": "new-model"})
+        missing = pool.submit(_post_status, url, {**sampling_body, "model": "new-model"})
         try:
             assert entered.wait(timeout=5)
             pool.submit(_post_body, url, sampling_body).result(timeout=2)
         finally:
             release.set()
-        missing.result(timeout=5)
+        assert missing.result(timeout=5) == 502
     assert mock_endpoint.hits[models_path] == 2
+    assert mock_endpoint.hits["/omlx/v1/messages"] == 2
 
 
-def test_adapter_proxy_count_tokens_never_discovers_or_strips_sampling(
+def test_adapter_proxy_count_tokens_never_discovers_but_strips_sampling(
     mock_endpoint, sampling_body,
 ):
     path = "/omlx/v1/messages/count_tokens"
     mock_endpoint.routes[path] = (200, {"type": "message"})
     url = adapter.proxy_url("strip_sampling", mock_endpoint.url("omlx"))
     _post_body(url, sampling_body, path="/v1/messages/count_tokens")
-    assert json.loads(mock_endpoint.bodies[path]) == sampling_body
+    assert json.loads(mock_endpoint.bodies[path]) == {
+        key: value for key, value in sampling_body.items() if key not in SAMPLING_SETTINGS}
     assert mock_endpoint.hits["/omlx/v1/models"] == 0
 
 

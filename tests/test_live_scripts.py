@@ -303,16 +303,24 @@ def test_smoke_passes_and_names_openai_proxy_route():
 
 
 def test_smoke_omlx_fails_only_for_listed_sampling_fields():
-    allowed_sampling = {
+    # S157: the only generation field allowed is max_tokens pinned to max_model_len.
+    pinned = {"max_tokens": 4096}
+    out = smoke.evaluate("omlx", _run(), _trace(), METRICS, "ok", SSH,
+                         [{"method": "POST", "path": "/v1/chat/completions",
+                           "sampling": pinned}], max_model_len=4096)
+    assert out.exit_code == smoke.EXIT_PASS, out.checks
+
+    former_allowed = {
         "typical_p": 0.8, "repeat_penalty": 1.1, "reasoning": "high",
         "reasoning_effort": "high", "thinking": {"type": "enabled"},
         "reasoning_budget": 1000, "enable_thinking": True, "preserve_thinking": True,
         "chat_template_kwargs": {"preserve_thinking": True},
     }
-    proxy = [{"method": "POST", "path": "/v1/chat/completions",
-              "sampling": allowed_sampling}]
-    out = smoke.evaluate("omlx", _run(), _trace(), METRICS, "ok", SSH, proxy)
-    assert out.exit_code == smoke.EXIT_PASS, out.checks
+    for name, value in former_allowed.items():
+        out = smoke.evaluate("omlx", _run(), _trace(), METRICS, "ok", SSH,
+                             [{"method": "POST", "path": "/v1/chat/completions",
+                               "sampling": {**pinned, name: value}}], max_model_len=4096)
+        assert out.exit_code == smoke.EXIT_FAIL, (name, out.checks)
 
     forbidden_sampling = {name: True for name in smoke.FORBIDDEN_SAMPLING_FIELDS
                           if name != "chat_template_kwargs.enable_thinking"}

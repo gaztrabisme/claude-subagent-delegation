@@ -24,7 +24,10 @@ DEFAULT_REPOS = REPO_ROOT / "wiki" / "status" / "t12-repos.json"
 REGISTERS = "wiki/status/registers.md"
 DECISIONS = "wiki/decisions.md"
 METHOD_PREFIX = "## Method:"
-owner_RE = re.compile(r"the owner, \d{4}-\d\d-\d\d.*[\"“]")
+owner_RE = re.compile(
+    r"the owner, \d{4}-\d\d-\d\d.*[\"“”]"
+    r"|\(the owner and [^,()]+, \d{4}-\d\d-\d\d\)"
+    r"|the owner:(?:\*\*)?.*[\"“”]")
 NO_READING = "no reading: no outside project listed"
 DECISION_RE = re.compile(r"^## (S\d+)(?!\d)")
 HUNK_RE = re.compile(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,\d+)? @@")

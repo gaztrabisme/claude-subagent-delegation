@@ -1079,7 +1079,8 @@ def _parallel_work(
         else:
             status = "done" if statuses == {"done"} else "partial"
         credits = [r["worker_credits"] for r in results if "worker_credits" in r]
-        credits_total = None if _credits_invalid(results) else _credits_total(credits)
+        credits_unknown = _credits_invalid(results)
+        credits_total = None if credits_unknown else _credits_total(credits)
         result = {
             "status": status,
             "tasks": results,
@@ -1088,6 +1089,7 @@ def _parallel_work(
             "checkpoint": cp["id"],
             "log": str(log.relative_to(root)),
             "worker_credits": credits_total,
+            "worker_credits_invalid": True if credits_unknown else None,
             "violations": ([{"file": "(test run)", "change": count_problem}]
                            if count_problem else None),
             "live_view_error": live_view_error,
@@ -1097,8 +1099,10 @@ def _parallel_work(
                 default=None,
             ),
         }
-        credits_sum = _credits_total(credits)
-        total = f" · AI credits {credits_sum:.2f}" if credits_sum is not None else ""
+        if credits_unknown:
+            total = " · AI credits unknown"
+        else:
+            total = f" · AI credits {credits_total:.2f}" if credits_total is not None else ""
         sink.write(
             f"{END_MARKER}: {status} · {result['seconds']}s · {len(applied)} files applied{total}"
         )
@@ -1485,6 +1489,8 @@ def _round_brief(number, result):
         "checkpoint": result.get("checkpoint"),
         "provider_error": result.get("provider_error"),
     }
+    if result.get("worker_credits_invalid"):
+        brief["credits_invalid"] = True
     return {k: v for k, v in brief.items() if v is not None}
 
 
@@ -1535,7 +1541,7 @@ Claude only
         if goal is not None:
             hand_back["uat"] = pending_uat(goal)
         credits = [c for c in extras["credits"] if c is not None]
-        hand_back.update({"worker_credits": (None if extras["credits_invalid"]
+        hand_back.update({"worker_credits": (None if extras.get("credits_invalid")
                                              else _credits_total(credits)),
                           "live_view_error": live_view_error})
         _write_delegation(server, _delegation_record(
@@ -1640,7 +1646,7 @@ Claude only
         r.get("worker_credits") for r in rounds + reviews if r.get("worker_credits") is not None
     ]
     credits += [c for c in extras["credits"] if c is not None]
-    credits_unknown = extras["credits_invalid"] or _credits_invalid(rounds + reviews)
+    credits_unknown = extras.get("credits_invalid") or _credits_invalid(rounds + reviews)
     summary = last.get("summary") or "; ".join(
         f"{t['name']}: {t.get('summary', '')}" for t in last.get("tasks", [])
     )

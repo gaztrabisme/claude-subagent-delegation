@@ -183,17 +183,19 @@ def test_final_in_one_delegation_non_final_in_another(tmp_path, capsys):
         deleg("d2", [("b2", None), ("b1", None)], vpass=True, ts=1789700500.0),
     ]
     b = passed_ids(tmp_path, runs, delegs, capsys)
-    assert b["verified_passed"] == 1  # b1 is final in the verified d2; b2 never lifts
+    # S132 rule 5: b1 fails in d1 (run verdict), is lifted in d2 -> passed after retry, not verified
+    assert b["verified_passed"] == 0 and b["passed_after_retry"] == 1  # b2 never lifts
 
 
-def test_final_in_verified_delegation_wins_over_non_final_in_unverified(tmp_path, capsys):
+def test_final_in_verified_delegation_does_not_win_over_non_final_in_unverified(tmp_path, capsys):
     runs = [run_rec("b1", False), run_rec("b2", False)]
     delegs = [
         deleg("d1", [("b1", None), ("b2", None)], vpass=True, ts=1789700400.0),
         deleg("d2", [("b2", None), ("b1", None)], vpass=False, ts=1789700500.0),
     ]
     b = passed_ids(tmp_path, runs, delegs, capsys)
-    assert b["verified_passed"] == 1  # b2 final in verified d1; b1 final only in unverified d2
+    # S132 rule 5: b2 is lifted in d1 but fails as non-final in d2 -> every entry must pass
+    assert b["verified_passed"] == 0 and b["passed_after_retry"] == 0
 
 
 def test_non_final_in_verified_and_final_in_unverified_is_not_lifted(tmp_path, capsys):
@@ -204,7 +206,8 @@ def test_non_final_in_verified_and_final_in_unverified_is_not_lifted(tmp_path, c
         deleg("d3", [("b1", None), ("b2", None)], vpass=True, ts=1789700600.0),
     ]
     b = passed_ids(tmp_path, runs, delegs, capsys)
-    assert b["verified_passed"] == 1  # b2 lifted via d2/d3; b1 only non-final in d3
+    # S132 rule 5: b2 fails in d1, is lifted via d2/d3 -> passed after retry; b1 never lifts
+    assert b["verified_passed"] == 0 and b["passed_after_retry"] == 1
 
 
 def test_by_provider_and_pass_rate_follow(tmp_path, capsys):
@@ -235,7 +238,9 @@ def test_text_line_follows_new_count(tmp_path, capsys):
 def test_builder_keys_unchanged_and_no_new_keys(tmp_path, capsys):
     rr = roles(tmp_path, [run_rec("b1", False), deleg("d1", [("b1", None)])], capsys)
     assert list(rr) == ["builder", "review", "setup", "unclassified"]
-    assert list(rr["builder"]) == ["runs", "verified_passed", "pass_rate", "by_provider"]
+    assert list(rr["builder"]) == ["runs", "verified_passed", "pass_rate", "by_provider",
+                                   "never_worked", "unresolved", "pass_rate_resolved",
+                                   "passed_after_retry"]
     assert list(rr["builder"]["by_provider"]["glm"]) == ["runs", "verified_passed"]
     assert list(rr["review"]) == ["runs", "verified_passed"]
     assert list(rr["setup"]) == ["runs"] and list(rr["unclassified"]) == ["runs"]

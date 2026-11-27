@@ -134,14 +134,15 @@ def test_c_run_flag_must_be_exactly_true(tmp_path: Path, capsys) -> None:
     assert one(tmp_path, None, "true", capsys) == 0
 
 
-def test_first_round_entry_wins_across_delegations(tmp_path: Path, capsys) -> None:
+def test_every_round_entry_must_pass_across_delegations(tmp_path: Path, capsys) -> None:
     fail = {"passed": False}
     recs = [run_rec("b1", True), run_rec("b2", False),
             deleg("d1", [("b1", fail), ("b2", dict(REAL))], ts=1789700400.0),
             deleg("d2", [("b1", dict(REAL)), ("b2", fail)], ts=1789700500.0)]
     b = roles(tmp_path, recs, capsys)["builder"]
     assert b["runs"] == 2
-    assert b["verified_passed"] == 1  # b1 fails (first), b2 passes (first)
+    # S132 rule 5: b1 fails then passes -> passed after retry; b2 passes then fails -> fails
+    assert b["verified_passed"] == 0 and b["passed_after_retry"] == 1
 
 
 def test_first_round_entry_fail_then_pass(tmp_path: Path, capsys) -> None:
@@ -155,7 +156,9 @@ def test_first_round_entry_pass_then_fail(tmp_path: Path, capsys) -> None:
     recs = [run_rec("b1", False),
             deleg("d1", [("b1", dict(REAL))], ts=1789700400.0),
             deleg("d2", [("b1", {"passed": False})], ts=1789700500.0)]
-    assert roles(tmp_path, recs, capsys)["builder"]["verified_passed"] == 1
+    b = roles(tmp_path, recs, capsys)["builder"]
+    # S132 rule 5: a later failing entry fails the run; pass-then-fail is not a retry
+    assert b["verified_passed"] == 0 and b["passed_after_retry"] == 0
 
 
 def test_by_provider_and_pass_rate_mix(tmp_path: Path, capsys) -> None:

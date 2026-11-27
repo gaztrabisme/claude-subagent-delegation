@@ -38,14 +38,14 @@ input = 8.00
 output = 40.00
 cache_read_multiplier = 0.025   # overrides cache_multipliers.cache_read
 
-# claude-api skill "Current Models" table (cached 2026-11-27): Opus 5.5 $4.00 input, $20.00 output
+# claude-api skill "Current Models" table (cached 2026-11-03): Opus 5.5 $4.00 input, $20.00 output
 # per MTok, cache reads $0.20; shared/prompt-caching.md "Economics": cache reads 0.05x on Opus 5.5.
 [models.claude-opus-5-5]
 input = 4.00
 output = 20.00
 cache_read_multiplier = 0.05   # overrides cache_multipliers.cache_read
 
-# claude-api skill "Current Models" table (cached 2026-11-27): Sonnet 5.5 $2.00 input, $10.00 output
+# claude-api skill "Current Models" table (cached 2026-11-03): Sonnet 5.5 $2.00 input, $10.00 output
 # per MTok, cache reads $0.10; shared/prompt-caching.md "Economics": cache reads 0.05x on Sonnet 5.5.
 [models.claude-sonnet-5-5]
 input = 2.00

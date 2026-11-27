@@ -26,15 +26,29 @@ DECISIONS = "wiki/decisions.md"
 METHOD_PREFIX = "## Method:"
 owner_RE = re.compile(
     r"the owner, \d{4}-\d\d-\d\d.*[\"“”]"
-    r"|\(the owner and [^,()]+, \d{4}-\d\d-\d\d\)"
-    r"|the owner:(?:\*\*)?.*[\"“”]")
+    r"|\(the owner and [^,()]+, \d{4}-\d\d-\d\d\)")
+owner_FORM3_RE = re.compile(r"the owner:(?:\*\*)?(?=.*[\"“”])")
+QUESTION_WORD_RE = re.compile(r"(?<![A-Za-z])(?:on|for|to|asks?|asked)$", re.IGNORECASE)
 NO_READING = "no reading: no outside project listed"
-DECISION_RE = re.compile(r"^## (S\d+)(?!\d)")
+DECISION_RE = re.compile(r"^## (S\d+[a-z]*)(?![0-9A-Za-z])")
 HUNK_RE = re.compile(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,\d+)? @@")
 
 
 class InputError(Exception):
     """Invalid or unreadable input: exit 2."""
+
+
+def _owner_ruling(line: str) -> bool:
+    """True when the line carries an owner ruling form (form 3 refuses a question context)."""
+    if owner_RE.search(line):
+        return True
+    for m in owner_FORM3_RE.finditer(line):
+        before = line[:m.start()].rstrip(" ")
+        while before.endswith("**"):
+            before = before[:-2].rstrip(" ")
+        if not QUESTION_WORD_RE.search(before):
+            return True
+    return False
 
 
 def _parse_ts(raw: Any) -> dt.datetime | None:
@@ -316,10 +330,11 @@ def _added_lines(diff: str) -> list[tuple[str, int | None, str]]:
     return out
 
 
-def _owner_questions(repos: list[Repo], start: dt.datetime, end: dt.datetime) -> dict[str, int]:
+def _owner_questions(repos: list[Repo], start: dt.datetime, end: dt.datetime,
+                     sections: list[str] | None = None) -> dict[str, int]:
     rows_added = answers = 0
     for repo in repos:
-        for c in repo.commits(start, end, "--no-merges"):
+        for c in reversed(repo.commits(start, end, "--no-merges")):  # oldest first
             sha = c["sha"]
             paths = repo.changed_paths(sha)
             if REGISTERS in paths:
@@ -348,8 +363,10 @@ def _owner_questions(repos: list[Repo], start: dt.datetime, end: dt.datetime) ->
                     m = DECISION_RE.match(text)
                     if m is None or m.group(1) in old_ids or not num or num > len(lines):
                         continue
-                    if any(owner_RE.search(ln) for ln in _section(lines, num - 1)):
+                    if any(_owner_ruling(ln) for ln in _section(lines, num - 1)):
                         answers += 1
+                        if sections is not None:
+                            sections.append(m.group(1))
     return {"waiting_rows_added": rows_added, "owner_answers": answers,
             "total": rows_added + answers}
 
@@ -404,7 +421,8 @@ def _tripwire(threshold: float, cur: float | None, prev: float | None,
             "cut_list": cut, "reason": reason}
 
 
-def build_report(args: argparse.Namespace) -> dict[str, Any]:
+def build_report(args: argparse.Namespace,
+                 sections: list[str] | None = None) -> dict[str, Any]:
     end = _parse_ts(args.now) if args.now else dt.datetime.now(dt.UTC)
     if end is None:
         raise InputError(f"invalid --now: {args.now}")
@@ -470,7 +488,7 @@ def build_report(args: argparse.Namespace) -> dict[str, Any]:
                       "machinery_share": m_share, "outside_share": o_share},
         "rulebook": rulebook,
         "coordination": coordination,
-        "owner_questions": _owner_questions(repos, start, end),
+        "owner_questions": _owner_questions(repos, start, end, sections),
         "tripwire": _tripwire(float(args.threshold), m_share, prev_share, repos, cur_commits,
                               records_only, book, texts,
                               reading_reason, unreadable),
@@ -487,9 +505,12 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--meter", help="coord_meter.py JSON report")
     ap.add_argument("--threshold", type=float, default=80, help="machinery share trip level")
     ap.add_argument("--out", help="also write the JSON here")
+    ap.add_argument("--owner-sections-out",
+                    help="write the JSON list of S ids counted in owner_answers here")
     args = ap.parse_args(argv)
+    sections: list[str] = []
     try:
-        report = build_report(args)
+        report = build_report(args, sections)
     except InputError as exc:
         print(f"overhead_meter: {exc}", file=sys.stderr)
         return 2
@@ -499,6 +520,14 @@ def main(argv: list[str] | None = None) -> int:
             Path(args.out).write_text(text, encoding="utf-8")
         except OSError as exc:
             print(f"overhead_meter: cannot write {args.out}: {exc}", file=sys.stderr)
+            return 2
+    if args.owner_sections_out:
+        try:
+            Path(args.owner_sections_out).write_text(
+                json.dumps(sections, ensure_ascii=False) + "\n", encoding="utf-8")
+        except OSError as exc:
+            print(f"overhead_meter: cannot write {args.owner_sections_out}: {exc}",
+                  file=sys.stderr)
             return 2
     sys.stdout.write(text)
     return 0

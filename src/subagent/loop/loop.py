@@ -516,17 +516,22 @@ def _cost_sum(costs):
     report` and the bench then allocate it (report.worker_usd) instead of treating
     it as zero. When every entry is a dict with a value present, the values are
     summed and a real 0.0 stays 0.0. A value that is not a finite int/float (a bool,
-    a str, a container, NaN, an infinity) makes that field's sum None and never raises."""
+    a str, a container, NaN, an infinity, an int too large for a float) makes that field's
+    sum None, and so does a sum that overflows to infinity; it never raises."""
     if not costs or any(not isinstance(c, dict) for c in costs):
         return {"provider_usd": None, "counterfactual_usd": None}
     def total(key):
         values = [c.get(key) for c in costs]
-        if any(
-            isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(v)
-            for v in values
-        ):
+        if any(isinstance(v, bool) or not isinstance(v, (int, float)) for v in values):
             return None
-        return float(sum(values))
+        try:
+            floats = [float(v) for v in values]
+        except OverflowError:
+            return None
+        if not all(math.isfinite(v) for v in floats):
+            return None
+        result = sum(floats)
+        return result if math.isfinite(result) else None
 
     counterfactual = total("counterfactual_usd")
     provider_usd = total("provider_usd")

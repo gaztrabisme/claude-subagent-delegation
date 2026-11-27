@@ -1,4 +1,4 @@
-"""P3b spec: anchored form 3, heading-only form 2, section listing, 19 historical rulings (tests/p3b_owner/SPEC.md)."""
+"""P3b spec: form 3 question-context refusal, form 2 unchanged, section listing, 19 historical rulings (tests/p3b_owner/SPEC.md)."""
 
 from __future__ import annotations
 
@@ -29,7 +29,7 @@ def section(body: str, heading: str = "## S90 neutral heading") -> str:
     return f"# Decisions\n\n{heading}\n\n{body}\n"
 
 
-# ---- item 1: form 3 anchored -------------------------------------------------------------------
+# ---- item 1: form 3 refuses a question context -------------------------------------------------------------------
 
 ANCHORED_POSITIVE = [
     ("line-start-plain", 'the owner: "Keep DS."'),
@@ -49,11 +49,15 @@ ANCHORED_POSITIVE = [
     ("after-open-paren-bold-wrapper", '**1. Public repo (the owner: "Keep public").**'),
     ("after-open-paren-bold-the owner", 'Public repo (**the owner:** "Keep public").'),
     ("after-open-paren-curly", "Public repo (the owner: “Keep public”)."),
+    ("after-sentence-s70-form", 'S47 layer 3 (event hooks) needs a one-week trial before it goes global. the owner: "Keep the trial. And'),
+    ("after-sentence-plain", 'The owner said the owner: "keep it"'),
+    ("after-sentence-bold", 'The owner said **the owner:** "keep it"'),
+    ("after-other-word", 'Decided by the owner: "keep it"'),
 ]
 
 
 @pytest.mark.parametrize("name,line", ANCHORED_POSITIVE, ids=[p[0] for p in ANCHORED_POSITIVE])
-def test_anchored_form3_in_body_counts(tmp_path, name, line):
+def test_form3_in_non_question_position_in_body_counts(tmp_path, name, line):
     assert count(tmp_path, section(f"Context.\n\n{line}\n\nMore.")) == 1
 
 
@@ -63,11 +67,14 @@ HEADING_POSITIVE = [
     ("heading-after-paren-curly", "## S90 title (the owner: “Run them”)"),
     ("heading-after-paren-bold", '## S90 title (**the owner:** "Run them")'),
     ("heading-after-paren-mid", '## S90 title (the owner: "Run them") and more'),
+    ("heading-after-title-plain", '## S90 title the owner: "Keep DS."'),
+    ("heading-after-title-bold", '## S90 title **the owner:** "Keep DS."'),
+    ("heading-after-title-curly", "## S90 title the owner: “Keep DS.”"),
 ]
 
 
 @pytest.mark.parametrize("name,heading", HEADING_POSITIVE, ids=[p[0] for p in HEADING_POSITIVE])
-def test_anchored_form3_inside_heading_counts(tmp_path, name, heading):
+def test_form3_inside_heading_counts(tmp_path, name, heading):
     assert count(tmp_path, section("plain body", heading=heading)) == 1
 
 
@@ -76,33 +83,32 @@ UNANCHORED_NEGATIVE = [
     ("for-the owner-bold", '**For the owner:** "x"'),
     ("question-for-the owner", 'Question for the owner: "keep?"'),
     ("ask-the owner", 'Ask the owner: is "x" ok'),
-    ("word-before-plain", 'The owner said the owner: "keep it"'),
-    ("word-before-bold", 'The owner said **the owner:** "keep it"'),
-    ("sentence-then-the owner", 'S47 layer 3 needs a trial before it goes global. the owner: "Keep the trial."'),
-    ("after-comma", 'Decided, the owner: "keep it"'),
-    ("after-colon", 'Note: the owner: "keep it"'),
+    ("asks-the owner", 'The tool asks the owner: is "x" ok'),
+    ("asked-the owner", 'We asked the owner: is "x" ok'),
+    ("to-the owner", 'Passed to the owner: "x"'),
+    ("on-the owner-lower", 'waiting on the owner: "x"'),
+    ("on-the owner-bold", 'Waiting on **the owner:** "x"'),
+    ("for-the owner-upper", 'FOR the owner: "x"'),
     ("after-list-marker-and-word", '- Waiting on the owner: "x"'),
     ("after-numbered-and-word", '1. Question for the owner: "keep?"'),
-    ("after-close-quote", '"a" the owner: "b"'),
     ("no-quote-after-anchored", "the owner: keep it as it is."),
     ("no-quote-after-anchored-bold", "**the owner:** keep it as it is."),
     ("no-quote-after-paren", "Public repo (the owner: keep it)."),
-    ("quote-only-before-anchored", '"quoted" then the owner: and no quote after'),
+    ("quote-only-before", '"quoted" then the owner: and no quote after'),
 ]
 
 
 @pytest.mark.parametrize("name,line", UNANCHORED_NEGATIVE, ids=[n[0] for n in UNANCHORED_NEGATIVE])
-def test_unanchored_or_quoteless_form3_does_not_count(tmp_path, name, line):
+def test_question_context_or_quoteless_form3_does_not_count(tmp_path, name, line):
     assert count(tmp_path, section(f"Context.\n\n{line}\n")) == 0
 
 
 @pytest.mark.parametrize("line", [
-    '## S90 title the owner: "Keep DS."',
-    '## S90 title **the owner:** "Keep DS."',
     '## S90 Waiting on the owner: "x"',
     '## S90 Question for the owner: "keep?"',
+    '## S90 For the owner: "x"',
 ])
-def test_unanchored_form3_in_heading_does_not_count(tmp_path, line):
+def test_question_context_form3_in_heading_does_not_count(tmp_path, line):
     assert count(tmp_path, section("plain body", heading=line)) == 0
 
 
@@ -114,7 +120,7 @@ def test_form1_is_unchanged_anywhere_on_the_line(tmp_path):
     assert count(tmp_path, section('Waiting. Then the owner, 2026-11-26 answered "go ahead".')) == 1
 
 
-def test_unanchored_line_does_not_hide_a_later_anchored_one(tmp_path):
+def test_question_line_does_not_hide_a_later_ruling_line(tmp_path):
     body = 'Ask the owner: is "x" ok\n\n**the owner:** "yes"\n'
     assert count(tmp_path, section(body)) == 1
 
@@ -136,17 +142,20 @@ def test_form2_on_heading_counts(tmp_path, heading):
     "- see S90 (the owner and manager, 2026-11-26)",
     "(the owner and M-G, 2026-11-27)",
 ])
-def test_form2_in_body_prose_does_not_count(tmp_path, line):
-    assert count(tmp_path, section(f"Context.\n\n{line}\n\nMore.")) == 0
+def test_form2_in_body_prose_still_counts_as_in_p3(tmp_path, line):
+    assert count(tmp_path, section(f"Context.\n\n{line}\n\nMore.")) == 1
 
 
-def test_form2_body_citation_in_a_section_without_a_ruling_heading_does_not_count(tmp_path):
+def test_form2_body_citation_counts_and_is_listed(tmp_path):
     text = (
         "# D\n\n## S95 neutral (M-D, 2026-11-26)\n\n"
         "Follows S90 (the owner and coordinator, 2026-11-26).\n\n"
         '## S96 ruled (the owner and coordinator, 2026-11-26)\n\nplain\n'
     )
-    assert count(tmp_path, text) == 1
+    target = tmp_path / "sections.json"
+    d = out(tmp_path, "--owner-sections-out", str(target), repos=_repo_file(tmp_path, text))
+    assert d["owner_questions"]["owner_answers"] == 2
+    assert json.loads(target.read_text(encoding="utf-8")) == ["S95", "S96"]
 
 
 def test_form2_heading_in_section_not_added_in_window_does_not_count(tmp_path):
@@ -163,17 +172,17 @@ LISTING_TEXT = (
     "## S94 none\n\nno ruling here. the owner may reopen it. Waiting on the owner.\n\n"
     "## S95 heading ruling (the owner and coordinator, 2026-11-26)\n\nbody\n\n"
     "## S96 body form2 only\n\nsee (the owner and coordinator, 2026-11-26)\n\n"
-    '## S97 unanchored\n\nAsk the owner: is "x" ok\n\n'
+    '## S97 question context\n\nAsk the owner: is "x" ok\n\n'
     '## S98 form1\n\nthe owner, 2026-11-27 said "ok"\n'
 )
-LISTING_EXPECTED = ["S93", "S95", "S98"]
+LISTING_EXPECTED = ["S93", "S95", "S96", "S98"]
 
 
 def test_flag_writes_exactly_the_counted_ids_in_order(tmp_path):
     rf = _repo_file(tmp_path, LISTING_TEXT)
     target = tmp_path / "sections.json"
     d = out(tmp_path, "--owner-sections-out", str(target), repos=rf)
-    assert d["owner_questions"]["owner_answers"] == 3
+    assert d["owner_questions"]["owner_answers"] == 4
     assert json.loads(target.read_text(encoding="utf-8")) == LISTING_EXPECTED
 
 
@@ -240,8 +249,7 @@ def test_stdout_is_identical_with_and_without_the_flag(tmp_path):
 
 
 # Ruling lines copied verbatim from wiki/decisions.md: for each of the 19 sections P3's reviewers found,
-# its heading line and every line the P3 pattern matched. (S70's ruling is a mid-line "the owner:" after a
-# sentence; under the anchored form 3 it no longer matches. See the test below; it is reported, not dropped.)
+# its heading line and every line the P3 pattern matched. (S70 is a mid-line "the owner:" after a sentence.)
 REAL_RULINGS = {
     'S43': ('## S43 — Improvement becomes a third standing function; playbook pilot approved (the owner, 2026-11-25)', [
         'the owner: "Yes" to adding Improvement to Weave\'s mandatory functions (beside Quality Assurance and Resource',
@@ -354,7 +362,7 @@ def test_historical_fixture_has_the_19_sections():
 
 @pytest.mark.parametrize("sid", HISTORICAL)
 def test_each_historical_section_still_matches(tmp_path, sid):
-    assert count(tmp_path, build([sid])) == 1, f"{sid} no longer counts under the anchored forms"
+    assert count(tmp_path, build([sid])) == 1, f"{sid} no longer counts"
 
 
 def test_all_19_historical_sections_count_nineteen_and_list_in_order(tmp_path):

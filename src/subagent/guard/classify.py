@@ -1615,9 +1615,9 @@ def _report_name_escape(target: Path, workspace: Path, state_allow: frozenset[Pa
 
 
 def _is_state_allow_entry(target: Path, state_allow: frozenset[Path]) -> bool:
-    """True when `target` is exactly one allowlist entry (case-folded): no prefix match."""
-    folded = _folded_parts(Path(os.path.normpath(str(target))))
-    return any(folded == _folded_parts(Path(os.path.normpath(str(p)))) for p in state_allow)
+    """True when `target` is exactly one allowlist entry, case-sensitively: no prefix match."""
+    parts = Path(os.path.normpath(str(target))).parts
+    return any(parts == Path(os.path.normpath(str(p))).parts for p in state_allow)
 
 
 def _state_allow_escapes(path: Path, state_root: frozenset[Path]) -> bool:

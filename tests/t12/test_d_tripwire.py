@@ -59,15 +59,17 @@ def test_only_previous_above_is_not_tripped(tmp_path):
     assert t["tripped"] is False
 
 
-def test_null_previous_is_not_tripped(tmp_path):
+def test_null_previous_gives_no_reading(tmp_path):
     t = tw(tmp_path, rf=scenario(tmp_path, (9, 1), (0, 0)))
     assert t["previous"] is None and t["current"] == 90.0
-    assert t["tripped"] is False and t["cut_list"] == []
+    assert t["tripped"] is None and t["cut_list"] == []
+    assert isinstance(t["reason"], str) and "previous" in t["reason"]
 
 
-def test_null_current_is_not_tripped(tmp_path):
+def test_null_current_gives_no_reading(tmp_path):
     t = tw(tmp_path, rf=scenario(tmp_path, (0, 0), (9, 1)))
-    assert t["current"] is None and t["tripped"] is False
+    assert t["current"] is None and t["tripped"] is None and t["cut_list"] == []
+    assert isinstance(t["reason"], str) and "current" in t["reason"]
 
 
 def test_threshold_option(tmp_path):

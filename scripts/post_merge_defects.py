@@ -10,6 +10,7 @@ from __future__ import annotations
 import argparse
 import datetime as dt
 import json
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -58,14 +59,22 @@ def _cells(line: str) -> list[str]:
     return [c.strip() for c in text.split("|")]
 
 
+def _trailers(_repo: Path, body: str) -> tuple[list[str], list[str]]:
+    """Fixes-pkg and Defect-id values from every paragraph of a commit message."""
+    pkgs: list[str] = []
+    ids: list[str] = []
+    for line in body.splitlines():
+        m = re.fullmatch(r"\s*(Fixes-pkg|Defect-id)\s*:\s*(\S.*?)\s*", line, re.IGNORECASE)
+        if not m:
+            continue
+        (pkgs if m.group(1).lower() == "fixes-pkg" else ids).append(m.group(2))
+    return pkgs, ids
+
+
 def read_commits(
     repo: Path, base: str, since: dt.date | None, until: dt.date | None,
 ) -> dict[str, set[str]]:
-    fmt = (
-        f"{REC}%H{SEP}%h{SEP}%at{SEP}"
-        f"%(trailers:key=Fixes-pkg,valueonly){SEP}"
-        f"%(trailers:key=Defect-id,valueonly)"
-    )
+    fmt = f"{REC}%H{SEP}%h{SEP}%at{SEP}%B"
     rc, out = _git(repo, "log", f"--format={fmt}", "--end-of-options", base)
     if rc != 0:
         raise InputError(f"git log failed for base {base!r}")
@@ -73,11 +82,11 @@ def read_commits(
     for rec in out.split(REC):
         if not rec.strip():
             continue
-        parts = rec.split(SEP)
-        if len(parts) < 5:
+        parts = rec.split(SEP, 3)
+        if len(parts) < 4:
             continue
-        sha, _short, epoch, pkgs_raw, ids_raw = parts[0], parts[1], parts[2], parts[3], parts[4]
-        pkgs = [p.strip() for p in pkgs_raw.split("\n") if p.strip()]
+        sha, _short, epoch, body = parts
+        pkgs, ids = _trailers(repo, body)
         if not pkgs:
             continue
         try:
@@ -86,13 +95,11 @@ def read_commits(
             continue
         if not _in_window(day, since, until):
             continue
-        ids = [i.strip() for i in ids_raw.split("\n") if i.strip()]
-        if ids:
-            did = ids[0]
-        else:
+        if not ids:
             rc2, short = _git(repo, "rev-parse", "--short=7", sha)
-            did = f"commit:{short.strip()}"
-        defects.setdefault(did, set()).update(pkgs)
+            ids = [f"commit:{short.strip()}"]
+        for did in ids:
+            defects.setdefault(did, set()).update(pkgs)
     return defects
 
 
@@ -135,6 +142,8 @@ def read_register(
             continue
         if not _in_window(day, since, until):
             continue
+        if rid in rows:
+            warnings.append(f"register id {rid} appears more than once")
         rows.setdefault(rid, pkg)
     return rows
 
@@ -177,10 +186,10 @@ def build(args: argparse.Namespace) -> dict[str, Any]:
         "packages": {
             p: {"defects": len(ids), "ids": sorted(ids)} for p, ids in sorted(packages.items())
         },
-        "total": len(only_commits) + len(only_register) + len(both),
-        "from_commits": len(only_commits),
-        "from_register": len(only_register),
-        "both": len(both),
+        "total": len({d for _, d in only_commits | only_register | both}),
+        "from_commits": len({d for _, d in only_commits}),
+        "from_register": len({d for _, d in only_register}),
+        "both": len({d for _, d in both}),
         "warnings": warnings,
     }
 

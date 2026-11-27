@@ -298,41 +298,96 @@ def test_unresolved_per_run_not_per_entry(tmp_path, capsys):
     assert b["runs"] == 1 and b["unresolved"] == 1
 
 
-# ---- rule 5: final entry -------------------------------------------------------------
+# ---- rule 5: every entry must pass ---------------------------------------------------
 
-def test_fail_then_pass_is_judged_by_final_entry(tmp_path, capsys):
-    recs = [run_rec("b1", False),
-            deleg("d1", [entry("b1", FAIL)], ts=1789700400.0),
+def _retry(b: dict, provider: str) -> int:
+    return b["by_provider"].get(provider, {}).get("passed_after_retry", 0)
+
+
+def test_pass_in_every_entry_is_a_verified_pass(tmp_path, capsys):
+    recs = [run_rec("b1", True),
+            deleg("d1", [entry("b1", PASS), entry("b1", PASS)], ts=1789700400.0),
             deleg("d2", [entry("b1", PASS)], ts=1789700500.0)]
     b = builder(tmp_path, recs, capsys)
     assert b["runs"] == 1 and b["verified_passed"] == 1
+    assert b["passed_after_retry"] == 0 and _retry(b, "glm") == 0
 
 
-def test_pass_then_fail_is_judged_by_final_entry(tmp_path, capsys):
-    recs = [run_rec("b1", True),
-            deleg("d1", [entry("b1", PASS)], ts=1789700400.0),
-            deleg("d2", [entry("b1", FAIL)], ts=1789700500.0)]
-    b = builder(tmp_path, recs, capsys)
+@pytest.mark.parametrize("split", ["across_delegations", "within_delegation"])
+def test_fail_then_pass_is_not_verified_and_counts_as_retry(tmp_path, capsys, split):
+    if split == "across_delegations":
+        deleges = [deleg("d1", [entry("b1", FAIL)], ts=1789700400.0),
+                   deleg("d2", [entry("b1", PASS)], ts=1789700500.0)]
+    else:
+        deleges = [deleg("d1", [entry("b1", FAIL), entry("b1", PASS)])]
+    b = builder(tmp_path, [run_rec("b1", False), *deleges], capsys)
     assert b["runs"] == 1 and b["verified_passed"] == 0
+    assert b["passed_after_retry"] == 1
+    assert b["by_provider"]["glm"]["passed_after_retry"] == 1
+    assert b["by_provider"]["glm"]["verified_passed"] == 0
+    assert b["unresolved"] == 0
+    assert b["pass_rate"] == 0.0 and b["pass_rate_resolved"] == 0.0
 
 
-def test_final_entry_within_one_delegation(tmp_path, capsys):
-    recs = [run_rec("b1", False),
-            deleg("d1", [entry("b1", FAIL), entry("b1", PASS)])]
-    assert builder(tmp_path, recs, capsys)["verified_passed"] == 1
+def test_retry_count_is_per_provider_and_overall(tmp_path, capsys):
+    recs = [run_rec("g1", True, "glm"), run_rec("g2", True, "glm"), run_rec("o1", True, "omlx"),
+            deleg("d1", [entry("g1", FAIL), entry("g2", FAIL), entry("o1", PASS)],
+                  ts=1789700400.0),
+            deleg("d2", [entry("g1", PASS), entry("g2", PASS)], ts=1789700500.0)]
+    b = builder(tmp_path, recs, capsys)
+    assert b["passed_after_retry"] == 2
+    assert b["by_provider"]["glm"]["passed_after_retry"] == 2
+    assert _retry(b, "omlx") == 0  # key present only when above 0
+    assert b["by_provider"]["omlx"]["verified_passed"] == 1
+    assert b["verified_passed"] == 1
 
 
-def test_final_entry_violation_blocks_even_if_first_passed(tmp_path, capsys):
+@pytest.mark.parametrize("split", ["across_delegations", "within_delegation"])
+def test_pass_then_fail_is_not_a_pass_and_not_a_retry(tmp_path, capsys, split):
+    if split == "across_delegations":
+        deleges = [deleg("d1", [entry("b1", PASS)], ts=1789700400.0),
+                   deleg("d2", [entry("b1", FAIL)], ts=1789700500.0)]
+    else:
+        deleges = [deleg("d1", [entry("b1", PASS), entry("b1", FAIL)])]
+    b = builder(tmp_path, [run_rec("b1", True), *deleges], capsys)
+    assert b["runs"] == 1 and b["verified_passed"] == 0
+    assert b["passed_after_retry"] == 0 and _retry(b, "glm") == 0
+
+
+def test_fail_then_violated_pass_is_neither_pass_nor_retry(tmp_path, capsys):
+    recs = [run_rec("b1", True),
+            deleg("d1", [entry("b1", FAIL), entry("b1", PASS, "violated_tests")])]
+    b = builder(tmp_path, recs, capsys)
+    assert b["verified_passed"] == 0 and b["passed_after_retry"] == 0
+
+
+def test_pass_then_violation_stays_not_a_pass(tmp_path, capsys):
     recs = [run_rec("b1", True),
             deleg("d1", [entry("b1", PASS), entry("b1", PASS, "violated_tests")])]
     assert builder(tmp_path, recs, capsys)["verified_passed"] == 0
 
 
-def test_final_entry_unresolved_counts_once(tmp_path, capsys):
-    recs = [run_rec("b1", None),
-            deleg("d1", [entry("b1", PASS), entry("b1", None)])]
+@pytest.mark.parametrize("order", ["pass_then_none", "none_then_pass"])
+def test_no_result_entry_among_passes_makes_run_unresolved(tmp_path, capsys, order):
+    rounds = ([entry("b1", PASS), entry("b1", None)] if order == "pass_then_none"
+              else [entry("b1", None), entry("b1", PASS)])
+    recs = [run_rec("b1", None), deleg("d1", rounds)]
     b = builder(tmp_path, recs, capsys)
     assert b["runs"] == 1 and b["unresolved"] == 1 and b["verified_passed"] == 0
+    assert b["passed_after_retry"] == 0
+    assert b["pass_rate_resolved"] is None
+
+
+@pytest.mark.parametrize("order", ["fail_then_none", "none_then_fail"])
+def test_failed_entry_plus_no_result_entry_is_a_resolved_failure(tmp_path, capsys, order):
+    rounds = ([entry("b1", FAIL), entry("b1", None)] if order == "fail_then_none"
+              else [entry("b1", None), entry("b1", FAIL)])
+    recs = [run_rec("b1", None), deleg("d1", rounds)]
+    b = builder(tmp_path, recs, capsys)
+    assert b["runs"] == 1 and b["verified_passed"] == 0
+    assert b["unresolved"] == 0
+    assert b["passed_after_retry"] == 0
+    assert b["pass_rate_resolved"] == 0.0
 
 
 # ---- existing keys keep their meaning -------------------------------------------------

@@ -11,6 +11,7 @@ from __future__ import annotations
 import argparse
 import datetime as dt
 import json
+import re
 import sys
 import tomllib
 from pathlib import Path
@@ -201,15 +202,12 @@ def _usage_counts(usage: dict[str, Any]) -> dict[str, int]:
 
 
 def _price_entry(models: dict[str, Any], model: str) -> dict[str, Any] | None:
-    """The longest [models] key equal to the model id, or a prefix ending at a '-' boundary."""
-    best: str | None = None
-    for key in models:
-        if not isinstance(key, str) or not isinstance(models[key], dict):
-            continue
-        boundary = model.startswith(key) and model[len(key) : len(key) + 1] == "-"
-        if (model == key or boundary) and (best is None or len(key) > len(best)):
-            best = key
-    return models[best] if best is not None else None
+    """The [models] entry whose key equals the id, or the id minus a trailing -YYYYMMDD."""
+    for cand in (model, re.sub(r"-\d{8}$", "", model)):
+        entry = models.get(cand)
+        if isinstance(entry, dict):
+            return entry
+    return None
 
 
 def _model_usd(model: str, totals: dict[str, int], pricing: dict[str, Any]) -> float | None:
@@ -406,7 +404,8 @@ def meter(
             "messages": sum(t["messages"] for t in own["models"].values()),
             "models": model_blocks,
             "tokens": role_tokens,
-            "usd": None if any(p is None for p in prices) else sum(prices),
+            "usd": sum(p for p in prices if p is not None),
+            "unpriced_models": sorted(m for m, p in zip(own["models"], prices) if p is None),
             "wall_minutes": wall,
             "active_minutes": active,
             "human_messages": own["human"],
@@ -443,7 +442,7 @@ def meter(
     for block in blocks.values():
         for key in TOKEN_KEYS:
             total_tokens[key] += block["tokens"][key]
-    role_usds = [block["usd"] for block in blocks.values()]
+    total_unpriced = sorted({m for b in blocks.values() for m in b["unpriced_models"]})
     out: dict[str, Any] = {
         "window": {"start": _iso_z(start), "end": _iso_z(end)},
         "sessions": list(sessions),
@@ -453,7 +452,8 @@ def meter(
         out["coordination"] = coordination
     out["total"] = {
         "tokens": total_tokens,
-        "usd": None if any(u is None for u in role_usds) else sum(role_usds),
+        "usd": sum(block["usd"] for block in blocks.values()),
+        "unpriced_models": total_unpriced,
         "messages": sum(block["messages"] for block in blocks.values()),
     }
     return out

@@ -323,8 +323,8 @@ def test_cache_write_split_and_remainder_pricing_via_cli(
     assert report["total"]["usd"] == pytest.approx(34.3, abs=1e-9)
 
 
-def test_longest_prefix_model_matching_and_boundary(coord_meter: Any, tmp_path: Path) -> None:
-    """Spec rule (What is counted #6): Longest [models] key matching exact id or prefix at '-' boundary (claude-opus-5-5 uses claude-opus-5; non-boundary does not match)."""
+def test_exact_id_model_matching_never_by_sibling_prefix(coord_meter: Any, tmp_path: Path) -> None:
+    """Spec rule (G1p): a model is priced only by its exact [models] entry (or with a trailing -YYYYMMDD removed), never by a sibling prefix (claude-opus-5-5 is not priced by claude-opus-5; claude-opus-50 is not priced by claude-opus-5 or claude-opus)."""
     sid = "sess-prefix"
     pricing_path = write_pricing(
         tmp_path / "pricing.toml",
@@ -365,14 +365,23 @@ def test_longest_prefix_model_matching_and_boundary(coord_meter: Any, tmp_path: 
         pricing,
     )
     models = report["roles"]["coordinator"]["models"]
-    # claude-opus-5-5 -> claude-opus-5 ($5/M)
-    assert models["claude-opus-5-5"]["usd"] == pytest.approx(5.0, abs=1e-9)
-    # claude-opus-50 does NOT match claude-opus-5 (no '-' boundary), falls back to claude-opus ($100/M)
-    assert models["claude-opus-50"]["usd"] == pytest.approx(100.0, abs=1e-9)
+    # Exact-id matching (G1p): a sibling prefix never prices a model.
+    # claude-opus-5-5 has no entry of its own; claude-opus-5 does not price it.
+    assert models["claude-opus-5-5"]["usd"] is None
+    # claude-opus-50 has no entry of its own; neither claude-opus-5 nor claude-opus prices it.
+    assert models["claude-opus-50"]["usd"] is None
+    # No model is priced, so the priced part of the role and the total is 0.0.
+    assert report["roles"]["coordinator"]["usd"] == pytest.approx(0.0, abs=1e-9)
+    assert report["total"]["usd"] == pytest.approx(0.0, abs=1e-9)
+    assert report["roles"]["coordinator"]["unpriced_models"] == [
+        "claude-opus-5-5",
+        "claude-opus-50",
+    ]
+    assert report["total"]["unpriced_models"] == ["claude-opus-5-5", "claude-opus-50"]
 
 
 def test_unpriced_model_null_propagation(coord_meter: Any, tmp_path: Path) -> None:
-    """Spec rule (What is counted #6): Unpriced model yields usd null for model, containing role, and total; never 0 or partial sum."""
+    """Spec rule (G1p): an unpriced model has usd null; role and total usd are the priced part (never null) and unpriced_models lists the unpriced ids."""
     sid = "sess-unpriced"
     pricing_path = write_pricing(
         tmp_path / "pricing.toml",
@@ -426,9 +435,13 @@ def test_unpriced_model_null_propagation(coord_meter: Any, tmp_path: Path) -> No
     coord = report["roles"]["coordinator"]
     assert coord["models"]["claude-opus-5"]["usd"] == pytest.approx(5.0, abs=1e-9)
     assert coord["models"]["mystery-unpriced-9"]["usd"] is None
-    assert coord["usd"] is None
+    # Never a null total: usd is the priced part, unpriced ids are listed.
+    assert coord["usd"] == pytest.approx(5.0, abs=1e-9)
+    assert coord["unpriced_models"] == ["mystery-unpriced-9"]
     assert report["roles"]["helper"]["usd"] == pytest.approx(5.0, abs=1e-9)
-    assert report["total"]["usd"] is None
+    assert report["roles"]["helper"]["unpriced_models"] == []
+    assert report["total"]["usd"] == pytest.approx(10.0, abs=1e-9)
+    assert report["total"]["unpriced_models"] == ["mystery-unpriced-9"]
 
 
 def test_pricing_null_unknown_and_missing_fields_unpriced(
@@ -485,8 +498,19 @@ def test_pricing_null_unknown_and_missing_fields_unpriced(
     models = report["roles"]["coordinator"]["models"]
     for name in ("model-str-null", "model-str-unknown", "model-no-output"):
         assert models[name]["usd"] is None
-    assert report["roles"]["coordinator"]["usd"] is None
-    assert report["total"]["usd"] is None
+    # Never a null total: nothing is priced, so the priced part is 0.0.
+    assert report["roles"]["coordinator"]["usd"] == pytest.approx(0.0, abs=1e-9)
+    assert report["roles"]["coordinator"]["unpriced_models"] == [
+        "model-no-output",
+        "model-str-null",
+        "model-str-unknown",
+    ]
+    assert report["total"]["usd"] == pytest.approx(0.0, abs=1e-9)
+    assert report["total"]["unpriced_models"] == [
+        "model-no-output",
+        "model-str-null",
+        "model-str-unknown",
+    ]
 
 
 def test_synthetic_and_all_zero_messages_ignored(coord_meter: Any, tmp_path: Path) -> None:
@@ -791,6 +815,7 @@ def test_role_assignment_unassigned_and_empty_named_role(
         "models": {},
         "tokens": {"input": 0, "cache_write": 0, "cache_read": 0, "output": 0, "total": 0},
         "usd": 0.0,
+        "unpriced_models": [],
         "wall_minutes": 0.0,
         "active_minutes": 0.0,
         "human_messages": 0,
@@ -1280,12 +1305,15 @@ def test_report_exact_schema_keys(
         "models",
         "tokens",
         "usd",
+        "unpriced_models",
         "wall_minutes",
         "active_minutes",
         "human_messages",
         "share_of_claude_tokens",
     }
     assert set(coord["tokens"].keys()) == {"input", "cache_write", "cache_read", "output", "total"}
+    assert coord["unpriced_models"] == []
+    assert report["total"]["unpriced_models"] == []
     assert set(coord["models"]["claude-opus-5"].keys()) == {
         "input",
         "cache_write",
@@ -1295,7 +1323,7 @@ def test_report_exact_schema_keys(
         "messages",
         "usd",
     }
-    assert set(report["total"].keys()) == {"tokens", "usd", "messages"}
+    assert set(report["total"].keys()) == {"tokens", "usd", "unpriced_models", "messages"}
     assert set(report["total"]["tokens"].keys()) == {
         "input",
         "cache_write",

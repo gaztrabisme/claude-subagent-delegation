@@ -1595,28 +1595,43 @@ def _context_state_write(
         if _unresolvable(word):
             continue
         path = _resolve(word, cwd)
-        if _under_folded(path, state_root) and (
-            not _under_folded(path, state_allow) or _state_allow_escapes(path, state_root)
-        ):
+        # Bash never gets the state_allow exemption: report files are Write/Edit only.
+        if _under_folded(path, state_root):
             return path
     return None
+
+
+def _report_name_escape(target: Path, workspace: Path, state_allow: frozenset[Path]) -> bool:
+    """A path named like a report file that is not the report file and leaves the workspace."""
+    if not state_allow or target.name.lower() not in {p.name.lower() for p in state_allow}:
+        return False
+    if Path(os.path.normpath(str(target))) in state_allow:
+        return False
+    try:
+        real = Path(os.path.realpath(target))
+        return not real.is_relative_to(Path(os.path.realpath(workspace)))
+    except (OSError, RuntimeError, ValueError):
+        return True
 
 
 def _state_allow_escapes(path: Path, state_root: frozenset[Path]) -> bool:
     """True when an allowlisted state file is not a plain file in the real state dir.
 
-    The state dir must be a real directory (no symlink in any component of the
-    workspace-relative part), the file must not be a symlink, and an existing file
-    must not be hardlinked elsewhere (st_nlink > 1).
+    No `..` component; the state dir must be a real directory (not a symlink); the
+    file's real parent must be that directory; the file must not be a symlink and an
+    existing file must not be hardlinked elsewhere (st_nlink > 1).
     """
+    if ".." in path.parts:
+        return True
     try:
         for root in state_root:
             if os.path.normpath(str(path.parent)) != os.path.normpath(str(root)):
                 continue
-            if root.is_symlink() or not root.is_dir():
-                if root.exists() or root.is_symlink():
-                    return True
-            elif Path(os.path.realpath(root)) != root.parent.resolve() / root.name:
+            if root.is_symlink():
+                return True
+            if Path(os.path.realpath(path.parent)) != Path(os.path.realpath(root)):
+                return True
+            if Path(os.path.realpath(root)) != root.parent.resolve() / root.name:
                 return True
             if path.is_symlink():
                 return True
@@ -2154,6 +2169,12 @@ def _classify(
                 return Verdict(DENY, f"refused: {why}", {"tool": name, "path": str(target)})
             if context and _under_folded(target, protected):
                 return Verdict(DENY, TEST_FILES_READ_ONLY, {"tool": name, "path": str(target)})
+            if context and _report_name_escape(target, workspace, state_allow):
+                return Verdict(
+                    DENY,
+                    f"refused: a report file name reached through a link out of the workspace",
+                    {"tool": name, "path": str(target)},
+                )
             if context and _under_folded(target, state_root) and (
                 not _under_folded(target, state_allow) or _state_allow_escapes(target, state_root)
             ):

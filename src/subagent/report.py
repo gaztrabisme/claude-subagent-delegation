@@ -216,6 +216,8 @@ def _run_row(rec: Mapping[str, Any], pricing: Pricing | None, cf_model: str | No
         "delegation_id": rec.get("delegation_id"),
         "ts": _ts(rec),
         "state": rec.get("state"),
+        "finish_reason": rec.get("finish_reason"),
+        "turns": int(usage.get("turns") or 0),
         "verification_passed": rec.get("verification_passed"),
         "input": input_t,
         "output": output_t,
@@ -427,18 +429,35 @@ def _role_run_ids(delegations: list[Mapping[str, Any]]) -> tuple[set[str], set[s
     return builders, reviews, setups
 
 
-def _builder_round_tests(delegations: list[Mapping[str, Any]]) -> dict[str, Any]:
-    """run_id -> the ``tests`` value of its first round entry in trace order.
+_NEVER_WORKED = frozenset({"refused", "auth", "no_lane", "backend_error"})
+_BAD_ENTRY_STATUS = frozenset({
+    "failed", "no_report", "backend_error", "timeout", "partial", "violated_tests",
+    "needs_test_change",
+})
 
-    A builder run can appear in several delegations or rounds; only the first
-    entry decides, and an absent ``tests`` is kept as ``None`` (no result).
-    """
-    out: dict[str, Any] = {}
+
+def _builder_entries(delegations: list[Mapping[str, Any]]) -> dict[str, list[dict[str, Any]]]:
+    """run_id -> its round entries in trace order, each with the ``tests`` value, the
+    entry's own ``status``, whether it carries violations, and whether it is the final
+    entry of a delegation whose ``verified_pass`` is exactly True (``lifted``)."""
+    out: dict[str, list[dict[str, Any]]] = {}
     for d in delegations:
+        lift = d.get("verified_pass") is True
+        final_id = None
+        for entry in _run_entries(d.get("rounds")):
+            if isinstance(entry.get("run_id"), str):
+                final_id = id(entry)
         for entry in _run_entries(d.get("rounds")):
             run_id = entry.get("run_id")
-            if isinstance(run_id, str) and run_id not in out:
-                out[run_id] = entry.get("tests")
+            if not isinstance(run_id, str):
+                continue
+            out.setdefault(run_id, []).append({
+                "tests": entry.get("tests"),
+                "status": entry.get("status"),
+                "violated": entry.get("status") == "violated_tests"
+                or bool(entry.get("violations")),
+                "lifted": lift and id(entry) == final_id,
+            })
     return out
 
 
@@ -471,20 +490,23 @@ def _round_passed(tests: Any, run_passed: bool) -> bool:
     return run_passed
 
 
-def _lifted_final_runs(delegations: list[Mapping[str, Any]]) -> dict[str, Any]:
-    """Final-round run id -> that final entry's ``tests``, for delegations whose
-    ``verified_pass`` is exactly True."""
-    out: dict[str, Any] = {}
-    for d in delegations:
-        if d.get("verified_pass") is not True:
-            continue
-        final = None
-        for entry in _run_entries(d.get("rounds")):
-            if isinstance(entry.get("run_id"), str):
-                final = entry
-        if final is not None:
-            out[final["run_id"]] = final.get("tests")
-    return out
+def _entry_result(item: Mapping[str, Any], run_flag: Any) -> str:
+    """One round entry as "pass", "fail", "violation" or "none" (no result)."""
+    if item["violated"]:
+        return "violation"
+    if item["status"] in _BAD_ENTRY_STATUS:
+        return "fail"
+    tests = item["tests"]
+    no_result = _round_passed(tests, False) != _round_passed(tests, True)
+    if not no_result:
+        return "pass" if _round_passed(tests, False) else "fail"
+    if item["lifted"]:
+        return "pass"
+    if run_flag is True:
+        return "pass"
+    if run_flag is False:
+        return "fail"
+    return "none"
 
 
 def _run_roles(run_rows: list[dict[str, Any]],
@@ -495,10 +517,11 @@ def _run_roles(run_rows: list[dict[str, Any]],
     (setup), then unclassified. Only runs with a run record are counted.
     """
     builders, reviews, setups = _role_run_ids(delegations)
-    round_tests = _builder_round_tests(delegations)
-    lifted = _lifted_final_runs(delegations)
+    entries = _builder_entries(delegations)
     builder: dict[str, Any] = {
         "runs": 0, "verified_passed": 0, "pass_rate": None, "by_provider": {},
+        "never_worked": 0, "unresolved": 0, "pass_rate_resolved": None,
+        "passed_after_retry": 0,
     }
     review = {"runs": 0, "verified_passed": 0}
     setup = {"runs": 0}
@@ -508,17 +531,35 @@ def _run_roles(run_rows: list[dict[str, Any]],
         passed = row.get("verification_passed") is True
         provider = row.get("provider") or "?"
         if run_id in builders:
+            items = entries.get(run_id, [])
+            if row.get("turns", 1) == 0 and (
+                row.get("finish_reason") in _NEVER_WORKED
+                or any(i["status"] == "backend_error" for i in items)
+            ):
+                builder["never_worked"] += 1
+                nw = builder["by_provider"].setdefault(
+                    provider, {"runs": 0, "verified_passed": 0}
+                )
+                nw["never_worked"] = nw.get("never_worked", 0) + 1
+                continue
             builder["runs"] += 1
             by_provider = builder["by_provider"].setdefault(
                 provider, {"runs": 0, "verified_passed": 0}
             )
             by_provider["runs"] += 1
-            tests = lifted[run_id] if run_id in lifted else round_tests.get(run_id)
-            no_result = _round_passed(tests, False) != _round_passed(tests, True)
-            ok = _round_passed(tests, passed)
-            if no_result and run_id in lifted:
-                ok = True
-            if ok:
+            flag = row.get("verification_passed")
+            results = [_entry_result(i, flag if isinstance(flag, bool) else None)
+                       for i in items] or ["none"]
+            if "fail" in results or "violation" in results:
+                if ("violation" not in results and results[-1] == "pass"
+                        and "fail" in results):
+                    builder["passed_after_retry"] += 1
+                    by_provider["passed_after_retry"] = (
+                        by_provider.get("passed_after_retry", 0) + 1
+                    )
+            elif "none" in results:
+                builder["unresolved"] += 1
+            else:
                 builder["verified_passed"] += 1
                 by_provider["verified_passed"] += 1
         elif run_id in reviews:
@@ -531,6 +572,9 @@ def _run_roles(run_rows: list[dict[str, Any]],
             unclassified["runs"] += 1
     if builder["runs"]:
         builder["pass_rate"] = round(builder["verified_passed"] / builder["runs"], 3)
+    resolved = builder["runs"] - builder["unresolved"]
+    if resolved > 0:
+        builder["pass_rate_resolved"] = round(builder["verified_passed"] / resolved, 3)
     return {
         "builder": builder,
         "review": review,

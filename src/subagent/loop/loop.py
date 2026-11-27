@@ -529,13 +529,14 @@ def _delegation_rounds(result, blocks):
     violations = result.get("violations") or None
     tests = result.get("tests")
     seconds = result.get("seconds")
+    own = _worker_statuses(result, blocks)
     return [
         {
             "run_id": block["run_id"],
             "provider": block["provider"],
             "model": block["model"] or result.get("model"),
             "tier": tier,
-            "status": status,
+            "status": own[i] if own[i] is not None else status,
             "guard": guard,
             "violations": violations,
             "tests": tests,
@@ -544,8 +545,26 @@ def _delegation_rounds(result, blocks):
             "credits": block["credits"],
             "cost": block["cost"],
         }
-        for block in blocks
+        for i, block in enumerate(blocks)
     ]
+
+
+def _worker_statuses(result, blocks):
+    """Each block's own worker status in a parallel round, else None (round status)."""
+    tasks = result.get("tasks")
+    if not isinstance(tasks, list) or not tasks:
+        return [None] * len(blocks)
+    by_name = {t.get("name"): t.get("status") for t in tasks if isinstance(t, dict)}
+    out = []
+    for i, block in enumerate(blocks):
+        name = block.get("task")
+        if name is not None:
+            out.append(by_name.get(name))
+        elif len(tasks) == len(blocks) and isinstance(tasks[i], dict):
+            out.append(tasks[i].get("status"))
+        else:
+            out.append(None)
+    return out
 
 
 def _delegation_reviews(review, blocks):
@@ -1029,7 +1048,8 @@ def _parallel_work(
         checkpoint.prune(root, settings.loop.keep_checkpoints or 0)
         result["changed_files"] = sorted(applied) or None
         result["_runs"] = [
-            _run_block(w["run"], w["model"]) for w in workers if w["run"] is not None
+            {**_run_block(w["run"], w["model"]), "task": w["task"]["name"]}
+            for w in workers if w["run"] is not None
         ]
         return {k: v for k, v in result.items() if v is not None}
     finally:

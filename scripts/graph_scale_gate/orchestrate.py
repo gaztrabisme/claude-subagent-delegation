@@ -50,6 +50,11 @@ AUDIT_TIMEOUT = 600
 PYTHON_PATTERN = re.compile(r"Traceback \(most recent call last\)|^(ERROR|CRITICAL)\b")
 
 
+def _base_env() -> dict[str, str]:
+    """The one allowlisted environment every child starts from (no provider keys)."""
+    return {k: os.environ[k] for k in ENV_ALLOW if k in os.environ}
+
+
 def free_port() -> int:
     with socket.socket() as s:
         s.bind(("127.0.0.1", 0))
@@ -78,8 +83,11 @@ def alive(pid: int) -> bool:
 
 
 def descendants(pid: int) -> list[int]:
-    out = subprocess.run(["ps", "-axo", "pid=,ppid="], capture_output=True, text=True,
-                         check=False, timeout=PS_TIMEOUT).stdout
+    try:
+        out = subprocess.run(["ps", "-axo", "pid=,ppid="], capture_output=True, text=True,
+                             check=False, timeout=PS_TIMEOUT, env=_base_env()).stdout
+    except subprocess.TimeoutExpired:
+        return []  # treat as no descendants so shutdown goes on
     children: dict[int, list[int]] = {}
     for line in out.splitlines():
         parts = line.split()
@@ -173,16 +181,21 @@ class Gate:
         self.clients: dict[str, subprocess.Popen[Any]] = {}
         self.tracked: set[int] = set()
         # Children get an allowlisted environment, not the parent's (no stray secrets).
-        base = {k: os.environ[k] for k in ENV_ALLOW if k in os.environ}
+        base = _base_env()
         self.env = {**base, "GATE_AUDIT_LOG": str(self.audit_log),
                     "GATE_CONFIG": str(self.run_dir / "config.json"),
                     "PYTHONUNBUFFERED": "1"}
         # Only the worker child (real dispatch) also gets the provider key variables that are
         # set here, plus SUBAGENT_CONFIG. Names only are ever logged; values never.
         self.worker_env = dict(self.env)
+        self.secrets: list[str] = []
         if args.dispatch == "real":
-            names = [n for n in provider_key_names() if n in os.environ]
-            if "SUBAGENT_CONFIG" in os.environ:
+            if os.environ.get("SUBAGENT_CONFIG"):  # absolute once; lookup and worker agree
+                os.environ["SUBAGENT_CONFIG"] = os.path.abspath(os.environ["SUBAGENT_CONFIG"])
+            keys = [n for n in provider_key_names() if os.environ.get(n)]
+            self.secrets = [os.environ[n] for n in keys]
+            names = list(keys)
+            if os.environ.get("SUBAGENT_CONFIG"):
                 names.append("SUBAGENT_CONFIG")
             for name in names:
                 self.worker_env[name] = os.environ[name]
@@ -359,6 +372,8 @@ class Gate:
             lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
             for number, line in enumerate(lines, 1):
                 if pattern.search(line):
+                    for secret in self.secrets:
+                        line = line.replace(secret, "[redacted]")
                     audit("runtime_error", source=name, line=number, detail=line[:300])
 
     def report(self, trace: Path) -> int:
@@ -366,7 +381,7 @@ class Gate:
         print(f"audit log: {self.audit_log}\ntrace: {trace}", flush=True)
         proc = subprocess.run([sys.executable, str(HERE / "audit_gate.py"), "report",
                                "--log", str(self.audit_log), "--trace", str(trace)],
-                              check=False, timeout=AUDIT_TIMEOUT)
+                              check=False, timeout=AUDIT_TIMEOUT, env=self.env)
         return proc.returncode
 
 

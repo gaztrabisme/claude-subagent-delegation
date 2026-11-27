@@ -310,8 +310,13 @@ def _alive(pid: int) -> bool:
         os.kill(pid, 0)
     except OSError:
         return False
-    out = subprocess.run(["ps", "-o", "stat=", "-p", str(pid)], capture_output=True,
-                         text=True, timeout=PS_TIMEOUT).stdout.strip()
+    env = {k: os.environ[k] for k in ("PATH", "HOME", "LANG", "TERM", "TMPDIR")
+           if k in os.environ}
+    try:
+        out = subprocess.run(["ps", "-o", "stat=", "-p", str(pid)], capture_output=True,
+                             text=True, timeout=PS_TIMEOUT, env=env).stdout.strip()
+    except subprocess.TimeoutExpired:
+        return True  # unknown: treat as alive so cleanup escalates to SIGKILL
     return bool(out) and not out.startswith("Z")
 
 

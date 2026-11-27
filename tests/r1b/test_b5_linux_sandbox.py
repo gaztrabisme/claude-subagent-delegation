@@ -85,9 +85,10 @@ def test_b5_dsh_refuses_to_start_off_macos(tmp_path: Path, monkeypatch) -> None:
     assert not ran_marker.exists(), "unsandboxed DSH process must never run"
 
 
-def test_b5_claude_codex_omp_start_off_macos(tmp_path: Path, monkeypatch) -> None:
-    """B5.3: with sys.platform patched to linux, claude, codex and omp drivers without deny_read still start."""
-    monkeypatch.setattr(sys, "platform", "linux")
+@pytest.mark.parametrize("plat", ["linux", "win32"])
+def test_b5_claude_codex_omp_start_off_macos(tmp_path: Path, monkeypatch, plat: str) -> None:
+    """B5.3 (TCR-R1e-1, RR-17): with sys.platform patched off macOS, claude, codex and omp refuse to boot and spawn, naming RR-17 and the missing OS boundary; nothing is spawned."""
+    monkeypatch.setattr(sys, "platform", plat)
 
     claude_bin = _make_fake_bin(tmp_path, "claude")
     codex_bin = _make_fake_bin(tmp_path, "codex")
@@ -127,9 +128,10 @@ def test_b5_claude_codex_omp_start_off_macos(tmp_path: Path, monkeypatch) -> Non
         },
     )
 
-    monkeypatch.setattr(claude_driver, "_spawn_claude", lambda argv, env, cwd: ("claude", argv, env))
-    monkeypatch.setattr(codex_driver, "_spawn_codex", lambda argv, env, cwd, prompt: ("codex", argv, env))
-    monkeypatch.setattr(omp_driver, "_spawn_omp", lambda argv, env, cwd, session: ("omp", argv, env))
+    spawned: list[str] = []
+    monkeypatch.setattr(claude_driver, "_spawn_claude", lambda argv, env, cwd: spawned.append("claude"))
+    monkeypatch.setattr(codex_driver, "_spawn_codex", lambda argv, env, cwd, prompt: spawned.append("codex"))
+    monkeypatch.setattr(omp_driver, "_spawn_omp", lambda argv, env, cwd, session: spawned.append("omp"))
 
     for name, driver in (
         ("claude_p", claude_driver.CLAUDE_PROVIDER),
@@ -137,10 +139,15 @@ def test_b5_claude_codex_omp_start_off_macos(tmp_path: Path, monkeypatch) -> Non
         ("omp_p", omp_driver.OMP_PROVIDER),
     ):
         cfg = settings.providers[name]
-        err, session = driver.boot(settings, f"agent-{name}", cfg)
-        assert err is None, f"{name} failed to boot off macOS: {err}"
-        proc = driver.spawn(cfg, settings, f"agent-{name}", "hi", ws, session, None)
-        assert proc is not None
+        try:
+            err, session = driver.boot(settings, f"agent-{name}", cfg)
+        except RuntimeError as exc:
+            err, session = str(exc), Session(provider=name)
+        assert err and "RR-17" in err, f"{name} must refuse to boot on {plat}: {err!r}"
+        assert any(t in err for t in ("OS boundary", "sandbox", "macOS")), err
+        with pytest.raises(RuntimeError, match="RR-17"):
+            driver.spawn(cfg, settings, f"agent-{name}", "hi", ws, session, None)
+    assert spawned == []
 
 
 def test_b5_doctor_json_reports_os_boundary_by_platform(

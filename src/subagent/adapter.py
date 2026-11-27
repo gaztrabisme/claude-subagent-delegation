@@ -3,8 +3,8 @@ child and a backend that cannot take Claude Code's requests as sent.
 
 A provider that sets `adapter` gets its child's ANTHROPIC_BASE_URL pointed at one
 of these proxies instead of at the backend. The proxy rewrites the JSON body
-of each POST to /v1/messages with the named adapters, in order. fold_system
-also handles /v1/messages/count_tokens. Everything else is forwarded untouched:
+of each POST to /v1/messages and /v1/messages/count_tokens with the named
+adapters, in order. Everything else is forwarded untouched:
 method, path, query, headers (the key included) and the answer, streamed back
 as it arrives. It never logs bodies or headers.
 
@@ -23,9 +23,11 @@ fold_system  llama.cpp's chat template for Qwen3.8 raises "System message must
              user message. The top-level `system` stays first and unchanged.
 
 strip_sampling  Removes generation settings so the model server owns sampling,
-                thinking budgets and stop sequences. Pins max_tokens to the
-                requested model's max_model_len from /v1/models because oMLX
-                requires the field. If discovery fails, keeps the client's value.
+                thinking budgets and stop sequences. On /v1/messages pins
+                max_tokens to the requested model's max_model_len from
+                /v1/models because oMLX requires the field; if discovery
+                fails the request is blocked (502). On count_tokens no
+                max_tokens is forwarded. A failing adapter blocks both paths.
 """
 
 from __future__ import annotations
@@ -48,10 +50,16 @@ STRIP_SAMPLING = "strip_sampling"
 _SAMPLING_KEYS = frozenset({
     "temperature", "top_p", "top_k", "min_p", "max_tokens", "stop_sequences", "seed",
     "presence_penalty", "frequency_penalty", "repetition_penalty", "thinking",
+    "chat_template_kwargs", "thinking_budget", "reasoning_effort", "stop",
+    "max_completion_tokens", "enable_thinking", "reasoning", "reasoning_budget",
 })
 
 # Sent by the live claude CLI (effort, context edits); the oMLX lane forwards neither.
 _EXTRA_STRIP_KEYS = frozenset({"output_config", "context_management"})
+
+_MESSAGES = "/v1/messages"
+_COUNT_TOKENS = "/v1/messages/count_tokens"
+_ADAPTED_PATHS = (_MESSAGES, _COUNT_TOKENS)
 
 _HOP_BY_HOP = {"connection", "keep-alive", "proxy-authenticate", "proxy-authorization", "te",
                "trailer", "trailers", "transfer-encoding", "upgrade", "host", "content-length"}
@@ -125,11 +133,14 @@ def fold_system(body: dict[str, Any]) -> dict[str, Any]:
 
 
 def strip_sampling(body: dict[str, Any], limit: int | None = None) -> dict[str, Any]:
-    """Strip generation settings and pin max_tokens, or keep its client value.
+    """Strip generation settings and pin max_tokens; with no limit, drop it.
 
     Preserve identity on a no-op; discovery is the proxy handler's responsibility.
     """
     removed = (_SAMPLING_KEYS - {"max_tokens"}) | _EXTRA_STRIP_KEYS
+    if limit is None:
+        # No max_model_len: the client's max_tokens is never forwarded.
+        removed = removed | {"max_tokens"}
     if removed.isdisjoint(body) and (limit is None or body.get("max_tokens") == limit):
         return body
     out = {key: value for key, value in body.items() if key not in removed}
@@ -146,13 +157,11 @@ ADAPTERS: dict[str, Callable[[dict[str, Any]], dict[str, Any]]] = {
 
 def adapt_body(name: str, path: str, raw: bytes, limit: int | None = None) -> bytes:
     """The body to forward for a request to `path`. Anything that is not a
-    JSON object sent to /v1/messages passes through byte for byte. fold_system
-    also applies to /v1/messages/count_tokens for compatibility."""
+    JSON object sent to /v1/messages or /v1/messages/count_tokens passes
+    through byte for byte."""
     names = [part.strip() for part in name.split(",")]
     path = path.split("?", 1)[0]
-    if any(n not in ADAPTERS for n in names) or not raw or path not in (
-        "/v1/messages", "/v1/messages/count_tokens",
-    ):
+    if any(n not in ADAPTERS for n in names) or not raw or path not in _ADAPTED_PATHS:
         return raw
     try:
         body = json.loads(raw)
@@ -163,7 +172,7 @@ def adapt_body(name: str, path: str, raw: bytes, limit: int | None = None) -> by
     adapted = body
     for adapter_name in names:
         if adapter_name == STRIP_SAMPLING:
-            if path == "/v1/messages":
+            if path == _MESSAGES:
                 adapted = strip_sampling(adapted, limit)
             else:
                 # count_tokens generates nothing: no max_tokens, client's value included.
@@ -235,7 +244,7 @@ class AdapterProxy:
                     limit = model_limits.get(model)
                 if limit is None:
                     log.warning("strip_sampling: model %r has no available max_model_len; "
-                                "forwarding client max_tokens",
+                                "request blocked",
                                 model if isinstance(model, str) else "<missing or invalid>")
                 return limit
 
@@ -267,19 +276,23 @@ class AdapterProxy:
             def _forward(self) -> None:
                 raw = self._body()
                 has_body = self.command in ("POST", "PUT", "PATCH")
+                path = self.path.split("?", 1)[0]
                 if has_body:
                     try:
                         limit = None
-                        if strip_required and self.path.split("?", 1)[0] == "/v1/messages":
+                        if strip_required and path == _MESSAGES:
                             try:
                                 body = json.loads(raw)
                             except ValueError:
                                 body = None
                             if isinstance(body, dict):
                                 limit = self._model_limit(body.get("model"))
+                                if limit is None:
+                                    self.send_error(502, "model max_model_len unavailable")
+                                    return
                         raw = adapt_body(adapter, self.path, raw, limit)
                     except Exception:  # noqa: BLE001
-                        if strip_required and self.path.split("?", 1)[0] == "/v1/messages":
+                        if strip_required and path in _ADAPTED_PATHS:
                             log.warning("adapter %s failed; request blocked", adapter,
                                         exc_info=True)
                             self.send_error(502, "request adapter failed")

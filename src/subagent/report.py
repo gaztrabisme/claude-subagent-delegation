@@ -218,6 +218,7 @@ def _run_row(rec: Mapping[str, Any], pricing: Pricing | None, cf_model: str | No
         "state": rec.get("state"),
         "finish_reason": rec.get("finish_reason"),
         "turns": int(usage.get("turns") or 0),
+        "tool_calls": rec.get("tool_calls"),
         "verification_passed": rec.get("verification_passed"),
         "input": input_t,
         "output": output_t,
@@ -436,26 +437,59 @@ _BAD_ENTRY_STATUS = frozenset({
 })
 
 
+def _is_pos_int(value: Any) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool) and value > 0
+
+
+def _entry_round(entry: Mapping[str, Any]) -> Any:
+    for key in ("round_index", "round"):
+        value = entry.get(key)
+        if value is not None and not isinstance(value, (list, dict)):
+            return value
+    return None
+
+
 def _builder_entries(delegations: list[Mapping[str, Any]]) -> dict[str, list[dict[str, Any]]]:
     """run_id -> its round entries in trace order, each with the ``tests`` value, the
-    entry's own ``status``, whether it carries violations, and whether it is the final
-    entry of a delegation whose ``verified_pass`` is exactly True (``lifted``)."""
+    entry's own ``status``, whether it carries violations (its own, or round-wide in a
+    parallel round), whether it is a parallel worker entry and has a worker-written
+    status (``status_source == "worker"``), and whether it is the final entry of a
+    delegation whose ``verified_pass`` is exactly True (``lifted``)."""
     out: dict[str, list[dict[str, Any]]] = {}
     for d in delegations:
         lift = d.get("verified_pass") is True
+        entries = _run_entries(d.get("rounds"))
         final_id = None
-        for entry in _run_entries(d.get("rounds")):
+        for entry in entries:
             if isinstance(entry.get("run_id"), str):
                 final_id = id(entry)
-        for entry in _run_entries(d.get("rounds")):
+        is_mode_parallel = d.get("mode") == "parallel"
+        groups: dict[Any, list[dict[str, Any]]] = {}
+        for entry in entries:
+            key = _entry_round(entry)
+            groups.setdefault(key if is_mode_parallel is False else None, []).append(entry)
+        if is_mode_parallel:
+            groups = {None: entries}
+        parallel_ids: set[int] = set()
+        wide_ids: set[int] = set()
+        for key, group in groups.items():
+            if is_mode_parallel or (key is not None and len(group) > 1):
+                parallel_ids.update(id(e) for e in group)
+                if any(e.get("status") == "violated_tests" or bool(e.get("violations"))
+                       for e in group):
+                    wide_ids.update(id(e) for e in group)
+        for entry in entries:
             run_id = entry.get("run_id")
             if not isinstance(run_id, str):
                 continue
+            parallel = id(entry) in parallel_ids
             out.setdefault(run_id, []).append({
                 "tests": entry.get("tests"),
                 "status": entry.get("status"),
                 "violated": entry.get("status") == "violated_tests"
-                or bool(entry.get("violations")),
+                or bool(entry.get("violations")) or id(entry) in wide_ids,
+                "parallel": parallel,
+                "judgeable": not parallel or entry.get("status_source") == "worker",
                 "lifted": lift and id(entry) == final_id,
             })
     return out
@@ -494,7 +528,13 @@ def _entry_result(item: Mapping[str, Any], run_flag: Any) -> str:
     """One round entry as "pass", "fail", "violation" or "none" (no result)."""
     if item["violated"]:
         return "violation"
-    if item["status"] in _BAD_ENTRY_STATUS:
+    status = item["status"]
+    if not item["judgeable"]:
+        return "fail"
+    if item["parallel"]:
+        if status != "done":
+            return "fail"
+    elif status is not None and status != "done":
         return "fail"
     tests = item["tests"]
     no_result = _round_passed(tests, False) != _round_passed(tests, True)
@@ -532,8 +572,12 @@ def _run_roles(run_rows: list[dict[str, Any]],
         provider = row.get("provider") or "?"
         if run_id in builders:
             items = entries.get(run_id, [])
-            if row.get("turns", 1) == 0 and (
-                row.get("finish_reason") in _NEVER_WORKED
+            turns = row.get("turns", 1)
+            worked = (_is_pos_int(row.get("tool_calls")) or _is_pos_int(row.get("output"))
+                      or _is_pos_int(turns))
+            finish = row.get("finish_reason")
+            if not worked and (
+                (isinstance(finish, str) and finish in _NEVER_WORKED)
                 or any(i["status"] == "backend_error" for i in items)
             ):
                 builder["never_worked"] += 1
@@ -547,9 +591,16 @@ def _run_roles(run_rows: list[dict[str, Any]],
                 provider, {"runs": 0, "verified_passed": 0}
             )
             by_provider["runs"] += 1
+            if any(not i["judgeable"] for i in items):
+                builder["unjudgeable_pre_s132"] = builder.get("unjudgeable_pre_s132", 0) + 1
+                by_provider["unjudgeable_pre_s132"] = (
+                    by_provider.get("unjudgeable_pre_s132", 0) + 1
+                )
             flag = row.get("verification_passed")
             results = [_entry_result(i, flag if isinstance(flag, bool) else None)
                        for i in items] or ["none"]
+            if finish is not None and not isinstance(finish, str):
+                results.append("fail")
             if "fail" in results or "violation" in results:
                 if ("violation" not in results and results[-1] == "pass"
                         and "fail" in results):

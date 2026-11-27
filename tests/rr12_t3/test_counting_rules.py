@@ -43,13 +43,13 @@ def settings_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("SUBAGENT_CONFIG", str(cfg))
 
 
-def run_rec(rid: str, vp: Any = True, provider: str = "glm", *, turns: int = 3,
+def run_rec(rid: str, vp: Any = True, provider: str = "glm", *, turns: int = 3, output: int = 5,
             finish: str = "completed", state: str = "completed") -> dict:
     rec = {
         "schema": 3, "ts": 1789700100.0, "kind": "run", "run_id": rid, "agent_id": "a-" + rid,
         "session_id": "s", "model": "m", "lane": provider, "provider": provider,
         "driver": "claude", "state": state, "finish_reason": finish,
-        "usage": {"input": 10, "output": 5, "cache_read": 0, "cache_write": 0, "turns": turns},
+        "usage": {"input": 10, "output": output, "cache_read": 0, "cache_write": 0, "turns": turns},
     }
     if vp is not _ABSENT:
         rec["verification_passed"] = vp
@@ -81,7 +81,7 @@ def builder(tmp_path: Path, records: list[dict], capsys) -> dict:
 
 @pytest.mark.parametrize("reason", NEVER)
 def test_never_worked_is_out_of_runs_and_counted(tmp_path, capsys, reason):
-    recs = [run_rec("b1", None, turns=0, finish=reason, state="failed"),
+    recs = [run_rec("b1", None, turns=0, output=0, finish=reason, state="failed"),
             run_rec("b2", True),
             deleg("d1", [entry("b1", None, "backend_error"), entry("b2")])]
     b = builder(tmp_path, recs, capsys)
@@ -94,7 +94,7 @@ def test_never_worked_is_out_of_runs_and_counted(tmp_path, capsys, reason):
 def test_never_worked_not_credited_to_provider_even_with_passing_round_tests(
         tmp_path, capsys, reason):
     # the round's tests were copied onto the dead attempt's entry (real loop shape)
-    recs = [run_rec("b1", None, "omlx", turns=0, finish=reason, state="failed"),
+    recs = [run_rec("b1", None, "omlx", turns=0, output=0, finish=reason, state="failed"),
             run_rec("b2", True, "glm"),
             deleg("d1", [entry("b1", PASS, "done"), entry("b2", PASS, "done")])]
     b = builder(tmp_path, recs, capsys)
@@ -108,9 +108,9 @@ def test_never_worked_not_credited_to_provider_even_with_passing_round_tests(
 
 
 def test_never_worked_counts_per_provider_and_overall(tmp_path, capsys):
-    recs = [run_rec("n1", None, "glm", turns=0, finish="refused", state="failed"),
-            run_rec("n2", None, "glm", turns=0, finish="no_lane", state="failed"),
-            run_rec("n3", None, "omlx", turns=0, finish="auth", state="failed"),
+    recs = [run_rec("n1", None, "glm", turns=0, output=0, finish="refused", state="failed"),
+            run_rec("n2", None, "glm", turns=0, output=0, finish="no_lane", state="failed"),
+            run_rec("n3", None, "omlx", turns=0, output=0, finish="auth", state="failed"),
             run_rec("b1", True, "glm"),
             deleg("d1", [entry("n1", None, "backend_error"), entry("n2", None, "backend_error"),
                          entry("n3", None, "backend_error"), entry("b1")])]
@@ -123,7 +123,7 @@ def test_never_worked_counts_per_provider_and_overall(tmp_path, capsys):
 
 def test_round_status_backend_error_with_zero_turns_is_never_worked(tmp_path, capsys):
     # finish_reason is some other value; the round status marks it
-    recs = [run_rec("b1", None, turns=0, finish="error", state="failed"),
+    recs = [run_rec("b1", None, turns=0, output=0, finish="error", state="failed"),
             run_rec("b2", True),
             deleg("d1", [entry("b1", None, "backend_error"), entry("b2")])]
     b = builder(tmp_path, recs, capsys)
@@ -140,7 +140,7 @@ def test_same_finish_reason_with_turns_still_counts(tmp_path, capsys, reason):
 
 
 def test_never_worked_is_not_unresolved(tmp_path, capsys):
-    recs = [run_rec("n1", None, turns=0, finish="refused", state="failed"),
+    recs = [run_rec("n1", None, turns=0, output=0, finish="refused", state="failed"),
             deleg("d1", [entry("n1", None, "backend_error")])]
     b = builder(tmp_path, recs, capsys)
     assert b["runs"] == 0 and b["unresolved"] == 0

@@ -530,6 +530,7 @@ def _delegation_rounds(result, blocks):
     tests = result.get("tests")
     seconds = result.get("seconds")
     own = _worker_statuses(result, blocks)
+    parallel = any(o is not None for o in own)
     return [
         {
             "run_id": block["run_id"],
@@ -544,6 +545,7 @@ def _delegation_rounds(result, blocks):
             "usage": block["usage"],
             "credits": block["credits"],
             "cost": block["cost"],
+            **({"status_source": "worker"} if parallel else {}),
         }
         for i, block in enumerate(blocks)
     ]

@@ -72,7 +72,8 @@ class Demo:
         self.secrets: list[str] = []
         if not self.fake:  # registry: the declared provider keys and an absolute config path
             names, literals = _declared_keys()
-            clash = sorted(n for n in names if n in ENV_ALLOW or n == "SUBAGENT_CONFIG")
+            own = (*ENV_ALLOW, "SUBAGENT_CONFIG", "XDG_CONFIG_HOME")
+            clash = sorted(n for n in names if n in own)
             if clash:  # names only, never values
                 raise SystemExit("refused: api_key_env names collide with variables the demo "
                                  f"sets itself: {', '.join(clash)}")

@@ -77,7 +77,13 @@ async def run_request(req: dict[str, Any]) -> dict[str, Any]:
             runner = real_dispatcher(cfg).dispatch(req, attempt, cfg)
         else:
             runner = fake_dispatch(req, attempt, cfg)
-        result = redact_obj(await _heartbeating(asyncio.ensure_future(runner)))
+        try:
+            result = redact_obj(await _heartbeating(asyncio.ensure_future(runner)))
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:  # noqa: BLE001 - a dispatch failure is a failed outcome
+            result = {"outcome": "failed", "run_id": None, "cost_usd": 0.0, "verified": False,
+                      "error": redact_obj(f"{type(exc).__name__}: {exc}")}
         audit("child_end", **base, attempt=attempt, outcome=result["outcome"],
               run_id=result["run_id"], cost_usd=result["cost_usd"], verified=result["verified"])
         ledger.set_attempt_state(rid, attempt, "ended")

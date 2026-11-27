@@ -204,9 +204,10 @@ class Gate:
         self.secrets: list[str] = []
         keys: list[str] = []
         self._pumps: list[threading.Thread] = []
+        self.scrubbed: list[str] = []  # run-dir files in which a key value had to be removed
         if args.dispatch == "real":
             declared, literals = provider_keys()
-            reserved = set(self.env) | set(ENV_ALLOW) | {"SUBAGENT_CONFIG"}
+            reserved = set(self.env) | set(ENV_ALLOW) | {"SUBAGENT_CONFIG", "XDG_CONFIG_HOME"}
             clash = sorted(n for n in declared if n in reserved)
             if clash:  # refused before any child starts; names only
                 raise SystemExit("refused: api_key_env names collide with variables the gate "
@@ -301,6 +302,7 @@ class Gate:
             inside = False
         if not inside:
             return True
+        self.scrubbed.append(path.name)
         tmp = path.with_name(path.name + ".scrub")
         try:
             if not stat.S_ISREG(os.lstat(tmp).st_mode):
@@ -326,7 +328,7 @@ class Gate:
             pass
 
     def spawn(self, name: str, *argv: str) -> subprocess.Popen[Any]:
-        piped = bool(self.secrets) and argv[0] == "gate_worker.py"
+        piped = self.args.dispatch == "real" and argv[0] == "gate_worker.py"
         with _signals_blocked():
             proc = subprocess.Popen([sys.executable, str(HERE / argv[0]), *argv[1:]],
                                     cwd=REPO,
@@ -465,10 +467,13 @@ class Gate:
         if leaked:
             print(f"FAIL: a passed key value is present in {trace.name} (outside the run dir; "
                   "not modified)", flush=True)
+        for name in self.scrubbed:
+            print(f"FAIL: a passed key value was found and removed from {name} "
+                  "(inside the run dir)", flush=True)
         proc = subprocess.run([sys.executable, str(HERE / "audit_gate.py"), "report",
                                "--log", str(self.audit_log), "--trace", str(trace)],
                               check=False, timeout=AUDIT_TIMEOUT, env=self.env)
-        return proc.returncode or (1 if leaked else 0)
+        return proc.returncode or (1 if leaked or self.scrubbed else 0)
 
 
 def main() -> int:

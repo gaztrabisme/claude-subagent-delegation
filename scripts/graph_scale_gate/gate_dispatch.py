@@ -20,6 +20,8 @@ from typing import Any
 
 from gate_common import redact_obj
 
+REPO = Path(__file__).resolve().parents[2]  # the worker runs with cwd=REPO
+
 TASK = ("Create a file named ok.txt in the workspace containing exactly the word OK. "
         "Do nothing else.")
 VERIFICATION = "test -s ok.txt"
@@ -61,11 +63,11 @@ class RealDispatcher:
         from subagent.guard.supervisor import Supervisor
         from subagent.runs import Registry
 
-        self.settings = config.load(Path.cwd())  # same call mcp_server makes at import
+        self.settings = config.load(None)  # as the gate's key lookup: no repo project file
         self.registry = Registry(self.settings)
         self.supervisor = Supervisor(self.settings, self.registry, trace=self.registry.trace)
         self.run_dir = Path(cfg["run_dir"])
-        self.trace_path = self.registry.trace.path
+        self.trace_path = _abs_trace(self.settings)
 
     async def serve_supervisor(self, task_group: Any) -> None:
         """Start the approval socket the worker hooks talk to (mcp_server._lifespan)."""
@@ -107,6 +109,8 @@ class RealDispatcher:
                     "verified": verified}
         except RegistryError:
             return failed
+        except Exception as exc:  # noqa: BLE001 - any failure is a failed run, text redacted
+            return {**failed, "error": redact_obj(f"{type(exc).__name__}: {exc}")}
         finally:
             if agent is not None:
                 with contextlib.suppress(Exception):  # a close failure must not hide the result
@@ -120,6 +124,9 @@ class RealDispatcher:
         except asyncio.CancelledError:
             stop.set()
             raise
+        except Exception as exc:  # noqa: BLE001 - never let an exception text carry a key
+            return {"outcome": "failed", "run_id": None, "cost_usd": 0.0, "verified": False,
+                    "error": redact_obj(f"{type(exc).__name__}: {exc}")}
 
 
 _real: RealDispatcher | None = None
@@ -132,13 +139,21 @@ def real_dispatcher(cfg: dict[str, Any]) -> RealDispatcher:
     return _real
 
 
-def real_trace_path() -> Path:
-    """The trace file a real run writes, resolved from Settings as Registry does."""
-    from subagent import config
+def _abs_trace(settings: Any) -> Path:
     from subagent.telemetry.trace import open_trace
 
-    settings = config.load(Path.cwd())
-    path = open_trace(settings.trace, settings.session_root).path
+    raw = settings.trace
+    if raw and raw.strip().lower() not in ("off", "0", "false", ""):
+        expanded = Path(raw).expanduser()
+        raw = str(expanded if expanded.is_absolute() else REPO / expanded)
+    path = open_trace(raw, settings.session_root).path
     if path is None:
         raise SystemExit("the subagent trace is off; the gate needs it on")
     return Path(path)
+
+
+def real_trace_path() -> Path:
+    """The trace file a real run writes, resolved against REPO (the worker's cwd)."""
+    from subagent import config
+
+    return _abs_trace(config.load(None))

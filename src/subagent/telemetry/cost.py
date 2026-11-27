@@ -106,10 +106,8 @@ class Pricing:
         m = re.sub(r"\[.*?\]$", "", model.strip())
         if m in self.models:
             return m
-        for name in sorted(self.models, key=len, reverse=True):
-            if m.startswith(name):
-                return name
-        return None
+        base = re.sub(r"-\d{8}$", "", m)
+        return base if base in self.models else None
 
     def rates(self, model: str) -> tuple[float, float, float]:
         spec = self.models[model]

@@ -11,6 +11,7 @@ from __future__ import annotations
 import argparse
 import datetime as dt
 import json
+import re
 import sys
 import tomllib
 from pathlib import Path
@@ -201,15 +202,12 @@ def _usage_counts(usage: dict[str, Any]) -> dict[str, int]:
 
 
 def _price_entry(models: dict[str, Any], model: str) -> dict[str, Any] | None:
-    """The longest [models] key equal to the model id, or a prefix ending at a '-' boundary."""
-    best: str | None = None
-    for key in models:
-        if not isinstance(key, str) or not isinstance(models[key], dict):
-            continue
-        boundary = model.startswith(key) and model[len(key) : len(key) + 1] == "-"
-        if (model == key or boundary) and (best is None or len(key) > len(best)):
-            best = key
-    return models[best] if best is not None else None
+    """The [models] entry whose key equals the id, or the id minus a trailing -YYYYMMDD."""
+    for cand in (model, re.sub(r"-\d{8}$", "", model)):
+        entry = models.get(cand)
+        if isinstance(entry, dict):
+            return entry
+    return None
 
 
 def _model_usd(model: str, totals: dict[str, int], pricing: dict[str, Any]) -> float | None:

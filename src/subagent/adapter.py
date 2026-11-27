@@ -50,6 +50,9 @@ _SAMPLING_KEYS = frozenset({
     "presence_penalty", "frequency_penalty", "repetition_penalty", "thinking",
 })
 
+# Sent by the live claude CLI (effort, context edits); the oMLX lane forwards neither.
+_EXTRA_STRIP_KEYS = frozenset({"output_config", "context_management"})
+
 _HOP_BY_HOP = {"connection", "keep-alive", "proxy-authenticate", "proxy-authorization", "te",
                "trailer", "trailers", "transfer-encoding", "upgrade", "host", "content-length"}
 
@@ -126,7 +129,7 @@ def strip_sampling(body: dict[str, Any], limit: int | None = None) -> dict[str, 
 
     Preserve identity on a no-op; discovery is the proxy handler's responsibility.
     """
-    removed = _SAMPLING_KEYS - {"max_tokens"}
+    removed = (_SAMPLING_KEYS - {"max_tokens"}) | _EXTRA_STRIP_KEYS
     if removed.isdisjoint(body) and (limit is None or body.get("max_tokens") == limit):
         return body
     out = {key: value for key, value in body.items() if key not in removed}
@@ -160,9 +163,7 @@ def adapt_body(name: str, path: str, raw: bytes, limit: int | None = None) -> by
     adapted = body
     for adapter_name in names:
         if adapter_name == STRIP_SAMPLING:
-            if path != "/v1/messages":
-                continue
-            adapted = strip_sampling(adapted, limit)
+            adapted = strip_sampling(adapted, limit if path == "/v1/messages" else None)
         else:
             adapted = ADAPTERS[adapter_name](adapted)
     if adapted is body:

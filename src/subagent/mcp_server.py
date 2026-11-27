@@ -226,6 +226,8 @@ def _goal_guard_hooks(agent):
         guard.lock()
         active["guard"] = guard
         agent.guard_context["protected"] = list(guard.protected)
+        # A goal agent has no report file to write: drop the delegate default grant.
+        agent.guard_context["state_allow"] = []
 
     def release_goal():
         guard = active.pop("guard", None)

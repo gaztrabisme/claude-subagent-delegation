@@ -1615,25 +1615,31 @@ def _report_name_escape(target: Path, workspace: Path, state_allow: frozenset[Pa
 
 
 def _state_allow_escapes(path: Path, state_root: frozenset[Path]) -> bool:
-    """True when an allowlisted state file is not a plain file in the real state dir.
+    """True when an allowlisted state file is not a plain file in the real state tree.
 
-    No `..` component; the state dir must be a real directory (not a symlink); the
-    file's real parent must be that directory; the file must not be a symlink and an
-    existing file must not be hardlinked elsewhere (st_nlink > 1).
+    No `..` component. The file may sit in a subdirectory of the state dir, but
+    every component from the workspace down to the file must be a real directory
+    (not a symlink), the file itself must not be a symlink, an existing file must
+    have st_nlink 1, and its real path must be exactly its workspace-relative path.
     """
     if ".." in path.parts:
         return True
     try:
         for root in state_root:
-            if os.path.normpath(str(path.parent)) != os.path.normpath(str(root)):
+            workspace = root.parent
+            try:
+                rel = Path(os.path.normpath(str(path))).relative_to(root)
+            except ValueError:
                 continue
-            if root.is_symlink():
-                return True
-            if Path(os.path.realpath(path.parent)) != Path(os.path.realpath(root)):
-                return True
-            if Path(os.path.realpath(root)) != root.parent.resolve() / root.name:
-                return True
+            current = workspace
+            for part in (root.name, *rel.parts[:-1]):
+                current = current / part
+                if current.is_symlink() or (current.exists() and not current.is_dir()):
+                    return True
             if path.is_symlink():
+                return True
+            expected = Path(os.path.realpath(workspace)) / root.name / rel
+            if Path(os.path.realpath(path)) != expected:
                 return True
             return bool(path.exists() and path.stat().st_nlink > 1)
     except (OSError, RuntimeError):

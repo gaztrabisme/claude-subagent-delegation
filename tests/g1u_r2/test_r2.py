@@ -87,16 +87,20 @@ def test_guard_parallel_tasks_without_credits_drop_out(tmp_path, monkeypatch):
 # ---- item 2: through the real autopilot with `parallel` ----------------------------
 
 
-def _parallel_autopilot(tmp_path, monkeypatch, credits, *, extras_writer=None, outline=False,
-                        test_review_wrong=False):
+def _parallel_autopilot(tmp_path, monkeypatch, credits, *, review_credits=None):
     root, tasks = make_repo(tmp_path)
     manifest = root / ".subagent" / "parallel.json"
     manifest.write_text(json.dumps({"tasks": tasks}), encoding="utf-8")
     settings = make_settings(root)
-    object.__setattr__(settings.loop, "auto_review", False)
+    object.__setattr__(settings.loop, "auto_review", review_credits is not None)
     trace = SimpleNamespace(set_context=lambda **kw: None, delegation=lambda **rec: None)
     server = SimpleNamespace(settings=settings,
                              registry=SimpleNamespace(trace=trace, agents=lambda: []))
+    if review_credits is not None:
+        monkeypatch.setattr(
+            loop, "do_review",
+            lambda *a, **k: {"verdict": "ok", "issues": [], "_runs": [],
+                             "worker_credits": review_credits})
     monkeypatch.setattr(loop, "Worker",
                         worker_class({"build a": credits.get("a"), "build b": credits.get("b")}))
     monkeypatch.setattr(loop, "open_live_view", lambda *a, **k: None)
@@ -190,3 +194,24 @@ def test_round_brief_key_absent_when_no_credits_reported():
     brief = loop._round_brief(1, {"status": "done"})
     assert "credits_invalid" not in brief
     assert "credits" not in brief
+
+
+# ---- reviewers' B2 probe: a priced code review must not hide an invalid task -------
+
+
+@pytest.mark.parametrize("position", ["a", "b"])
+@pytest.mark.parametrize("bad", BAD_VALUES, ids=BAD_IDS)
+def test_autopilot_parallel_invalid_task_with_priced_review_is_unknown(
+        tmp_path, monkeypatch, bad, position):
+    credits = {"a": 1.0, "b": 1.0, position: bad}
+    result, _ = _parallel_autopilot(tmp_path, monkeypatch, credits, review_credits=0.25)
+    assert result["status"] == "done", result
+    assert result["review"]["cycles"] == 1
+    assert result.get("worker_credits") is None
+
+
+def test_guard_autopilot_parallel_clean_tasks_with_priced_review_sum(tmp_path, monkeypatch):
+    result, _ = _parallel_autopilot(tmp_path, monkeypatch, {"a": 1.0, "b": 2.0},
+                                    review_credits=0.25)
+    assert result["review"]["cycles"] == 1
+    assert result["worker_credits"] == 3.25

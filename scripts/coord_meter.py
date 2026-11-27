@@ -406,7 +406,8 @@ def meter(
             "messages": sum(t["messages"] for t in own["models"].values()),
             "models": model_blocks,
             "tokens": role_tokens,
-            "usd": None if any(p is None for p in prices) else sum(prices),
+            "usd": sum(p for p in prices if p is not None),
+            "unpriced_models": sorted(m for m, p in zip(own["models"], prices) if p is None),
             "wall_minutes": wall,
             "active_minutes": active,
             "human_messages": own["human"],
@@ -443,7 +444,7 @@ def meter(
     for block in blocks.values():
         for key in TOKEN_KEYS:
             total_tokens[key] += block["tokens"][key]
-    role_usds = [block["usd"] for block in blocks.values()]
+    total_unpriced = sorted({m for b in blocks.values() for m in b["unpriced_models"]})
     out: dict[str, Any] = {
         "window": {"start": _iso_z(start), "end": _iso_z(end)},
         "sessions": list(sessions),
@@ -453,7 +454,8 @@ def meter(
         out["coordination"] = coordination
     out["total"] = {
         "tokens": total_tokens,
-        "usd": None if any(u is None for u in role_usds) else sum(role_usds),
+        "usd": sum(block["usd"] for block in blocks.values()),
+        "unpriced_models": total_unpriced,
         "messages": sum(block["messages"] for block in blocks.values()),
     }
     return out

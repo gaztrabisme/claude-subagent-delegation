@@ -70,11 +70,13 @@ def test_every_flat_price_key_is_validated(env, key, lit, rep, _id):
 @pytest.mark.parametrize(("lit", "rep", "_id"), BAD_LITERALS, ids=IDS)
 @pytest.mark.parametrize("leaf", ["input", "output", "cache_read"])
 def test_nested_api_equivalent_bad_rate_warns_with_the_dotted_key(env, lit, rep, _id, leaf):
+    good = {"input": "1.0", "output": "2.0", "cache_read": "0.1"}
+    good[leaf] = lit
+    leaves = "".join(f"{k} = {v}\n" for k, v in good.items())
     text = provider_block(
         "zed",
         'kind = "flat_plan"\nmonthly_usd = 20\n'
-        f"[providers.zed.pricing.api_equivalent]\ninput = 1.0\noutput = 2.0\ncache_read = 0.1\n"
-        f"{leaf} = {lit}\n",
+        f"[providers.zed.pricing.api_equivalent]\n{leaves}",
     )
     settings = _load(env, text)
     ae = _values(settings)["api_equivalent"]

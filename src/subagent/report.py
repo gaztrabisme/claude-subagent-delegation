@@ -467,7 +467,7 @@ def _entry_round(entry: Mapping[str, Any]) -> Any:
     for key in ("round_index", "round"):
         value = entry.get(key)
         if value is not None and not isinstance(value, (list, dict)):
-            return (key, value)
+            return value
     return None
 
 
@@ -496,9 +496,7 @@ def _builder_entries(delegations: list[Mapping[str, Any]]) -> dict[str, list[dic
         wide_ids: set[int] = set()
         for key, group in groups.items():
             distinct = len({e.get("run_id") for e in group})
-            shared = key is not None and (
-                len(group) > 1 if key[0] == "round_index" else distinct > 1
-            )
+            shared = key is not None and distinct > 1
             if is_mode_parallel or shared:
                 parallel_ids.update(id(e) for e in group)
                 if any(e.get("status") == "violated_tests" or bool(e.get("violations"))

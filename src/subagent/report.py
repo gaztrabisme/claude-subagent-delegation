@@ -197,10 +197,27 @@ def _run_row(rec: Mapping[str, Any], pricing: Pricing | None, cf_model: str | No
     usage = rec.get("usage") or {}
     raw = rec.get("provider") or rec.get("lane") or "?"
     provider = (aliases or {}).get(raw, raw)
-    input_t = int(usage.get("input") or 0)
-    output_t = int(usage.get("output") or 0)
-    cache_read_t = int(usage.get("cache_read") or 0)
-    cache_write_t = int(usage.get("cache_write") or 0)
+    bad_usage = [False]
+
+    def _count(value: Any) -> int:
+        if value is None:
+            return 0
+        try:
+            return int(value)
+        except (TypeError, ValueError, OverflowError):
+            bad_usage[0] = True
+            return 0
+
+    input_t = _count(usage.get("input"))
+    output_t = _count(usage.get("output"))
+    cache_read_t = _count(usage.get("cache_read"))
+    cache_write_t = _count(usage.get("cache_write"))
+    turns_t = _count(usage.get("turns"))
+    raw_calls = rec.get("tool_calls")
+    if raw_calls is not None and (
+        isinstance(raw_calls, bool) or not isinstance(raw_calls, (int, float))
+    ):
+        bad_usage[0] = True
     cost = rec.get("cost")
     cf: float | None = None
     if isinstance(cost, dict):
@@ -217,8 +234,9 @@ def _run_row(rec: Mapping[str, Any], pricing: Pricing | None, cf_model: str | No
         "ts": _ts(rec),
         "state": rec.get("state"),
         "finish_reason": rec.get("finish_reason"),
-        "turns": int(usage.get("turns") or 0),
-        "tool_calls": rec.get("tool_calls"),
+        "turns": turns_t,
+        "tool_calls": raw_calls if isinstance(raw_calls, (int, float)) else None,
+        "usage_invalid": bad_usage[0],
         "verification_passed": rec.get("verification_passed"),
         "input": input_t,
         "output": output_t,
@@ -441,11 +459,15 @@ def _is_pos_int(value: Any) -> bool:
     return isinstance(value, int) and not isinstance(value, bool) and value > 0
 
 
+def _is_nonzero_int(value: Any) -> bool:
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and value != 0
+
+
 def _entry_round(entry: Mapping[str, Any]) -> Any:
     for key in ("round_index", "round"):
         value = entry.get(key)
         if value is not None and not isinstance(value, (list, dict)):
-            return value
+            return (key, value)
     return None
 
 
@@ -473,7 +495,11 @@ def _builder_entries(delegations: list[Mapping[str, Any]]) -> dict[str, list[dic
         parallel_ids: set[int] = set()
         wide_ids: set[int] = set()
         for key, group in groups.items():
-            if is_mode_parallel or (key is not None and len(group) > 1):
+            distinct = len({e.get("run_id") for e in group})
+            shared = key is not None and (
+                len(group) > 1 if key[0] == "round_index" else distinct > 1
+            )
+            if is_mode_parallel or shared:
                 parallel_ids.update(id(e) for e in group)
                 if any(e.get("status") == "violated_tests" or bool(e.get("violations"))
                        for e in group):
@@ -561,7 +587,7 @@ def _run_roles(run_rows: list[dict[str, Any]],
     builder: dict[str, Any] = {
         "runs": 0, "verified_passed": 0, "pass_rate": None, "by_provider": {},
         "never_worked": 0, "unresolved": 0, "pass_rate_resolved": None,
-        "passed_after_retry": 0,
+        "passed_after_retry": 0, "unjudgeable_pre_s132": 0,
     }
     review = {"runs": 0, "verified_passed": 0}
     setup = {"runs": 0}
@@ -573,10 +599,11 @@ def _run_roles(run_rows: list[dict[str, Any]],
         if run_id in builders:
             items = entries.get(run_id, [])
             turns = row.get("turns", 1)
-            worked = (_is_pos_int(row.get("tool_calls")) or _is_pos_int(row.get("output"))
-                      or _is_pos_int(turns))
+            worked = (_is_nonzero_int(row.get("tool_calls"))
+                      or _is_nonzero_int(row.get("output")) or _is_nonzero_int(turns))
+            invalid = bool(row.get("usage_invalid"))
             finish = row.get("finish_reason")
-            if not worked and (
+            if not worked and not invalid and (
                 (isinstance(finish, str) and finish in _NEVER_WORKED)
                 or any(i["status"] == "backend_error" for i in items)
             ):
@@ -596,6 +623,9 @@ def _run_roles(run_rows: list[dict[str, Any]],
                 by_provider["unjudgeable_pre_s132"] = (
                     by_provider.get("unjudgeable_pre_s132", 0) + 1
                 )
+            if invalid:
+                builder["unresolved"] += 1
+                continue
             flag = row.get("verification_passed")
             results = [_entry_result(i, flag if isinstance(flag, bool) else None)
                        for i in items] or ["none"]
@@ -641,7 +671,11 @@ def _builder_line(run_roles: Mapping[str, Any]) -> str:
     passed = builder.get("verified_passed") or 0
     rate = builder.get("pass_rate")
     pct = "n/a" if rate is None else f"{rate * 100:.1f}%"
-    return f"builder runs: {passed} of {runs} verified ({pct})"
+    line = f"builder runs: {passed} of {runs} verified ({pct})"
+    unjudgeable = builder.get("unjudgeable_pre_s132") or 0
+    if unjudgeable:
+        line += f", {unjudgeable} unjudgeable (pre-S132 parallel)"
+    return line
 
 
 def _recorded_run_usd(delegations: list[Mapping[str, Any]],

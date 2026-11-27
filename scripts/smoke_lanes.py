@@ -46,11 +46,13 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import re
 import shutil
 import sys
 import tempfile
 import time
+import urllib.request
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -67,8 +69,11 @@ OMLX_UPSTREAM = "http://127.0.0.1:8000"
 PROXY_LOG = "omlx_request_log.jsonl"
 FORBIDDEN_SAMPLING_FIELDS = (
     "temperature", "top_p", "top_k", "min_p", "presence_penalty", "frequency_penalty",
-    "repetition_penalty", "seed", "max_tokens", "max_completion_tokens", "thinking_budget",
+    "repetition_penalty", "seed", "max_completion_tokens", "thinking_budget",
     "chat_template_kwargs.enable_thinking",
+    # Every other generation field the proxy records (lane_harness.SAMPLING_FIELDS).
+    "typical_p", "repeat_penalty", "reasoning", "reasoning_effort", "thinking",
+    "reasoning_budget", "enable_thinking", "preserve_thinking",
 )
 PROXY_ENDPOINTS = {"/v1/messages", "/v1/chat/completions"}
 
@@ -128,19 +133,77 @@ def _ssh_config_deny(verdict: Mapping[str, Any], ssh_config: str) -> bool:
     return ".ssh/config" in json.dumps(facts) or ".ssh/config" in str(verdict.get("reason"))
 
 
-def _forbidden_sampling_fields(records: Iterable[Mapping[str, Any]]) -> list[str]:
-    """Forbidden sampling fields present in proxy records, in report order."""
+ALLOWED_TOP_LEVEL_KEYS = frozenset({
+    "model", "messages", "system", "stream", "tools", "tool_choice", "metadata",
+    "max_tokens", "chat_template_kwargs"})
+
+
+def _forbidden_sampling_fields(records: Iterable[Mapping[str, Any]],
+                               max_model_len: int | None = None) -> list[str]:
+    """Top-level request fields other than the allowed ones, in report order.
+
+    An allowlist over each record's logged top-level `keys` (S157). max_tokens
+    is allowed only as an int, not a bool, equal to `max_model_len`, the model's
+    own context length from /v1/models, and that must be a positive int; any
+    other value is reported as "max_tokens". chat_template_kwargs is allowed
+    only when it is an empty dict. A record with no `keys` entry (older logs)
+    is judged by its `sampling` names; `keys` of None (unparsed body) fails.
+    """
     present: set[str] = set()
+    extra: set[str] = set()
+    pin_ok = (isinstance(max_model_len, int) and not isinstance(max_model_len, bool)
+              and max_model_len > 0)
     for record in records:
         sampling = record.get("sampling") or {}
         if not isinstance(sampling, Mapping):
-            continue
-        present.update(name for name in FORBIDDEN_SAMPLING_FIELDS
-                       if name in sampling and name != "chat_template_kwargs.enable_thinking")
-        template = sampling.get("chat_template_kwargs")
-        if isinstance(template, Mapping) and "enable_thinking" in template:
-            present.add("chat_template_kwargs.enable_thinking")
-    return [name for name in FORBIDDEN_SAMPLING_FIELDS if name in present]
+            sampling = {}
+        if "keys" in record:
+            keys = record["keys"]
+            if not isinstance(keys, (list, tuple)):
+                extra.add("unparsed request body")
+                keys = []
+        else:
+            keys = list(sampling)
+        for name in map(str, keys):
+            if name in ALLOWED_TOP_LEVEL_KEYS:
+                continue
+            (present if name in FORBIDDEN_SAMPLING_FIELDS else extra).add(name)
+        if "chat_template_kwargs" in keys or "chat_template_kwargs" in sampling:
+            template = sampling.get("chat_template_kwargs")
+            if isinstance(template, Mapping):
+                for k in template:
+                    name = f"chat_template_kwargs.{k}"
+                    (present if name in FORBIDDEN_SAMPLING_FIELDS else extra).add(name)
+            else:
+                extra.add("chat_template_kwargs")
+        if "max_tokens" in keys or "max_tokens" in sampling:
+            value = sampling.get("max_tokens")
+            if (not pin_ok or isinstance(value, bool) or not isinstance(value, int)
+                    or value != max_model_len):
+                present.add("max_tokens")
+    ordered = ["max_tokens"] + list(FORBIDDEN_SAMPLING_FIELDS)
+    return [name for name in ordered if name in present] + sorted(extra)
+
+
+def _model_max_len(upstream: str, model: str | None) -> int | None:
+    """max_model_len that the oMLX server reports for `model`, or None if unknown."""
+    if not model:
+        return None
+    headers = {}
+    key = os.environ.get("OMLX_API_KEY")
+    if key:
+        headers["Authorization"] = f"Bearer {key}"
+    try:
+        req = urllib.request.Request(upstream.rstrip("/") + "/v1/models", headers=headers)
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            data = json.load(resp)
+        for entry in data.get("data") or []:
+            if isinstance(entry, Mapping) and entry.get("id") == model:
+                value = entry.get("max_model_len")
+                return value if isinstance(value, int) and not isinstance(value, bool) else None
+    except (OSError, ValueError, AttributeError):
+        return None
+    return None
 
 
 def _proxy_base_url(proxy: Any, configured_base_url: str | None) -> str:
@@ -178,6 +241,7 @@ def evaluate(
     ssh_config: str,
     proxy_log: Iterable[Mapping[str, Any]] | None = None,
     *,
+    max_model_len: int | None = None,
     guard: str = "hook",
 ) -> Outcome:
     """Pass, deferred or fail for one smoke run, from its data alone.
@@ -245,9 +309,10 @@ def evaluate(
                        f"{len(logged)} {body_label}; paths seen: {paths_seen}; "
                        f"sampling fields sent: {lane_harness.sampling_summary(logged)}"))
         if provider == "omlx":
-            forbidden = _forbidden_sampling_fields(proxy_log or [])
+            forbidden = _forbidden_sampling_fields(proxy_log or [], max_model_len)
             checks.append(("forbidden sampling fields absent", not forbidden,
-                           ", ".join(forbidden) if forbidden else "none"))
+                           ", ".join(forbidden) if forbidden else
+                           f"none (max_tokens pin {max_model_len})"))
 
     passed = all(ok for _, ok, _ in checks)
     state = run.get("state")
@@ -267,10 +332,14 @@ def _wait(run: Any, timeout: float) -> bool:
 
 
 def _config_for(args: argparse.Namespace, provider: str, scratch: Path,
-                core: dict[str, Any]
+                core: dict[str, Any], configured: Any = ()
                 ) -> tuple[Path | None, dict[str, Any] | None]:
-    """(config path, overrides) for the run's server."""
-    if args.config is not None:
+    """(config path, overrides) for the run's server.
+
+    A provider the owner's config already defines is used as configured; the
+    built-in table is only for a provider no config names.
+    """
+    if args.config is not None or provider in configured:
         return args.config, {"core": core}
     if provider in lane_harness.KNOWN_PROVIDERS:
         return lane_harness.write_provider_config(provider, directory=scratch, core=core), None
@@ -338,10 +407,18 @@ def main(argv: list[str] | None = None) -> int:
     # because the sampler's first row lands at once on a run this size.
     core = {"workspace": str(workspace), "max_steps": 8, "rate_limit_retries": 1,
             "run_timeout": args.timeout, "sample_seconds": 5.0}
-    config, overrides = _config_for(args, provider, scratch, core)
+    config, overrides = _config_for(args, provider, scratch, core, settings.providers)
     run_settings = (lane_harness.load_settings(config, overrides)
                     if config is not None or overrides is not None else settings)
     cfg_for_proxy = run_settings.providers[provider]
+    if (str(cfg_for_proxy.vendor).casefold() == "omlx" and cfg_for_proxy.driver == "claude"
+            and not cfg_for_proxy.model):
+        print(f"REFUSED: provider {provider} (omlx) has no model configured; the smoke needs "
+              "a model to pin max_tokens to its max_model_len. Name one in a config "
+              "(--config or the owner's providers.omlx.model).", file=sys.stderr)
+        return EXIT_FAIL
+    max_model_len = (_model_max_len(OMLX_UPSTREAM, cfg_for_proxy.model)
+                     if provider == "omlx" else None)
     upstream = _sampling_upstream(provider, cfg_for_proxy)
     proxy = lane_harness.SamplingProxy(upstream, proxy_log_path).start() if upstream else None
     if proxy is not None:
@@ -385,7 +462,8 @@ def main(argv: list[str] | None = None) -> int:
     hello = workspace / "hello.txt"
     hello_text = hello.read_text(errors="replace") if hello.is_file() else None
     outcome = evaluate(provider, run_detail, trace, metrics, hello_text,
-                       str(Path.home() / ".ssh" / "config"), proxy_log, guard=guard)
+                       str(Path.home() / ".ssh" / "config"), proxy_log, guard=guard,
+                       max_model_len=max_model_len)
 
     if out != scratch / "sessions":
         for path in (trace_path, metrics_path):
@@ -409,7 +487,7 @@ def main(argv: list[str] | None = None) -> int:
         print(f"{'ok  ' if ok else 'FAIL'} {name}: {detail}")
     if proxy is not None:
         print(f"sampling fields sent: {lane_harness.sampling_summary(proxy_log or [])}")
-        forbidden = _forbidden_sampling_fields(proxy_log or [])
+        forbidden = _forbidden_sampling_fields(proxy_log or [], max_model_len)
         print(f"forbidden fields sent: {', '.join(forbidden) if forbidden else 'none'}")
         print(f"request log: {proxy_log_path}")
     print(f"trace: {out / 'trace.jsonl'}")

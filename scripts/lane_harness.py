@@ -310,8 +310,11 @@ KNOWN_PROVIDERS: dict[str, dict[str, Any]] = {
     },
     "omlx": {
         "driver": "claude", "vendor": "omlx", "local": True,
-        "base_url": "http://127.0.0.1:8000/v1",
-        "model": "Qwen3.6-35B-A3B-OptiQ-4bit-REAP-19B",
+        # An origin: the claude CLI appends /v1/messages itself. No model and no
+        # adapter here: a run on this entry sends unstripped requests, so
+        # smoke_lanes refuses it before any request; the owner's config supplies
+        # the model and "strip_sampling".
+        "base_url": "http://127.0.0.1:8000",
         "api_key_env": "OMLX_API_KEY",
         "health": {"kind": "omlx", "url": "http://127.0.0.1:8000/api/status",
                    "cold_load_seconds": 120},

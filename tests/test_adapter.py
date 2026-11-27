@@ -156,12 +156,21 @@ def test_adapter_strip_sampling_passes_non_object_bodies_through(raw):
 
 
 @pytest.mark.parametrize("path", [
-    "/v1/models", "/v1/chat/completions", "/v1/messages/count_tokens",
+    "/v1/models", "/v1/chat/completions",
     "/other/v1/messages", "/v1/messages/other",
 ])
 def test_adapter_strip_sampling_passes_other_paths_through(path, sampling_body):
     raw = json.dumps(sampling_body).encode()
     assert adapter.adapt_body("strip_sampling", path, raw) is raw
+
+
+def test_adapter_strip_sampling_strips_count_tokens_without_a_pin(sampling_body):
+    """TCR-STRIP-1: count_tokens loses the generation settings too; the client max_tokens
+    stays (no pin there) and nothing is added."""
+    raw = json.dumps(sampling_body).encode()
+    out = json.loads(adapter.adapt_body("strip_sampling", "/v1/messages/count_tokens", raw))
+    assert out == {key: value for key, value in sampling_body.items()
+                   if key not in SAMPLING_SETTINGS or key == "max_tokens"}
 
 
 def test_adapter_sequence_folds_system_then_strips_sampling(sampling_body):
@@ -178,7 +187,9 @@ def test_adapter_sequence_preserves_fold_system_on_count_tokens(sampling_body):
     raw = json.dumps(sampling_body).encode()
     out = json.loads(adapter.adapt_body(
         "fold_system,strip_sampling", "/v1/messages/count_tokens", raw, 262144))
-    assert out == adapter.fold_system(sampling_body)
+    folded = adapter.fold_system(sampling_body)
+    assert out == {key: value for key, value in folded.items()
+                   if key not in SAMPLING_SETTINGS or key == "max_tokens"}
 
 
 def test_adapter_sequence_applies_transforms_in_listed_order(monkeypatch):
@@ -393,14 +404,16 @@ def test_adapter_proxy_cache_hit_does_not_wait_for_other_model_discovery(
     assert mock_endpoint.hits[models_path] == 2
 
 
-def test_adapter_proxy_count_tokens_never_discovers_or_strips_sampling(
+def test_adapter_proxy_count_tokens_never_discovers_but_strips_sampling(
     mock_endpoint, sampling_body,
 ):
     path = "/omlx/v1/messages/count_tokens"
     mock_endpoint.routes[path] = (200, {"type": "message"})
     url = adapter.proxy_url("strip_sampling", mock_endpoint.url("omlx"))
     _post_body(url, sampling_body, path="/v1/messages/count_tokens")
-    assert json.loads(mock_endpoint.bodies[path]) == sampling_body
+    assert json.loads(mock_endpoint.bodies[path]) == {
+        key: value for key, value in sampling_body.items()
+        if key not in SAMPLING_SETTINGS or key == "max_tokens"}
     assert mock_endpoint.hits["/omlx/v1/models"] == 0
 
 

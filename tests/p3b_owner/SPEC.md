@@ -30,3 +30,8 @@ checkable.
      S71, S72, S90, S92, S96, S100, S109, S122, S135).
 
    A fixture of their ruling lines pins this.
+5. **Suffixed ids (coordinator).** A heading such as `## S90b` has the id `S90b`, not `S90`.
+   - It lists its own id in the listing.
+   - It counts as its own section in `owner_answers`. When `S90` and `S90b` are both added in the window and both carry
+     a ruling, the count is 2.
+   - The listing holds `S90` once and `S90b` once, never `S90` twice.

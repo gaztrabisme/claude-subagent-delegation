@@ -538,16 +538,22 @@ def test_guard_a_real_zero_rate_is_a_free_model_not_unpriced():
 
 
 def test_report_counterfactual_for_a_rejected_rate_model_is_unknown(env, monkeypatch):
-    text = (
-        provider_block("nat")
-        + '[pricing]\ncounterfactual = "good"\n'
-        + "[pricing.models.good]\ninput = 1.0\noutput = 2.0\n"
-        + "[pricing.models.bad]\ninput = nan\noutput = 2.0\n"
+    models = (
+        "[pricing.models.good]\ninput = 1.0\noutput = 2.0\n"
+        "[pricing.models.bad]\ninput = nan\noutput = 2.0\n"
     )
     usage = {"input": 1000, "output": 1000}
     recs = [run_rec("r1", "nat", usage=usage, cost={"counterfactual_usd": 0.5}, model="bad"),
             run_rec("r2", "nat", usage=usage, cost={"counterfactual_usd": 0.5}, model="good")]
-    rows, *_ = _rows(env, monkeypatch, text, recs)
+    # The counterfactual model is the configured one, whatever the run's own model.
+    bad_text = provider_block("nat") + '[pricing]\ncounterfactual = "bad"\n' + models
+    rows, *_ = _rows(env, monkeypatch, bad_text, recs)
     by = {r["run_id"]: r for r in rows}
-    assert by["r2"]["counterfactual_usd"] == pytest.approx((1000 * 1.0 + 1000 * 2.0) / M)
     assert by["r1"]["counterfactual_usd"] is None
+    assert by["r2"]["counterfactual_usd"] is None
+    good_text = provider_block("nat") + '[pricing]\ncounterfactual = "good"\n' + models
+    rows, *_ = _rows(env, monkeypatch, good_text, recs)
+    by = {r["run_id"]: r for r in rows}
+    want = (1000 * 1.0 + 1000 * 2.0) / M
+    assert by["r1"]["counterfactual_usd"] == pytest.approx(want)
+    assert by["r2"]["counterfactual_usd"] == pytest.approx(want)

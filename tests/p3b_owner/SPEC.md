@@ -1,27 +1,32 @@
-# P3b: close P3's miscount residual (M-G, 2026-11-27; S153)
+# P3b: close P3's miscount residual (M-G, 2026-11-27; S153; revised before lock after the test writer's findings)
 
-`tests/p3_owner/SPEC.md` still holds. P3b tightens two of its forms and makes the reading checkable.
+`tests/p3_owner/SPEC.md` still holds, and its locked tests keep passing. P3b narrows one form and makes the reading
+checkable.
 
-1. **Form 3 is anchored.** "the owner:" or "**the owner:**" counts only in one of these positions:
-   - at the start of the line, after optional spaces, an optional list marker (`-`, `*`, `1.`) and optional `**`;
-   - right after an opening parenthesis `(`.
-
-   A word directly before it does not count. These do not count:
+1. **Form 3 refuses a question context.** "the owner:" or "**the owner:**" does not count when the word directly before it
+   (ignoring `**` and one space, case-insensitive) is `on`, `for`, `to`, `ask`, `asks` or `asked`. These do not
+   count:
    - `Waiting on the owner: "x"`
    - `**For the owner:** "x"`
    - `Question for the owner: "keep?"`
    - `Ask the owner: is "x" ok`
 
-   A quote must still follow later on the line.
-2. **Form 2 counts only on the section's heading line** (the `## S<n>` line). A "(the owner and <role>, <date>)" in body
-   prose, such as a citation of an earlier ruling, does not count.
-3. **Listing.** A new optional flag, `--owner-sections-out FILE`, writes a JSON list of the S ids counted in
-   `owner_answers`, in the order they appear. The main report's JSON shape and key order are unchanged; the locked T12
-   tests pin them. Without the flag, nothing new is written.
-4. **The verification reading is unchanged.** Over the wave window (the command quoted in P3's spec) `owner_answers` is
-   still 5, and the listed sections are S96, S100, S109, S122 and S135. Over all of S1–S152, the 19 sections P3's
-   reviewers found (S43, S46, S47, S48, S55, S56, S59, S63, S64, S70, S71, S72, S90, S92, S96, S100, S109, S122, S135)
-   all still match. Pin this with a fixture of those sections' ruling lines.
+   Every other position counts as in P3:
+   - start of line, or after a list marker;
+   - after `(`;
+   - after a sentence, as in S70's `… . the owner: "Keep the trial …"`;
+   - after a heading title, as in the locked p3_owner heading cases.
 
-The locked tests in tests/t12, tests/rr12_t12_noread and tests/p3_owner keep passing. If one of them conflicts with
-items 1 and 2, report it as a test change request; do not edit it.
+   A quote must still follow later on the line.
+2. **Form 2 is unchanged from P3.** It counts in a heading or in the body. A body citation of an earlier ruling is a
+   known over-count. Item 3 makes it visible, and the wave review checks the listing.
+3. **Listing.** A new optional flag, `--owner-sections-out FILE`, writes a JSON list of the S ids counted in
+   `owner_answers`, one entry per counted heading, in the order they appear. The main report's JSON shape and key order
+   are unchanged; the locked T12 tests pin them. Without the flag, nothing new is written.
+4. **Verification reading.**
+   - Over the wave window (the command quoted in P3's spec), `owner_answers` is 5 and the listing is S96, S100, S109,
+     S122, S135.
+   - All 19 historical sections P3's reviewers found still match (S43, S46, S47, S48, S55, S56, S59, S63, S64, S70,
+     S71, S72, S90, S92, S96, S100, S109, S122, S135).
+
+   A fixture of their ruling lines pins this.

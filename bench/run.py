@@ -359,15 +359,12 @@ def delegation_fields(records: list[dict], runs: list[dict] | None = None,
         tokens["cache"] += (_num(usage, "cache_read", "cache_read_input_tokens") or 0) + \
             (_num(usage, "cache_write", "cache_creation_input_tokens") or 0)
         credits += _num(record, "credits_total") or 0
-        cost = record.get("cost_total") or {}
-        if cost or record.get("rounds"):
-            # no rounds and no cost_total: did no work, adds nothing; rounds
-            # without a cost_total: the cost is unknown
-            cf = _num(cost, "counterfactual_usd")
-            if cf is None:
-                cf_unknown = True
-            else:
-                counterfactual += cf
+        # a record with no cost_total, or one lacking the value, is unknown
+        cf = _num(record.get("cost_total") or {}, "counterfactual_usd")
+        if cf is None:
+            cf_unknown = True
+        else:
+            counterfactual += cf
         rounds += len(record.get("rounds") or [])
         reviews += len(record.get("reviews") or [])
         if isinstance(record.get("verified_pass"), bool):
@@ -375,12 +372,9 @@ def delegation_fields(records: list[dict], runs: list[dict] | None = None,
     if config_path is not None:
         usd = subagent_report.worker_usd(config_path, [*records, *(runs or [])])
     else:
-        # a record with no rounds and no cost_total did no work and adds
-        # nothing; one with rounds but no cost_total, or a cost_total that
-        # lacks provider_usd, is unpriced
-        parts = [_num(r.get("cost_total"), "provider_usd") for r in records
-                 if r.get("cost_total") or r.get("rounds")]
-        usd = None if not parts or any(x is None for x in parts) else round(sum(parts), 4)
+        # any record with no cost_total, or one lacking provider_usd, is unpriced
+        parts = [_num(r.get("cost_total") or {}, "provider_usd") for r in records]
+        usd = None if any(x is None for x in parts) else round(sum(parts), 4)
     return {
         "worker_provider": provider,
         "worker_tokens_in": tokens["in"] or None,

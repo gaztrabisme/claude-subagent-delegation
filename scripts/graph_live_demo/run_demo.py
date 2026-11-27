@@ -25,7 +25,13 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 TERMINAL = {"completed", "failed", "cancelled", "budget_exhausted"}
+_BLOCKED = {signal.SIGTERM, signal.SIGHUP, signal.SIGINT}
+PS_TIMEOUT = 30
 _CODE = "import sys; from subagent.cli import main; sys.exit(main(sys.argv[1:]))"
+
+
+def _unblock_signals() -> None:
+    signal.pthread_sigmask(signal.SIG_SETMASK, ())
 
 
 def free_port() -> int:
@@ -95,12 +101,19 @@ class Demo:
     def start_fake_worker(self) -> None:
         self.cli("server", "start")
         with open(self.run_dir / "worker.log", "ab") as log:
-            self.worker_proc = subprocess.Popen(
-                [sys.executable, "-P", "-c", _CODE, "graph", "worker", "--dispatcher", "fake",
-                 "--fake-script", str(self.fake_script), "--address", self.address,
-                 "--state-dir", str(self.state)],
-                cwd=self.project, stdin=subprocess.DEVNULL, stdout=log,
-                stderr=subprocess.STDOUT, start_new_session=True)
+            # Block signals so none lands between spawn and recording the pid; the child
+            # clears the mask before exec.
+            old = signal.pthread_sigmask(signal.SIG_BLOCK, _BLOCKED)
+            try:
+                self.worker_proc = subprocess.Popen(
+                    [sys.executable, "-P", "-c", _CODE, "graph", "worker", "--dispatcher",
+                     "fake", "--fake-script", str(self.fake_script), "--address", self.address,
+                     "--state-dir", str(self.state)],
+                    cwd=self.project, stdin=subprocess.DEVNULL, stdout=log,
+                    stderr=subprocess.STDOUT, start_new_session=True,
+                    preexec_fn=_unblock_signals)
+            finally:
+                signal.pthread_sigmask(signal.SIG_SETMASK, old)
         deadline = time.time() + 40
         while time.time() < deadline:
             if self.worker_proc.pid in self.worker_pids():
@@ -149,7 +162,7 @@ class Demo:
             raise SystemExit(128 + signum)
 
         previous = {sig: signal.signal(sig, on_signal)
-                    for sig in (signal.SIGTERM, signal.SIGHUP)}
+                    for sig in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT)}
         try:
             return self._run()
         finally:
@@ -298,7 +311,7 @@ def _alive(pid: int) -> bool:
     except OSError:
         return False
     out = subprocess.run(["ps", "-o", "stat=", "-p", str(pid)], capture_output=True,
-                         text=True).stdout.strip()
+                         text=True, timeout=PS_TIMEOUT).stdout.strip()
     return bool(out) and not out.startswith("Z")
 
 

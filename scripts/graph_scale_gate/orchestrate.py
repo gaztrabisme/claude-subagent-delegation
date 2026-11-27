@@ -45,6 +45,8 @@ SERVER_PATTERN = re.compile(
     r"matcher.{0,80}(?:error|failed|panic)|(?:error|failed|panic).{0,80}matcher",
     re.IGNORECASE)
 ENV_ALLOW = ("PATH", "HOME", "LANG", "TERM", "TMPDIR")
+PS_TIMEOUT = 30
+AUDIT_TIMEOUT = 600
 PYTHON_PATTERN = re.compile(r"Traceback \(most recent call last\)|^(ERROR|CRITICAL)\b")
 
 
@@ -52,6 +54,17 @@ def free_port() -> int:
     with socket.socket() as s:
         s.bind(("127.0.0.1", 0))
         return int(s.getsockname()[1])
+
+
+def provider_key_names() -> list[str]:
+    """Names (never values) of the `api_key_env` variables the loaded config declares."""
+    try:
+        from subagent import config
+    except ImportError:
+        sys.path.insert(0, str(REPO / "src"))
+        from subagent import config
+    settings = config.load(REPO)
+    return sorted({n for cfg in settings.providers.values() for n in cfg.api_key_envs})
 
 
 def alive(pid: int) -> bool:
@@ -66,7 +79,7 @@ def alive(pid: int) -> bool:
 
 def descendants(pid: int) -> list[int]:
     out = subprocess.run(["ps", "-axo", "pid=,ppid="], capture_output=True, text=True,
-                         check=False).stdout
+                         check=False, timeout=PS_TIMEOUT).stdout
     children: dict[int, list[int]] = {}
     for line in out.splitlines():
         parts = line.split()
@@ -164,6 +177,17 @@ class Gate:
         self.env = {**base, "GATE_AUDIT_LOG": str(self.audit_log),
                     "GATE_CONFIG": str(self.run_dir / "config.json"),
                     "PYTHONUNBUFFERED": "1"}
+        # Only the worker child (real dispatch) also gets the provider key variables that are
+        # set here, plus SUBAGENT_CONFIG. Names only are ever logged; values never.
+        self.worker_env = dict(self.env)
+        if args.dispatch == "real":
+            names = [n for n in provider_key_names() if n in os.environ]
+            if "SUBAGENT_CONFIG" in os.environ:
+                names.append("SUBAGENT_CONFIG")
+            for name in names:
+                self.worker_env[name] = os.environ[name]
+            print(f"worker environment passes: {', '.join(names) or 'no extra variables'}",
+                  flush=True)
         os.environ.update(GATE_AUDIT_LOG=self.env["GATE_AUDIT_LOG"])
         self.cfg: dict[str, Any] = {
             "address": f"127.0.0.1:{self.port}", "run_dir": str(self.run_dir),
@@ -217,7 +241,9 @@ class Gate:
     def spawn(self, name: str, *argv: str) -> subprocess.Popen[Any]:
         with _signals_blocked():
             proc = subprocess.Popen([sys.executable, str(HERE / argv[0]), *argv[1:]],
-                                    cwd=REPO, env=self.env, stdout=self.log(f"{name}.log"),
+                                    cwd=REPO,
+                                    env=self.worker_env if argv[0] == "gate_worker.py"
+                                    else self.env, stdout=self.log(f"{name}.log"),
                                     stderr=subprocess.STDOUT, start_new_session=True,
                                     preexec_fn=_unblock)
             self.tracked.add(proc.pid)
@@ -340,7 +366,7 @@ class Gate:
         print(f"audit log: {self.audit_log}\ntrace: {trace}", flush=True)
         proc = subprocess.run([sys.executable, str(HERE / "audit_gate.py"), "report",
                                "--log", str(self.audit_log), "--trace", str(trace)],
-                              check=False)
+                              check=False, timeout=AUDIT_TIMEOUT)
         return proc.returncode
 
 

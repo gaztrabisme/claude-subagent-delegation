@@ -15,8 +15,7 @@ uv run --extra graph python scripts/graph_scale_gate/orchestrate.py --dispatch r
 
 Useful flags: `--deepseek-total 20` (the rest are omlx), `--budget-cap 0.30`,
 `--deepseek-estimate 0.05`, `--timeout <seconds>`, `--run-root <dir>`, `--port <n>`,
-`--trace <file>` (real mode defaults to the Settings trace). `TEMPORAL_BIN` overrides
-`/opt/homebrew/bin/temporal`. Each run writes everything under
+`--trace <file>` (real mode defaults to the Settings trace). The Temporal CLI is taken from `TEMPORAL_BIN`, else from `PATH`. Each run writes everything under
 `scripts/graph_scale_gate/.runs/gate-<mode>-<time>/` (git-ignored): `audit.jsonl`, logs,
 `temporal.db`, `ledger.sqlite3`, `fake_trace.jsonl` (fake only), `workspaces/` (real only).
 Exit code 0 means all six conditions passed.

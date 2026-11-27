@@ -114,10 +114,45 @@ class BackgroundAndUndo(Sandbox):
         fallback_dirs = [subagent_config.SHORT_SOCKET_ROOT / f"subagent-{os.getuid()}",
                          subagent_config.SHORT_SOCKET_ROOT / f"u{os.getuid():x}"]
 
+        import re
+        import subprocess
+
+        from subagent.process_tree import descendant_pids
+
+        uid_dir = fallback_dirs[0]
+
+        def own_pids():
+            """The background runner's pid (current.json) and every descendant of it."""
+            try:
+                runner = json.loads((root / ".subagent" / "current.json").read_text())["pid"]
+            except (OSError, ValueError, KeyError):
+                return set()
+            return {runner, *descendant_pids(runner)}
+
+        def lsof_sockets(pids):
+            """Unix socket paths the given pids hold, for the compact random-name form."""
+            if not pids:
+                return set()
+            out = subprocess.run(
+                ["lsof", "-nP", "-U", "-a", "-p", ",".join(map(str, sorted(pids))), "-Fn"],
+                capture_output=True, text=True).stdout
+            return {line[1:] for line in out.splitlines() if line.startswith("n/")}
+
         def sockets():
+            """Sockets that belong to this run: in its private session root, or a fallback
+            socket named a-<pid>-<n>.sock for the runner or one of its descendants, or (the
+            compact form, which carries no pid) one a runner process holds open. Sockets other
+            processes of this user create in the shared fallback directories do not count."""
             found = set(session_root.glob("a[0-9a-f]*"))
-            for directory in fallback_dirs:
-                found.update(path for path in directory.glob("*") if path.is_socket())
+            pids = own_pids()
+            for path in uid_dir.glob("*"):
+                named = re.fullmatch(r"a-(\d+)-\d+\.sock", path.name)
+                if path.is_socket() and named and int(named.group(1)) in pids:
+                    found.add(path)
+            compact = fallback_dirs[1]
+            if any(p.is_socket() for p in compact.glob("*")):
+                held = lsof_sockets(pids)
+                found.update(p for p in compact.glob("*") if p.is_socket() and str(p) in held)
             return found
 
         before = sockets()

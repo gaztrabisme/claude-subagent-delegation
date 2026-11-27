@@ -519,8 +519,9 @@ def test_delegation_fields_sum_the_worker_side():
     assert fields["worker_tokens_out"] == 250
     assert fields["worker_tokens_cache"] == 300
     assert fields["worker_credits"] == pytest.approx(15.5)
-    assert fields["worker_usd"] == pytest.approx(0.1)
-    assert fields["counterfactual_usd"] == pytest.approx(0.2)
+    # M-G rule: a record that ran rounds but has no cost_total has an unknown cost, never $0
+    assert fields["worker_usd"] is None
+    assert fields["counterfactual_usd"] is None
     assert fields["rounds"] == 3
     assert fields["reviews"] == 1
     assert fields["verified_pass"] is True

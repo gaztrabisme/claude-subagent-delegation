@@ -32,7 +32,7 @@ def _config_literals(cfg: dict[str, Any]) -> list[str]:
         return []
     try:  # literal provider api_key values are secrets too (best effort; values never printed)
         from subagent import config
-        settings = config.load(None)
+        settings = config.load_paths([Path(p) for p in cfg.get("config_paths") or []])
         return [c.api_key_default for c in settings.providers.values()
                 if getattr(c, "api_key_default", None)]
     except Exception:  # noqa: BLE001 - redaction must not stop the run

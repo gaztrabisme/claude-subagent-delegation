@@ -44,7 +44,17 @@ def _declared_keys() -> tuple[list[str], list[str]]:
     """(key names, literal api_key values) from the user config and the SUBAGENT_CONFIG file
     only (never a repo file)."""
     from subagent import config
-    settings = config.load(None)
+    # The child gets XDG_CONFIG_HOME only when a user config sits there (see Demo); without it
+    # the child reads ~/.config. Resolve under the same view so the demo reads what it reads.
+    xdg = os.environ.get("XDG_CONFIG_HOME", "").strip()
+    hidden = bool(xdg) and not (Path(xdg).expanduser() / "subagent" / "config.toml").is_file()
+    saved = os.environ.pop("XDG_CONFIG_HOME", None) if hidden else None
+    try:
+        paths = [Path(os.path.abspath(p)) for p in config.config_paths(None)]
+    finally:
+        if saved is not None:
+            os.environ["XDG_CONFIG_HOME"] = saved
+    settings = config.load_paths(paths)
     names = sorted({n for cfg in settings.providers.values() for n in cfg.api_key_envs})
     literals = [cfg.api_key_default for cfg in settings.providers.values()
                 if getattr(cfg, "api_key_default", None)]
@@ -83,7 +93,7 @@ class Demo:
                 os.environ["SUBAGENT_CONFIG"] = self.env["SUBAGENT_CONFIG"]
             xdg = os.environ.get("XDG_CONFIG_HOME", "").strip()
             if xdg and (Path(xdg).expanduser() / "subagent" / "config.toml").is_file():
-                # the child must read the same user config the lookup above read
+                # the child discovers its own config: it must read the files resolved above
                 self.env["XDG_CONFIG_HOME"] = os.path.abspath(os.path.expanduser(xdg))
             for name in names:
                 if os.environ.get(name):

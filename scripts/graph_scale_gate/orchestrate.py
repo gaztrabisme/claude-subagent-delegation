@@ -66,23 +66,34 @@ def free_port() -> int:
 
 def provider_key_names() -> list[str]:
     """Names (never values) of the `api_key_env` variables the loaded config declares."""
-    return provider_keys()[0]
+    return resolve_config()[0]
 
 
-def provider_keys() -> tuple[list[str], list[str]]:
-    """(`api_key_env` names, literal `api_key` values) the loaded config declares."""
+def resolve_config() -> tuple[list[str], list[str], list[str], Path]:
+    """Resolve the config once: (key names, literal api_key values, absolute config files, trace).
+
+    Only the user config and the SUBAGENT_CONFIG file are layered (project_root=None, so
+    REPO/.subagent/config.toml, a writable runtime location, is never read). The worker is given
+    the file list and the trace path and discovers nothing itself."""
     try:
         from subagent import config
     except ImportError:
         sys.path.insert(0, str(REPO / "src"))
         from subagent import config
-    # Only the user config and the SUBAGENT_CONFIG file name keys; REPO/.subagent/config.toml is
-    # a writable runtime location and is never read for this (project_root=None skips it).
-    settings = config.load(None)
+    from gate_dispatch import _abs_trace
+
+    paths = [Path(os.path.abspath(p)) for p in config.config_paths(None)]
+    here = os.getcwd()
+    os.chdir(REPO)  # relative values in the files resolve against REPO, as in the worker
+    try:
+        settings = config.load_paths(paths)
+        trace = _abs_trace(settings)
+    finally:
+        os.chdir(here)
     names = sorted({n for cfg in settings.providers.values() for n in cfg.api_key_envs})
     literals = sorted({cfg.api_key_default for cfg in settings.providers.values()
                        if getattr(cfg, "api_key_default", None)}, key=len, reverse=True)
-    return names, literals
+    return names, literals, [str(p) for p in paths], trace
 
 
 def alive(pid: int) -> bool:
@@ -199,31 +210,33 @@ class Gate:
                     "GATE_CONFIG": str(self.run_dir / "config.json"),
                     "PYTHONUNBUFFERED": "1"}
         # Only the worker child (real dispatch) also gets the provider key variables that are
-        # set here, plus SUBAGENT_CONFIG. Names only are ever logged; values never.
+        # set here. Names only are ever logged; values never.
         self.worker_env = dict(self.env)
         self.secrets: list[str] = []
         keys: list[str] = []
+        cfg_paths: list[str] = []
+        real_trace: Path | None = None
+        self.trace: Path | None = None
         self._pumps: list[threading.Thread] = []
         self.scrubbed: list[str] = []  # run-dir files in which a key value had to be removed
         if args.dispatch == "real":
-            declared, literals = provider_keys()
+            declared, literals, cfg_paths, real_trace = resolve_config()
             reserved = set(self.env) | set(ENV_ALLOW) | {"SUBAGENT_CONFIG", "XDG_CONFIG_HOME"}
             clash = sorted(n for n in declared if n in reserved)
             if clash:  # refused before any child starts; names only
                 raise SystemExit("refused: api_key_env names collide with variables the gate "
                                  f"sets itself: {', '.join(clash)}")
-            if os.environ.get("SUBAGENT_CONFIG"):  # absolute once; lookup and worker agree
-                os.environ["SUBAGENT_CONFIG"] = os.path.abspath(os.environ["SUBAGENT_CONFIG"])
             keys = [n for n in declared if os.environ.get(n)]
             self.secrets = sorted({os.environ[n] for n in keys} | set(literals), key=len,
                                   reverse=True)
             names = list(keys)
             xdg = os.environ.get("XDG_CONFIG_HOME", "").strip()
             if xdg and (Path(xdg).expanduser() / "subagent" / "config.toml").is_file():
-                # the lookup read a user config there; the worker must read the same file
                 os.environ["XDG_CONFIG_HOME"] = os.path.abspath(os.path.expanduser(xdg))
-                names.append("XDG_CONFIG_HOME")
-            if os.environ.get("SUBAGENT_CONFIG"):
+                names.append("XDG_CONFIG_HOME")  # for the worker's own children; it reads none
+            if os.environ.get("SUBAGENT_CONFIG", "").strip():
+                os.environ["SUBAGENT_CONFIG"] = os.path.abspath(
+                    os.path.expanduser(os.environ["SUBAGENT_CONFIG"].strip()))
                 names.append("SUBAGENT_CONFIG")
             for name in names:
                 self.worker_env[name] = os.environ[name]
@@ -238,6 +251,11 @@ class Gate:
             "budget_cap_usd": args.budget_cap, "max_attempts": 2, "dispatch": args.dispatch,
             "key_names": list(keys),  # names only; the worker redacts the values it holds
         }
+        if args.dispatch == "real":  # resolved once here; the worker reads these, nothing else
+            given = getattr(args, "trace", None)
+            self.trace = Path(os.path.abspath(given)) if given else real_trace
+            self.cfg["config_paths"] = cfg_paths
+            self.cfg["trace_path"] = str(self.trace)
 
     # -- processes -------------------------------------------------------
     def log(self, name: str) -> Any:
@@ -358,7 +376,9 @@ class Gate:
         entries, specs = build_plan(a.deepseek_total)
         (self.run_dir / "specs.json").write_text(json.dumps(specs), encoding="utf-8")
         (self.run_dir / "config.json").write_text(json.dumps(self.cfg), encoding="utf-8")
-        trace = Path(a.trace) if a.trace else self.run_dir / "fake_trace.jsonl"
+        given = getattr(a, "trace", None)
+        trace = (self.trace if a.dispatch == "real"
+                 else Path(given) if given else self.run_dir / "fake_trace.jsonl")
         audit("config", lane_caps=self.cfg["lane_caps"], budget_cap_usd=a.budget_cap,
               planned_children=len(entries), planned_roots=len(ROOTS))
         for root in ROOTS:
@@ -461,11 +481,10 @@ class Gate:
 
     def report(self, trace: Path) -> int:
         self.ingest_errors()
-        self.scrub_file(self.audit_log)
-        leaked = self.scrub_file(trace)
+        leaked = [p for p in (self.audit_log, trace) if self.scrub_file(p)]
         print(f"audit log: {self.audit_log}\ntrace: {trace}", flush=True)
-        if leaked:
-            print(f"FAIL: a passed key value is present in {trace.name} (outside the run dir; "
+        for path in leaked:
+            print(f"FAIL: a passed key value is present in {path.name} (outside the run dir; "
                   "not modified)", flush=True)
         for name in self.scrubbed:
             print(f"FAIL: a passed key value was found and removed from {name} "
@@ -491,9 +510,6 @@ def main() -> int:
     args = parser.parse_args()
     if args.timeout is None:
         args.timeout = 600.0 if args.dispatch == "fake" else 14400.0
-    if args.dispatch == "real" and not args.trace:
-        from gate_dispatch import real_trace_path
-        args.trace = str(real_trace_path())
     return Gate(args).run()
 
 

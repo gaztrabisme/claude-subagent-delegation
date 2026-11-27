@@ -24,7 +24,7 @@ import stat
 import sys
 import tempfile
 import tomllib
-from collections.abc import Iterator, Mapping
+from collections.abc import Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
@@ -892,7 +892,15 @@ def _loop_targets(loop: LoopSettings) -> list[tuple[str, LoopTarget]]:
 
 def load(project_root: Path | None = None, extra: Path | None = None) -> Settings:
     """Settings from the layered config files. ConfigError says what is wrong."""
-    data = read_config(project_root, extra)
+    return load_paths(config_paths(project_root, extra))
+
+
+def load_paths(paths: Sequence[Path]) -> Settings:
+    """Settings from exactly these files, merged in order; no discovery. Missing files skip."""
+    data: dict[str, Any] = {}
+    for path in paths:
+        if path.exists():
+            data = _merge(data, _read(path))
     core = _table(data, "core")
     guard = _table(data, "guard")
     telemetry = _table(data, "telemetry")

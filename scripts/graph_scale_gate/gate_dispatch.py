@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import dataclasses
 import json
 import os
 import random
@@ -63,11 +64,14 @@ class RealDispatcher:
         from subagent.guard.supervisor import Supervisor
         from subagent.runs import Registry
 
-        self.settings = config.load(None)  # as the gate's key lookup: no repo project file
+        # exactly the files and the trace the orchestrator resolved; no discovery here
+        self.settings = dataclasses.replace(
+            config.load_paths([Path(p) for p in cfg.get("config_paths") or []]),
+            trace=cfg.get("trace_path"))
         self.registry = Registry(self.settings)
         self.supervisor = Supervisor(self.settings, self.registry, trace=self.registry.trace)
         self.run_dir = Path(cfg["run_dir"])
-        self.trace_path = _abs_trace(self.settings)
+        self.trace_path = Path(cfg["trace_path"]) if cfg.get("trace_path") else None
 
     async def serve_supervisor(self, task_group: Any) -> None:
         """Start the approval socket the worker hooks talk to (mcp_server._lifespan)."""
@@ -150,10 +154,3 @@ def _abs_trace(settings: Any) -> Path:
     if path is None:
         raise SystemExit("the subagent trace is off; the gate needs it on")
     return Path(path)
-
-
-def real_trace_path() -> Path:
-    """The trace file a real run writes, resolved against REPO (the worker's cwd)."""
-    from subagent import config
-
-    return _abs_trace(config.load(None))

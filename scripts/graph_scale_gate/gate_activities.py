@@ -73,11 +73,11 @@ async def run_request(req: dict[str, Any]) -> dict[str, Any]:
               amount_usd=estimate)
         ledger.set_attempt_state(rid, attempt, "started")
         audit("child_start", **base, attempt=attempt)
-        if cfg["dispatch"] == "real":
-            runner = real_dispatcher(cfg).dispatch(req, attempt, cfg)
-        else:
-            runner = fake_dispatch(req, attempt, cfg)
         try:
+            if cfg["dispatch"] == "real":
+                runner = real_dispatcher(cfg).dispatch(req, attempt, cfg)
+            else:
+                runner = fake_dispatch(req, attempt, cfg)
             result = redact_obj(await _heartbeating(asyncio.ensure_future(runner)))
         except asyncio.CancelledError:
             raise

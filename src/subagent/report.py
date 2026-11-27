@@ -222,8 +222,11 @@ def _run_row(rec: Mapping[str, Any], pricing: Pricing | None, cf_model: str | No
     cf: float | None = None
     if isinstance(cost, dict):
         if pricing is not None and cf_model:
-            cf = pricing.usd(cf_model, input_t, output_t, cache_read_t, cache_write_t, 0)
-        if cf is None:
+            # None means unpriced (tiered model, aggregate above its threshold); keep it.
+            cf = pricing.usd_aggregate(
+                cf_model, input_t, output_t, cache_read_t, cache_write_t, 0
+            )
+        else:
             cf = _num(cost.get("counterfactual_usd"))
     row = {
         "lane": provider,
@@ -243,12 +246,12 @@ def _run_row(rec: Mapping[str, Any], pricing: Pricing | None, cf_model: str | No
         "cache_read": cache_read_t,
         "cache_write": cache_write_t,
         "counterfactual": cf,
-        "counterfactual_usd": cf if cf is not None else 0.0,
+        "counterfactual_usd": cf,
         "provider_usd": None,
         "parent_usd": 0.0,
         "parent_calls": 0,
         "net_saving_usd": None,
-        "net_saving_usd_excl_provider": cf if cf is not None else 0.0,
+        "net_saving_usd_excl_provider": cf,
         "wall_seconds": _num(rec.get("wall_seconds")),
         "ttft_seconds": _num(rec.get("ttft_seconds")),
         "credits": _num(usage.get("credits")) or 0.0,
@@ -949,7 +952,7 @@ def main(argv: list[str] | None = None) -> int:
 
     print(f"counterfactual model: {report.counterfactual or 'unknown'}")
     print(f"runs: {report.runs}  delegations: {len(report.delegations)}")
-    print_table(report.lanes)
+    print_table(report.lanes, out=sys.stdout)
     for note in report.plan_price_notes:
         print(note)
     print()

@@ -593,11 +593,11 @@ def build_rows(pricing: Pricing, runs, calls, messages, linked) -> list[dict]:
             parent_usd_unsplit += usd
             unknown_model |= unk
         first = min((calls[t] for t in tids), key=lambda c: c["ts"] or 0, default=None)
-        counterfactual = pricing.usd(
+        counterfactual = pricing.usd_aggregate(
             cf, r["input"], r["output"], r["cache_read"], r["cache_write"], 0
         )
         prov = r["provider_usd"]
-        excl = counterfactual - parent_usd
+        excl = None if counterfactual is None else counterfactual - parent_usd
         rows.append(
             {
                 "lane": r["lane"],
@@ -626,7 +626,7 @@ def build_rows(pricing: Pricing, runs, calls, messages, linked) -> list[dict]:
                 "parent_usd_unsplit": parent_usd_unsplit,
                 "parent_shared_messages": sum(1 for m in mids if len(msg_runs[m]) > 1),
                 "parent_unknown_model": unknown_model,
-                "net_saving_usd": None if prov is None else excl - prov,
+                "net_saving_usd": None if (prov is None or excl is None) else excl - prov,
                 "net_saving_usd_excl_provider": excl,
                 "duplicate_run_id": r["duplicate_run_id"],
             }
@@ -665,12 +665,12 @@ def lane_rows(rows: list[dict]) -> list[dict]:
                 "child_tokens": sum(
                     r["input"] + r["output"] + r["cache_read"] + r["cache_write"] for r in g
                 ),
-                "counterfactual_usd": float(sum(r["counterfactual_usd"] for r in g)),
+                "counterfactual_usd": _sum_or_null([r["counterfactual_usd"] for r in g]),
                 "parent_usd": float(sum(r["parent_usd"] for r in g)),
                 "provider_usd": _sum_or_null([r["provider_usd"] for r in g]),
                 "net_saving_usd": _sum_or_null([r["net_saving_usd"] for r in g]),
-                "net_saving_usd_excl_provider": float(
-                    sum(r["net_saving_usd_excl_provider"] for r in g)
+                "net_saving_usd_excl_provider": _sum_or_null(
+                    [r["net_saving_usd_excl_provider"] for r in g]
                 ),
                 "joined_fraction": sum(1 for r in g if r["parent_calls"] > 0) / n if n else None,
             }
@@ -683,9 +683,11 @@ def lane_rows(rows: list[dict]) -> list[dict]:
 
 def _fmt(v, kind):
     if v is None:
-        return "null"
+        return "unpriced" if kind == "usd_unpriced" else "null"
+    if kind == "usd_unpriced":
+        kind = "usd"
     if kind == "usd":
-        return f"{v:,.2f}"
+        return "0" if v == 0 else f"{v:,.2f}"
     if kind == "pct":
         return f"{v * 100:.0f}%"
     if kind == "int":
@@ -701,11 +703,11 @@ def print_table(lanes: list[dict], out=sys.stdout) -> None:
         ("verified_rate", "pass%", "pct"),
         ("refusals", "refused", "int"),
         ("child_tokens", "child_tok", "int"),
-        ("counterfactual_usd", "cf_usd", "usd"),
+        ("counterfactual_usd", "cf_usd", "usd_unpriced"),
         ("parent_usd", "parent_usd", "usd"),
         ("provider_usd", "prov_usd", "usd"),
         ("net_saving_usd", "net_usd", "usd"),
-        ("net_saving_usd_excl_provider", "net_excl_prov", "usd"),
+        ("net_saving_usd_excl_provider", "net_excl_prov", "usd_unpriced"),
         ("joined_fraction", "joined", "pct"),
     ]
     body = [[_fmt(r[k], kind) for k, _h, kind in cols] for r in lanes]

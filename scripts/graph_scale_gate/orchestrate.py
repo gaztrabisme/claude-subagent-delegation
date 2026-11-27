@@ -508,6 +508,9 @@ def main() -> int:
     parser.add_argument("--omlx-estimate", type=float, default=0.0)
     parser.add_argument("--timeout", type=float, default=None)
     args = parser.parse_args()
+    if args.dispatch == "real":
+        print("real mode is barred until package N3f merges (decisions S140)", file=sys.stderr)
+        return 2
     if args.timeout is None:
         args.timeout = 600.0 if args.dispatch == "fake" else 14400.0
     return Gate(args).run()

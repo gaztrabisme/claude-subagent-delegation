@@ -353,7 +353,11 @@ def main() -> int:
     parser.add_argument("--provider", default="omlx")
     parser.add_argument("--budget", type=float, default=0.50)
     parser.add_argument("--max-minutes", type=float, default=40.0)
-    return Demo(parser.parse_args()).run()
+    args = parser.parse_args()
+    if args.dispatcher == "registry":
+        print("real mode is barred until package N3f merges (decisions S140)", file=sys.stderr)
+        return 2
+    return Demo(args).run()
 
 
 def _toml(value: object) -> str:

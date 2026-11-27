@@ -16,7 +16,14 @@ G1c (51afeea) in `wiki/status/rr12/`. Rules set by the coordinator in S131. `run
    headline: it is in `runs`, not in `verified_passed`. Beside the rate: `run_roles.builder.unresolved` (int), and
    `run_roles.builder.pass_rate_resolved` = verified_passed / (runs - unresolved), rounded to 3 places, null when there
    are no resolved runs. Unknowns never raise the headline `pass_rate`.
-5. **Final entry.** Each run is judged by its final round entry, not its first.
+5. **Every entry (S132, replaces "final entry").** A run that appears in several round entries is a verified pass
+   only when every one of its entries passes. A run that failed in an earlier entry and passed in a later one is not a
+   verified pass; it is counted in `run_roles.builder.passed_after_retry` (int), and per provider in
+   `by_provider[<name>].passed_after_retry` when above 0. A no-result entry among them makes the run unresolved (rule 4)
+   unless another entry already failed.
+6. **Worker status in the loop (S132).** `loop._delegation_rounds` writes each parallel worker's own status into its
+   rounds[] entry instead of copying the round-level status. Nothing else in `loop/` changes. Rule 3 reads that entry
+   status.
 
 Existing keys keep their meaning: `runs`, `verified_passed`, `pass_rate`, `by_provider[<name>].runs` and
 `.verified_passed`. New keys are additive. The G1d lift (a `verified_pass` delegation lifts its final round when the

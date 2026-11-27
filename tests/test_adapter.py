@@ -165,12 +165,13 @@ def test_adapter_strip_sampling_passes_other_paths_through(path, sampling_body):
 
 
 def test_adapter_strip_sampling_strips_count_tokens_without_a_pin(sampling_body):
-    """TCR-STRIP-1: count_tokens loses the generation settings too; the client max_tokens
-    stays (no pin there) and nothing is added."""
+    """TCR-STRIP-1: count_tokens loses every generation setting, max_tokens included: the
+    client value must not pass and nothing is pinned."""
     raw = json.dumps(sampling_body).encode()
     out = json.loads(adapter.adapt_body("strip_sampling", "/v1/messages/count_tokens", raw))
     assert out == {key: value for key, value in sampling_body.items()
-                   if key not in SAMPLING_SETTINGS or key == "max_tokens"}
+                   if key not in SAMPLING_SETTINGS}
+    assert "max_tokens" not in out
 
 
 def test_adapter_sequence_folds_system_then_strips_sampling(sampling_body):
@@ -189,7 +190,8 @@ def test_adapter_sequence_preserves_fold_system_on_count_tokens(sampling_body):
         "fold_system,strip_sampling", "/v1/messages/count_tokens", raw, 262144))
     folded = adapter.fold_system(sampling_body)
     assert out == {key: value for key, value in folded.items()
-                   if key not in SAMPLING_SETTINGS or key == "max_tokens"}
+                   if key not in SAMPLING_SETTINGS}
+    assert "max_tokens" not in out
 
 
 def test_adapter_sequence_applies_transforms_in_listed_order(monkeypatch):
@@ -412,8 +414,7 @@ def test_adapter_proxy_count_tokens_never_discovers_but_strips_sampling(
     url = adapter.proxy_url("strip_sampling", mock_endpoint.url("omlx"))
     _post_body(url, sampling_body, path="/v1/messages/count_tokens")
     assert json.loads(mock_endpoint.bodies[path]) == {
-        key: value for key, value in sampling_body.items()
-        if key not in SAMPLING_SETTINGS or key == "max_tokens"}
+        key: value for key, value in sampling_body.items() if key not in SAMPLING_SETTINGS}
     assert mock_endpoint.hits["/omlx/v1/models"] == 0
 
 

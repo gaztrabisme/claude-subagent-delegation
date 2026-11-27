@@ -212,10 +212,22 @@ def test_worked_run_with_backend_error_status_stays_in_runs_per_provider(
     assert b["by_provider"]["omlx"].get("never_worked", 0) == 0
 
 
-@pytest.mark.parametrize("tc", [None, "x", -1])
-def test_unusable_tool_calls_is_not_work(tmp_path, capsys, tc):
-    b = _one(tmp_path, capsys, _dead("n1", tool_calls=tc))
+def test_unusable_tool_calls_is_not_work(tmp_path, capsys):
+    b = _one(tmp_path, capsys, _dead("n1", tool_calls=None))
     assert b["never_worked"] == 1 and b["runs"] == 1
+
+
+def test_negative_tool_calls_counts_as_worked(tmp_path, capsys):
+    # G1l item 4 (S138): a negative tool_calls is worked, never "never worked".
+    b = _one(tmp_path, capsys, _dead("n1", tool_calls=-1))
+    assert b["never_worked"] == 0 and b["runs"] == 2
+
+
+def test_non_numeric_tool_calls_is_unresolved(tmp_path, capsys):
+    # G1l item 4 (S138): non-numeric tool_calls makes the run unresolved, not never_worked.
+    b = _one(tmp_path, capsys, _dead("n1", tool_calls="x"))
+    assert b["never_worked"] == 0 and b["runs"] == 2
+    assert b["unresolved"] == 1 and b["verified_passed"] == 1
 
 
 # ---- item 7: status_source and pre-S132 parallel rounds --------------------------------

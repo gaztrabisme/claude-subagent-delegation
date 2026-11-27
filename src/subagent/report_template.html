@@ -128,6 +128,9 @@
     if (!isNull(meta.runs)) parts.push(meta.runs + " runs");
     if (!isNull(meta.delegations)) parts.push(meta.delegations + " delegations");
     if (meta.generated) parts.push("generated " + meta.generated);
+    var rr = data.run_roles || {};
+    var ub = (rr.builder || {}).unjudgeable_pre_s132;
+    if (typeof ub === "number" && ub > 0) parts.push(ub + " unjudgeable (pre-S132 parallel)");
     document.getElementById("meta").textContent = parts.join("  ·  ");
   }
 

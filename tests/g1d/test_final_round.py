@@ -240,7 +240,7 @@ def test_builder_keys_unchanged_and_no_new_keys(tmp_path, capsys):
     assert list(rr) == ["builder", "review", "setup", "unclassified"]
     assert list(rr["builder"]) == ["runs", "verified_passed", "pass_rate", "by_provider",
                                    "never_worked", "unresolved", "pass_rate_resolved",
-                                   "passed_after_retry"]
+                                   "passed_after_retry", "unjudgeable_pre_s132"]
     assert list(rr["builder"]["by_provider"]["glm"]) == ["runs", "verified_passed"]
     assert list(rr["review"]) == ["runs", "verified_passed"]
     assert list(rr["setup"]) == ["runs"] and list(rr["unclassified"]) == ["runs"]

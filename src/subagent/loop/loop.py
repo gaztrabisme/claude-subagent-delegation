@@ -521,7 +521,7 @@ def _cost_sum(costs):
     return {"provider_usd": provider_usd, "counterfactual_usd": counterfactual}
 
 
-def _delegation_rounds(result, blocks):
+def _delegation_rounds(result, blocks, round_index=None):
     """One `rounds[]` entry per worker run, carrying that run's usage/credits/cost."""
     tier = result.get("tier")
     status = result.get("status")
@@ -530,7 +530,6 @@ def _delegation_rounds(result, blocks):
     tests = result.get("tests")
     seconds = result.get("seconds")
     own = _worker_statuses(result, blocks)
-    parallel = any(o is not None for o in own)
     return [
         {
             "run_id": block["run_id"],
@@ -545,7 +544,8 @@ def _delegation_rounds(result, blocks):
             "usage": block["usage"],
             "credits": block["credits"],
             "cost": block["cost"],
-            **({"status_source": "worker"} if parallel else {}),
+            **({"round_index": round_index} if round_index is not None else {}),
+            **({"status_source": "worker"} if own[i] is not None else {}),
         }
         for i, block in enumerate(blocks)
     ]
@@ -1650,7 +1650,10 @@ Claude only
         stopped_because=result.get("stopped_because"),
         changed_files=changed,
         wall_seconds=round(time.time() - started),
-        rounds=[e for r in rounds for e in _delegation_rounds(r, r.get("_runs") or [])],
+        rounds=[
+            e for n, r in enumerate(rounds, 1)
+            for e in _delegation_rounds(r, r.get("_runs") or [], round_index=n)
+        ],
         reviews=[e for rev in reviews for e in _delegation_reviews(rev, rev.get("_runs") or [])],
         test_writer=result.get("test_writer"),
         blocks=all_blocks,
@@ -1788,7 +1791,7 @@ def cmd_run(root, server, args, raw):
                 stopped_because=result.get("stopped_because"),
                 changed_files=result.get("changed_files"),
                 wall_seconds=result.get("seconds"),
-                rounds=_delegation_rounds(result, blocks),
+                rounds=_delegation_rounds(result, blocks, round_index=1),
                 reviews=[],
                 test_writer=None,
                 blocks=blocks,

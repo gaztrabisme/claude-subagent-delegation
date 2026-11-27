@@ -85,11 +85,11 @@ def test_builder_review_setup_unclassified_counts(tmp_path: Path, capsys) -> Non
                         "omlx": {"runs": 2, "verified_passed": 1}},
         # RR-12 T3 (S131 rule 4): b4 has no test result and no run verdict -> unresolved
         "never_worked": 0, "unresolved": 1, "pass_rate_resolved": 0.667,
-        "passed_after_retry": 0,
+        "passed_after_retry": 0, "unjudgeable_pre_s132": 0,
     }
     assert list(rr["builder"]) == ["runs", "verified_passed", "pass_rate", "by_provider",
                                    "never_worked", "unresolved", "pass_rate_resolved",
-                                   "passed_after_retry"]
+                                   "passed_after_retry", "unjudgeable_pre_s132"]
     assert rr["review"] == {"runs": 2, "verified_passed": 1}
     assert rr["setup"] == {"runs": 3}
     assert rr["unclassified"] == {"runs": 1}
@@ -115,7 +115,8 @@ def test_pass_rate_rounded_to_three_decimals(tmp_path: Path, capsys) -> None:
 def test_no_builder_runs_pass_rate_null(tmp_path: Path, capsys) -> None:
     rr = roles_of(tmp_path, [run_rec("x1")], capsys)["run_roles"]
     assert rr["builder"] == {"runs": 0, "verified_passed": 0, "pass_rate": None, "by_provider": {},
-                             "never_worked": 0, "unresolved": 0, "pass_rate_resolved": None, "passed_after_retry": 0}
+                             "never_worked": 0, "unresolved": 0, "pass_rate_resolved": None, "passed_after_retry": 0,
+                             "unjudgeable_pre_s132": 0}
     assert rr["unclassified"] == {"runs": 1}
 
 
@@ -123,7 +124,8 @@ def test_empty_trace(tmp_path: Path, capsys) -> None:
     rr = roles_of(tmp_path, [], capsys)["run_roles"]
     assert rr == {
         "builder": {"runs": 0, "verified_passed": 0, "pass_rate": None, "by_provider": {},
-                    "never_worked": 0, "unresolved": 0, "pass_rate_resolved": None, "passed_after_retry": 0},
+                    "never_worked": 0, "unresolved": 0, "pass_rate_resolved": None, "passed_after_retry": 0,
+                    "unjudgeable_pre_s132": 0},
         "review": {"runs": 0, "verified_passed": 0},
         "setup": {"runs": 0},
         "unclassified": {"runs": 0},

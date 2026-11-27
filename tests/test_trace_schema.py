@@ -378,6 +378,31 @@ def test_verdict_and_calibration_records_satisfy_the_schema(tmp_path: Path):
     assert [p for r in records for p in problems(r)] == []
 
 
+def test_delegation_rounds_written_by_the_loop_carry_an_int_round_index():
+    """G1l (S138): every rounds[] entry the current loop writes has an int round_index."""
+    from subagent.loop import loop
+
+    def block(rid):
+        return {"run_id": rid, "provider": "glm", "model": "m",
+                "usage": {"input": 1, "output": 1, "cache_read": 0, "cache_write": 0, "turns": 1},
+                "credits": None, "cost": {"provider_usd": 0.0, "counterfactual_usd": 0.0}}
+
+    seq = loop._delegation_rounds({"status": "done", "tests": None, "seconds": 1},
+                                  [block("w1")], round_index=1)
+    par = loop._delegation_rounds(
+        {"status": "partial", "tests": None, "seconds": 1,
+         "tasks": [{"name": "a", "status": "done"}, {"name": "b", "status": "failed"}]},
+        [dict(block("w2"), task="a"), dict(block("w3"), task="b")], round_index=2)
+    record = {"schema": SCHEMA, "ts": 0, "kind": "delegation",
+              "orchestrator": {"harness": "cli", "model": "x"}, "mode": "auto",
+              "status": "done", "rounds": seq + par, "reviews": [],
+              "usage_total": {}, "cost_total": {"provider_usd": 0.0, "counterfactual_usd": 0.0}}
+    assert len(record["rounds"]) == 3
+    for entry in record["rounds"]:
+        assert type(entry.get("round_index")) is int, entry
+    assert [e["round_index"] for e in record["rounds"]] == [1, 2, 2]
+
+
 def test_the_validator_catches_a_missing_key():
     assert problems({"schema": SCHEMA, "ts": 0, "kind": "turn", "run_id": "r"})
     assert problems({"schema": SCHEMA, "ts": 0, "kind": "nonsense"}) == ["unknown kind 'nonsense'"]

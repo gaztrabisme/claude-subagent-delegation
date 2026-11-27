@@ -29,7 +29,6 @@ import concurrent.futures as cf
 import csv
 import hashlib
 import json
-import math
 import os
 import shutil
 import statistics
@@ -49,6 +48,7 @@ import harness as bench_harness  # noqa: E402
 from harness import prompts  # noqa: E402
 
 from subagent import report as subagent_report  # noqa: E402
+from subagent.amounts import checked_sum, read_amount, read_part  # noqa: E402
 from subagent.loop.detect import parse_test_counts  # noqa: E402
 
 DEFAULT_CONFIG = ROOT / "examples" / "config.glm.toml"
@@ -323,19 +323,16 @@ def read_cell_records(cell: Path) -> tuple[list[dict], list[dict]]:
 
 
 def _num(mapping, *names):
-    """The first present, finite numeric key of `mapping` (delegation fields are in
-    flux). A bool, NaN or an infinity is skipped like a non-number."""
+    """The first name whose value `read_amount` accepts (delegation fields are in
+    flux); a rejected value is skipped like a missing one."""
     if not isinstance(mapping, dict):
         return None
     for name in names:
-        value = mapping.get(name)
-        if isinstance(value, (int, float)) and not isinstance(value, bool):
-            try:
-                finite = math.isfinite(value)
-            except OverflowError:
-                finite = False
-            if finite:
-                return value
+        raw = mapping.get(name)
+        # delegation fields are numbers: a numeric string is skipped (G1s)
+        value = None if isinstance(raw, str) else read_amount(raw)
+        if value is not None:
+            return value
     return None
 
 
@@ -350,10 +347,9 @@ def delegation_fields(records: list[dict], runs: list[dict] | None = None,
     if not records:
         return dict.fromkeys(NULL_COLUMNS)
     provider = None
-    tokens = {"in": 0, "out": 0, "cache": 0}
-    credits = 0.0
-    counterfactual = 0.0
-    cf_unknown = False
+    token_parts: dict[str, list] = {"in": [], "out": [], "cache": []}
+    credit_parts: list = []
+    cf_parts: list = []
     rounds = reviews = 0
     verified = None
     for record in records:
@@ -361,17 +357,17 @@ def delegation_fields(records: list[dict], runs: list[dict] | None = None,
             if isinstance(rnd, dict) and rnd.get("provider"):
                 provider = rnd["provider"]  # the worker that ran last
         usage = record.get("usage_total") or {}
-        tokens["in"] += _num(usage, "input", "input_tokens") or 0
-        tokens["out"] += _num(usage, "output", "output_tokens") or 0
-        tokens["cache"] += (_num(usage, "cache_read", "cache_read_input_tokens") or 0) + \
-            (_num(usage, "cache_write", "cache_creation_input_tokens") or 0)
-        credits += _num(record, "credits_total") or 0
+        # absent or None counts 0; a present value that is rejected makes the total unknown
+        if usage.get("invalid") is True:  # the loop saw a rejected part: every token total is unknown
+            for parts in token_parts.values():
+                parts.append(None)
+        token_parts["in"].append(read_part(usage, "input", "input_tokens"))
+        token_parts["out"].append(read_part(usage, "output", "output_tokens"))
+        token_parts["cache"].append(read_part(usage, "cache_read", "cache_read_input_tokens"))
+        token_parts["cache"].append(read_part(usage, "cache_write", "cache_creation_input_tokens"))
+        credit_parts.append(read_part(record, "credits_total"))
         # a record with no cost_total, or one lacking the value, is unknown
-        cf = _num(record.get("cost_total") or {}, "counterfactual_usd")
-        if cf is None:
-            cf_unknown = True
-        else:
-            counterfactual += cf
+        cf_parts.append(_num(record.get("cost_total") or {}, "counterfactual_usd"))
         rounds += len(record.get("rounds") or [])
         reviews += len(record.get("reviews") or [])
         if isinstance(record.get("verified_pass"), bool):
@@ -380,8 +376,13 @@ def delegation_fields(records: list[dict], runs: list[dict] | None = None,
         usd = subagent_report.worker_usd(config_path, [*records, *(runs or [])])
     else:
         # any record with no cost_total, or one lacking provider_usd, is unpriced
-        parts = [_num(r.get("cost_total") or {}, "provider_usd") for r in records]
-        usd = None if any(x is None for x in parts) else round(sum(parts), 4)
+        usd = checked_sum(_num(r.get("cost_total") or {}, "provider_usd") for r in records)
+    tokens = {
+        k: (None if t is None else int(t))
+        for k, t in ((k, checked_sum(v)) for k, v in token_parts.items())
+    }
+    credits = checked_sum(credit_parts)
+    counterfactual = checked_sum(cf_parts)
     return {
         "worker_provider": provider,
         "worker_tokens_in": tokens["in"] or None,
@@ -389,7 +390,7 @@ def delegation_fields(records: list[dict], runs: list[dict] | None = None,
         "worker_tokens_cache": tokens["cache"] or None,
         "worker_credits": round(credits, 2) if credits else None,
         "worker_usd": round(usd, 4) if usd is not None else None,
-        "counterfactual_usd": None if cf_unknown else round(counterfactual, 4),
+        "counterfactual_usd": None if counterfactual is None else round(counterfactual, 4),
         "rounds": rounds or None,
         "reviews": reviews or None,
         "verified_pass": verified,

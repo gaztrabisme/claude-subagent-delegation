@@ -45,6 +45,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from .amounts import checked_sum, read_amount, read_part, signed_difference
 from .config import ConfigError
 from .config import load as config_load
 from .telemetry.cost import DEFAULT_TRACES, M, Pricing, lane_rows, print_table, provider_costs
@@ -80,17 +81,8 @@ class Report:
 
 
 def _num(v: Any) -> float | None:
-    """A finite number from a trace/config value, or None when unknown (a bool, NaN,
-    an infinity and an int too large for a float are unknown)."""
-    if isinstance(v, bool):
-        return None
-    if v is None or (isinstance(v, str) and v.strip().lower() in ("null", "unknown", "")):
-        return None
-    try:
-        f = float(v)
-    except (TypeError, ValueError, OverflowError):
-        return None
-    return f if math.isfinite(f) else None
+    """A trace/config amount, or None when unknown (see `amounts.read_amount`)."""
+    return read_amount(v)
 
 
 def _ts(rec: Mapping[str, Any]) -> float:
@@ -122,9 +114,14 @@ def _percentile(values: list[Any], p: float) -> float | None:
 
 def _sum_or_none(values: list[Any]) -> float | None:
     """The sum, or None when any value is unknown (USD never treats null as zero)."""
-    if any(v is None for v in values):
+    return checked_sum(values)
+
+
+def _count_sum(rows: list[dict[str, Any]], key: str) -> int | None:
+    """Sum of one count column over run rows; None when any run's usage was rejected."""
+    if any(r.get("usage_invalid") for r in rows):
         return None
-    return float(sum(values))
+    return sum(r[key] for r in rows)
 
 
 def read_records(paths: list[Path]) -> list[dict[str, Any]]:
@@ -203,20 +200,22 @@ def _run_row(rec: Mapping[str, Any], pricing: Pricing | None, cf_model: str | No
     provider = (aliases or {}).get(raw, raw)
     bad_usage = [False]
 
-    def _count(value: Any) -> int:
-        if value is None:
-            return 0
-        try:
-            return int(value)
-        except (TypeError, ValueError, OverflowError):
-            bad_usage[0] = True
-            return 0
+    bad_tokens = [False]
 
-    input_t = _count(usage.get("input"))
-    output_t = _count(usage.get("output"))
-    cache_read_t = _count(usage.get("cache_read"))
-    cache_write_t = _count(usage.get("cache_write"))
-    turns_t = _count(usage.get("turns"))
+    def _count(key: str, *, token: bool = True) -> int:
+        # absent or None counts 0; a present value that is rejected is unknown
+        value = read_part(usage, key)
+        if value is None:
+            bad_usage[0] = True
+            bad_tokens[0] = bad_tokens[0] or token
+            return 0
+        return int(value)
+
+    input_t = _count("input")
+    output_t = _count("output")
+    cache_read_t = _count("cache_read")
+    cache_write_t = _count("cache_write")
+    turns_t = _count("turns", token=False)
     raw_calls = rec.get("tool_calls")
     if raw_calls is not None and (
         isinstance(raw_calls, bool) or not isinstance(raw_calls, (int, float))
@@ -225,7 +224,9 @@ def _run_row(rec: Mapping[str, Any], pricing: Pricing | None, cf_model: str | No
     cost = rec.get("cost")
     cf: float | None = None
     if isinstance(cost, dict):
-        if pricing is not None and cf_model:
+        if bad_tokens[0]:
+            cf = None
+        elif pricing is not None and cf_model:
             # None means unpriced (tiered model, aggregate above its threshold); keep it.
             cf = pricing.usd_aggregate(
                 cf_model, input_t, output_t, cache_read_t, cache_write_t, 0
@@ -258,15 +259,15 @@ def _run_row(rec: Mapping[str, Any], pricing: Pricing | None, cf_model: str | No
         "net_saving_usd_excl_provider": cf,
         "wall_seconds": _num(rec.get("wall_seconds")),
         "ttft_seconds": _num(rec.get("ttft_seconds")),
-        "credits": _num(usage.get("credits")) or 0.0,
+        "credits": read_part(usage, "credits"),
         "guard_denials": int((rec.get("guard_verdicts") or {}).get("deny") or 0),
         "api_equivalent_usd": None,
         "cost": cost,
         "kind": (specs.get(provider) or {}).get("kind"),
     }
     if rec.get("native_usage"):
-        row.update(native_usage=True, cash_usd=rec.get("cash_usd"),
-                   credits=rec.get("credits"), kind="native")
+        row.update(native_usage=True, cash_usd=read_amount(rec.get("cash_usd")),
+                   credits=read_amount(rec.get("credits")), kind="native")
     return row
 
 
@@ -292,24 +293,24 @@ def _price_row(row: dict[str, Any], specs: dict[str, dict[str, Any]]) -> None:
         kind = spec["kind"]
         if kind == "credits" and row["provider_usd"] is None:
             rate = _num(spec.get("usd_per_credit"))
-            if rate is not None:
-                row["provider_usd"] = row["credits"] * rate
+            if rate is not None and row["credits"] is not None:
+                row["provider_usd"] = read_amount(row["credits"] * rate)
         elif kind == "flat_plan":
             ae = spec.get("api_equivalent")
             if isinstance(ae, Mapping):
                 rin, rout, rread = (_num(ae.get(k)) for k in ("input", "output", "cache_read"))
-                if None not in (rin, rout, rread):
-                    row["api_equivalent_usd"] = (
-                        (row["input"] + row["cache_write"]) * rin
-                        + row["output"] * rout
-                        + row["cache_read"] * rread
-                    ) / M
+                if None not in (rin, rout, rread) and not row["usage_invalid"]:
+                    row["api_equivalent_usd"] = read_amount(
+                        (
+                            (row["input"] + row["cache_write"]) * rin
+                            + row["output"] * rout
+                            + row["cache_read"] * rread
+                        )
+                        / M
+                    )
 
     cf = row["counterfactual"]
-    row["net_saving_usd"] = (
-        (cf - row["provider_usd"]) if (cf is not None and row["provider_usd"] is not None)
-        else None
-    )
+    row["net_saving_usd"] = signed_difference(cf, row["provider_usd"])
 
 
 def _rounds_per_delegation(provider: str, delegations: list[dict[str, Any]],
@@ -350,17 +351,15 @@ def _provider_rows(run_rows: list[dict[str, Any]],
             "runs": n,
             "verified_passed": passed,
             "verified_rate": passed / n if n else None,
-            "tokens_in": sum(r["input"] for r in g),
-            "tokens_out": sum(r["output"] for r in g),
-            "tokens_cache_read": sum(r["cache_read"] for r in g),
-            "tokens_cache_write": sum(r["cache_write"] for r in g),
-            "credits": (_sum_or_none([r["credits"] for r in g])
-                        if any(r.get("native_usage") for r in g)
-                        else sum(r["credits"] for r in g)),
+            "tokens_in": _count_sum(g, "input"),
+            "tokens_out": _count_sum(g, "output"),
+            "tokens_cache_read": _count_sum(g, "cache_read"),
+            "tokens_cache_write": _count_sum(g, "cache_write"),
+            "credits": _sum_or_none([r["credits"] for r in g]),
             "provider_usd": prov,
             "api_equivalent_usd": api,
             "counterfactual_usd": cf,
-            "saving_usd": (cf - prov) if (cf is not None and prov is not None) else None,
+            "saving_usd": signed_difference(cf, prov),
             "wall_p50": _percentile([r["wall_seconds"] for r in g], 0.5),
             "wall_p90": _percentile([r["wall_seconds"] for r in g], 0.9),
             "ttft_p50": _percentile([r["ttft_seconds"] for r in g], 0.5),
@@ -392,16 +391,16 @@ def _delegation_row(d: Mapping[str, Any], provider_usd: float | None,
         known.get(r.get("provider"), r.get("provider")) for r in rounds if r.get("provider")
     })
     usage_total = d.get("usage_total") or {}
-    tokens = _num(usage_total.get("total"))
-    if tokens is None:
+    if usage_total.get("invalid") is True:
+        tokens = None  # the loop saw a rejected part: the total is unknown
+    elif usage_total.get("total") is not None:
+        tokens = _num(usage_total["total"])
+    else:
         tokens = _sum_or_none(
-            [
-                _num(usage_total.get(k)) or 0
-                for k in ("input", "output", "cache_read", "cache_write")
-            ]
+            [read_part(usage_total, k) for k in ("input", "output", "cache_read", "cache_write")]
         )
     if tokens is not None:
-        tokens = int(tokens)
+        tokens = math.trunc(tokens)
     cost_total = d.get("cost_total") or {}
     row = {
         "delegation_id": d.get("delegation_id"),

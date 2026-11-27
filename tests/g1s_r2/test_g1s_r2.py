@@ -119,13 +119,18 @@ def test_guard_report_num_unchanged_unknowns(v):
 
 
 @pytest.mark.parametrize("v,expected", [
-    ("1.5", 1.5), (" 2 ", 2.0), (3, 3.0), (0, 0.0), (0.0, 0.0), (2.5, 2.5), (-1.25, -1.25),
+    ("1.5", 1.5), (" 2 ", 2.0), (3, 3.0), (0, 0.0), (0.0, 0.0), (2.5, 2.5),
 ])
 def test_guard_report_num_finite(v, expected):
     out = report._num(v)
     assert out is not None
     assert isinstance(out, float)
     assert out == pytest.approx(expected)
+
+
+@pytest.mark.parametrize("v", [-1.25, -0.5, -1])
+def test_report_num_negative_is_unknown(v):
+    assert report._num(v) is None
 
 
 # ---- item 3: bench.run._num -------------------------------------------------

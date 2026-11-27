@@ -25,6 +25,8 @@ from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
+from ..amounts import checked_signed_sum, checked_sum, read_amount, read_part, signed_difference
+
 HOME = Path.home()
 DEFAULT_TRACES = [
     HOME / ".glm-subagent/sessions/trace.jsonl",
@@ -66,18 +68,22 @@ M = 1_000_000
 
 
 def _num(v):
-    """A pricing value, or None when unknown."""
-    if v is None or (isinstance(v, str) and v.strip().lower() in ("null", "unknown", "")):
-        return None
-    return float(v)
+    """A pricing value, or None when unknown or rejected (see `amounts.read_amount`)."""
+    return read_amount(v)
+
+
+def _knob(table: Mapping[str, Any], key: str, default: float) -> float | None:
+    """A multiplier: the default when absent or None, else the validated value."""
+    raw = table.get(key)
+    return default if raw is None else read_amount(raw)
 
 
 class Pricing:
     def __init__(self, data: dict, counterfactual: str | None = None):
         mult = data.get("cache_multipliers", {})
-        self.w5 = float(mult.get("cache_write_5m", 1.25))
-        self.w1h = float(mult.get("cache_write_1h", 2.0))
-        self.read = float(mult.get("cache_read", 0.1))
+        self.w5 = _knob(mult, "cache_write_5m", 1.25)
+        self.w1h = _knob(mult, "cache_write_1h", 2.0)
+        self.read = _knob(mult, "cache_read", 0.1)
         self.models = data.get("models", {})
         self.providers = data.get("provider", {})
         self.counterfactual = (
@@ -109,59 +115,95 @@ class Pricing:
         base = re.sub(r"-\d{8}$", "", m)
         return base if base in self.models else None
 
-    def rates(self, model: str) -> tuple[float, float, float]:
+    def _spec(self, model: str):
+        """(input, output, cache-read multiplier, tier) with every value validated, or
+        None when any rate of the model is rejected: such a model is unpriced, never
+        priced at 0, at the short rates or at another tier. tier is None or
+        (threshold, long_input, long_output)."""
         spec = self.models[model]
-        inp = float(spec["input"])
-        read_mult = float(spec.get("cache_read_multiplier", self.read))
-        return inp, float(spec["output"]), inp * read_mult
+        inp = read_amount(spec.get("input"))
+        out = read_amount(spec.get("output"))
+        read_mult = _knob(spec, "cache_read_multiplier", self.read)
+        if None in (inp, out, read_mult):
+            return None
+        tier = None
+        if spec.get("long_prompt_threshold") is not None:
+            tier = tuple(
+                read_amount(spec.get(k))
+                for k in ("long_prompt_threshold", "long_input", "long_output")
+            )
+            if None in tier:
+                return None
+        return inp, out, read_mult, tier
+
+    def rates(self, model: str) -> tuple[float, float, float] | None:
+        spec = self._spec(model)
+        if spec is None:
+            return None
+        inp, out, read_mult, _ = spec
+        return inp, out, inp * read_mult
 
     def tier(self, model: str) -> tuple[float, float, float] | None:
         """(threshold, long_input, long_output) for a model with a long-prompt tier."""
-        spec = self.models[model]
-        if spec.get("long_prompt_threshold") is None:
-            return None
-        return (
-            float(spec["long_prompt_threshold"]),
-            float(spec["long_input"]),
-            float(spec["long_output"]),
-        )
+        spec = self._spec(model)
+        return None if spec is None else spec[3]
 
-    def usd_message(self, model, input_t, output_t, cache_read_t, write_5m_t, write_1h_t) -> float:
+    def _write_mults(self) -> tuple[float, float] | None:
+        return None if None in (self.w5, self.w1h) else (self.w5, self.w1h)
+
+    def usd_message(
+        self, model, input_t, output_t, cache_read_t, write_5m_t, write_1h_t
+    ) -> float | None:
         """USD for one API message: a tiered model is priced whole at the long rates
-        when this message's prompt (input + cache read + cache write) exceeds the threshold."""
-        tier = self.tier(model)
+        when this message's prompt (input + cache read + cache write) exceeds the threshold.
+        None when a rate of the model is rejected."""
+        spec = self._spec(model)
+        mults = self._write_mults()
+        if spec is None or mults is None:
+            return None
+        inp, out, read_mult, tier = spec
         prompt = input_t + cache_read_t + write_5m_t + write_1h_t
         if tier is None or prompt <= tier[0]:
             return self.usd(model, input_t, output_t, cache_read_t, write_5m_t, write_1h_t)
         _, long_in, long_out = tier
-        read_mult = float(self.models[model].get("cache_read_multiplier", self.read))
         return (
             input_t * long_in
             + output_t * long_out
             + cache_read_t * long_in * read_mult
-            + write_5m_t * long_in * self.w5
-            + write_1h_t * long_in * self.w1h
+            + write_5m_t * long_in * mults[0]
+            + write_1h_t * long_in * mults[1]
         ) / M
 
     def usd_aggregate(
         self, model, input_t, output_t, cache_read_t, write_5m_t, write_1h_t
     ) -> float | None:
         """USD for tokens summed over many API calls. A tiered model whose aggregate prompt
-        exceeds the threshold is unpriced (None): no single call's prompt size is known."""
-        tier = self.tier(model)
+        exceeds the threshold is unpriced (None): no single call's prompt size is known.
+        A model with a rejected rate is unpriced too."""
+        spec = self._spec(model)
+        if spec is None:
+            return None
+        tier = spec[3]
         if tier is not None and input_t + cache_read_t + write_5m_t + write_1h_t > tier[0]:
             return None
         return self.usd(model, input_t, output_t, cache_read_t, write_5m_t, write_1h_t)
 
-    def usd(self, model, input_t, output_t, cache_read_t, write_5m_t, write_1h_t) -> float:
-        inp, out, read = self.rates(model)
-        return (
-            input_t * inp
-            + output_t * out
-            + cache_read_t * read
-            + write_5m_t * inp * self.w5
-            + write_1h_t * inp * self.w1h
-        ) / M
+    def usd(self, model, input_t, output_t, cache_read_t, write_5m_t, write_1h_t) -> float | None:
+        rates = self.rates(model)
+        mults = self._write_mults()
+        if rates is None or mults is None:
+            return None
+        inp, out, read = rates
+        return read_amount(
+            (
+                input_t * inp
+                + output_t * out
+                + cache_read_t * read
+                + write_5m_t * inp * mults[0]
+                + write_1h_t * inp * mults[1]
+            )
+            / M
+        )
 
 
 def load_pricing(path: Path, counterfactual: str | None) -> Pricing:
@@ -172,11 +214,13 @@ def load_pricing(path: Path, counterfactual: str | None) -> Pricing:
 # --------------------------------------------------------------------------- run-end pricing
 
 
-def _tokens(usage: Any, key: str) -> int:
-    """One token count from a Usage object or a usage dict."""
-    if isinstance(usage, dict):
-        return int(usage.get(key) or 0)
-    return int(getattr(usage, key, 0) or 0)
+def _tokens(usage: Any, key: str) -> int | None:
+    """One token count from a Usage object or a usage dict: 0 when absent or None,
+    None (unknown) when present but rejected."""
+    if not isinstance(usage, dict):
+        usage = {key: getattr(usage, key, None)}
+    value = read_part(usage, key)
+    return None if value is None else int(value)
 
 
 def _peak_note(ts: float, offpeak: Any) -> str | None:
@@ -212,14 +256,15 @@ def price_run(usage, credits, provider_cfg, pricing, ts) -> dict[str, Any]:
     note = None
 
     cf = pricing.resolve(pricing.counterfactual)
+    toks = {k: _tokens(usage, k) for k in ("input", "output", "cache_read", "cache_write")}
+    known = None not in toks.values()
     counterfactual = (
-        pricing.usd_aggregate(
-            cf,
-            _tokens(usage, "input"),
-            _tokens(usage, "output"),
-            _tokens(usage, "cache_read"),
-            _tokens(usage, "cache_write"),
-            0,
+        (
+            pricing.usd_aggregate(
+                cf, toks["input"], toks["output"], toks["cache_read"], toks["cache_write"], 0
+            )
+            if known
+            else None
         )
         if cf
         else 0.0
@@ -229,17 +274,22 @@ def price_run(usage, credits, provider_cfg, pricing, ts) -> dict[str, Any]:
         rin = _num(values.get("input"))
         rout = _num(values.get("output"))
         rread = _num(values.get("cache_read"))
-        if None not in (rin, rout, rread):
-            provider_usd = (
-                (_tokens(usage, "input") + _tokens(usage, "cache_write")) * rin
-                + _tokens(usage, "output") * rout
-                + _tokens(usage, "cache_read") * rread
-            ) / M
+        if None not in (rin, rout, rread) and known:
+            provider_usd = read_amount(
+                (
+                    (toks["input"] + toks["cache_write"]) * rin
+                    + toks["output"] * rout
+                    + toks["cache_read"] * rread
+                )
+                / M
+            )
         note = _peak_note(ts, values.get("offpeak_hours_utc"))
     elif kind == "credits":
         rate = _num(values.get("usd_per_credit"))
-        if rate is not None and credits is not None:
-            provider_usd = float(credits) * rate
+        # absent credits are not a cost; a present but rejected value is unknown
+        amount = read_amount(credits)
+        if rate is not None and amount is not None:
+            provider_usd = read_amount(amount * rate)
     elif kind == "local":
         provider_usd = _num(values.get("usd"))
     elif kind == "flat_plan":
@@ -287,6 +337,9 @@ def read_traces(paths: list[Path]) -> list[dict]:
                 if not isinstance(r, dict) or r.get("kind") != "run":
                     continue
                 u = r.get("usage") or {}
+                counts = {
+                    k: read_part(u, k) for k in ("input", "output", "cache_read", "cache_write")
+                }
                 ver = r.get("verification")
                 lane = r.get("lane") or TRACE_SOURCE_LANE.get(source)
                 runs.append(
@@ -307,11 +360,9 @@ def read_traces(paths: list[Path]) -> list[dict]:
                             ver.get("passed") if isinstance(ver, dict) else None
                         ),
                         "error": r.get("error"),
-                        "input": int(u.get("input") or 0),
-                        "output": int(u.get("output") or 0),
-                        "cache_read": int(u.get("cache_read") or 0),
-                        "cache_write": int(u.get("cache_write") or 0),
-                        **({"native_usage": True, "cash_usd": r.get("cash_usd")}
+                        **{k: 0 if v is None else int(v) for k, v in counts.items()},
+                        "usage_invalid": None in counts.values(),
+                        **({"native_usage": True, "cash_usd": read_amount(r.get("cash_usd"))}
                            if r.get("native_usage") else {}),
                     }
                 )
@@ -491,28 +542,29 @@ def join(runs: list[dict], calls: dict) -> dict[int, list[str]]:
 # --------------------------------------------------------------------------- costing
 
 
-def message_usd(pricing: Pricing, msg: dict) -> tuple[float, bool]:
+def message_usd(pricing: Pricing, msg: dict) -> tuple[float | None, bool]:
     """Price one parent message by its own model. Returns (usd, unknown_model)."""
     model = pricing.resolve(msg.get("model"))
     unknown = model is None
     if unknown:
         model = pricing.resolve(pricing.counterfactual)
     u = msg.get("usage") or {}
-    cc_total = int(u.get("cache_creation_input_tokens") or 0)
     split = u.get("cache_creation") if isinstance(u.get("cache_creation"), dict) else {}
-    w1h = int(split.get("ephemeral_1h_input_tokens") or 0)
-    w5 = int(split.get("ephemeral_5m_input_tokens") or 0)
+    parts = [
+        read_part(u, "cache_creation_input_tokens"),
+        read_part(split, "ephemeral_1h_input_tokens"),
+        read_part(split, "ephemeral_5m_input_tokens"),
+        read_part(u, "input_tokens"),
+        read_part(u, "output_tokens"),
+        read_part(u, "cache_read_input_tokens"),
+    ]
+    if None in parts:
+        return None, unknown
+    cc_total, w1h, w5, inp, outp, cread = (int(x) for x in parts)
     if w1h + w5 != cc_total:
         # No split (or an inconsistent one): whatever is unaccounted is billed as 5m writes.
         w5 = max(cc_total - w1h, 0)
-    usd = pricing.usd_message(
-        model,
-        int(u.get("input_tokens") or 0),
-        int(u.get("output_tokens") or 0),
-        int(u.get("cache_read_input_tokens") or 0),
-        w5,
-        w1h,
-    )
+    usd = pricing.usd_message(model, inp, outp, cread, w5, w1h)
     return usd, unknown
 
 
@@ -542,7 +594,7 @@ def provider_costs(
             month_counts[(r["lane"], month(r))] += 1
     for r in runs:
         if r.get("native_usage"):
-            r["provider_usd"] = r.get("cash_usd")
+            r["provider_usd"] = read_amount(r.get("cash_usd"))
             continue
         spec = lookup.get(r["lane"])
         cost = None
@@ -553,15 +605,18 @@ def provider_costs(
             elif kind == "flat_plan":
                 monthly = _num(spec.get("monthly_usd"))
                 if monthly is not None:
-                    cost = monthly / month_counts[(r["lane"], month(r))]
+                    cost = read_amount(monthly / month_counts[(r["lane"], month(r))])
             elif kind == "per_token":
                 rin, rout, rread = (_num(spec.get(k)) for k in ("input", "output", "cache_read"))
-                if None not in (rin, rout, rread):
-                    cost = (
-                        (r["input"] + r["cache_write"]) * rin
-                        + r["output"] * rout
-                        + r["cache_read"] * rread
-                    ) / M
+                if None not in (rin, rout, rread) and not r.get("usage_invalid"):
+                    cost = read_amount(
+                        (
+                            (r["input"] + r["cache_write"]) * rin
+                            + r["output"] * rout
+                            + r["cache_read"] * rread
+                        )
+                        / M
+                    )
         r["provider_usd"] = cost
 
 
@@ -582,22 +637,29 @@ def build_rows(pricing: Pricing, runs, calls, messages, linked) -> list[dict]:
         for t in tids:
             if calls[t]["msg_id"] not in mids:
                 mids.append(calls[t]["msg_id"])
-        parent_usd = 0.0
-        parent_usd_unsplit = 0.0
+        shares: list[float | None] = []
+        unsplit: list[float | None] = []
         unknown_model = False
         for mid in mids:
             if mid not in msg_cache:
                 msg_cache[mid] = message_usd(pricing, messages[mid])
             usd, unk = msg_cache[mid]
-            parent_usd += usd / len(msg_runs[mid])
-            parent_usd_unsplit += usd
+            shares.append(None if usd is None else usd / len(msg_runs[mid]))
+            unsplit.append(usd)
             unknown_model |= unk
+        parent_usd = checked_sum(shares)
+        parent_usd_unsplit = checked_sum(unsplit)
         first = min((calls[t] for t in tids), key=lambda c: c["ts"] or 0, default=None)
-        counterfactual = pricing.usd_aggregate(
-            cf, r["input"], r["output"], r["cache_read"], r["cache_write"], 0
+        counterfactual = (
+            None if r.get("usage_invalid") else pricing.usd_aggregate(
+                cf, r["input"], r["output"], r["cache_read"], r["cache_write"], 0
+            )
         )
         prov = r["provider_usd"]
-        excl = None if counterfactual is None else counterfactual - parent_usd
+        excl = (
+            None if counterfactual is None or parent_usd is None
+            else signed_difference(counterfactual, parent_usd)
+        )
         rows.append(
             {
                 "lane": r["lane"],
@@ -616,6 +678,7 @@ def build_rows(pricing: Pricing, runs, calls, messages, linked) -> list[dict]:
                 "output": r["output"],
                 "cache_read": r["cache_read"],
                 "cache_write": r["cache_write"],
+                "usage_invalid": bool(r.get("usage_invalid")),
                 "counterfactual_usd": counterfactual,
                 "provider_usd": prov,
                 "parent_session_id": first["session_id"] if first else None,
@@ -626,7 +689,7 @@ def build_rows(pricing: Pricing, runs, calls, messages, linked) -> list[dict]:
                 "parent_usd_unsplit": parent_usd_unsplit,
                 "parent_shared_messages": sum(1 for m in mids if len(msg_runs[m]) > 1),
                 "parent_unknown_model": unknown_model,
-                "net_saving_usd": None if (prov is None or excl is None) else excl - prov,
+                "net_saving_usd": signed_difference(excl, prov),
                 "net_saving_usd_excl_provider": excl,
                 "duplicate_run_id": r["duplicate_run_id"],
             }
@@ -635,15 +698,25 @@ def build_rows(pricing: Pricing, runs, calls, messages, linked) -> list[dict]:
 
 
 def _is_refusal(row) -> bool:
+    if row.get("usage_invalid"):
+        return False  # a rejected token value is unknown, not zero
     return row["state"] == "failed" and not (
         row["input"] or row["output"] or row["cache_read"] or row["cache_write"]
     )
 
 
-def _sum_or_null(values):
-    if any(v is None for v in values):
+_COUNT_COLUMNS = ("input", "output", "cache_read", "cache_write")
+
+
+def _child_total(rows) -> int | None:
+    """Sum of the four count columns over run rows; None when any run's usage was rejected."""
+    if any(r.get("usage_invalid") for r in rows):
         return None
-    return float(sum(values))
+    return sum(r[k] for r in rows for k in _COUNT_COLUMNS)
+
+
+def _sum_or_null(values):
+    return checked_sum(values)
 
 
 def lane_rows(rows: list[dict]) -> list[dict]:
@@ -662,14 +735,12 @@ def lane_rows(rows: list[dict]) -> list[dict]:
                 "verified_passed": passed,
                 "verified_rate": passed / n if n else None,
                 "refusals": sum(1 for r in g if _is_refusal(r)),
-                "child_tokens": sum(
-                    r["input"] + r["output"] + r["cache_read"] + r["cache_write"] for r in g
-                ),
+                "child_tokens": _child_total(g),
                 "counterfactual_usd": _sum_or_null([r["counterfactual_usd"] for r in g]),
-                "parent_usd": float(sum(r["parent_usd"] for r in g)),
+                "parent_usd": checked_sum(r["parent_usd"] for r in g),
                 "provider_usd": _sum_or_null([r["provider_usd"] for r in g]),
-                "net_saving_usd": _sum_or_null([r["net_saving_usd"] for r in g]),
-                "net_saving_usd_excl_provider": _sum_or_null(
+                "net_saving_usd": checked_signed_sum([r["net_saving_usd"] for r in g]),
+                "net_saving_usd_excl_provider": checked_signed_sum(
                     [r["net_saving_usd_excl_provider"] for r in g]
                 ),
                 "joined_fraction": sum(1 for r in g if r["parent_calls"] > 0) / n if n else None,

@@ -1158,6 +1158,7 @@ def _run_loop_command(command: str, args: argparse.Namespace, raw: list[str],
     # configured shared pathname can be rebound by a respawned child and then
     # removed when the parent exits.
     if command == "run" and getattr(args, "run_id", None):
+        settings = dataclasses.replace(settings, run_id=args.run_id)
         approval_socket = config._approval_socket_path(
             settings.session_root / f"a{os.getpid():x}.sock"
         )

@@ -612,6 +612,8 @@ class Settings:
     supervisor_timeout: float = 120.0
     allow_unguarded: bool = False
     approval_socket: str = ""
+    # The background run this process serves (`subagent run --run-id`); None: no run.
+    run_id: str | None = None
     log_level: str = "info"
     max_steps: int = 40
     verify_timeout: float = 300.0

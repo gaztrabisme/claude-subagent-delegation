@@ -32,6 +32,7 @@ from pathlib import Path
 from typing import Any
 
 from . import adapter
+from .amounts import read_amount
 from .providers.base import (
     DRIVER_CLAUDE,
     DRIVER_DSH,
@@ -356,10 +357,43 @@ def _probe(table: Mapping[str, Any]) -> ProbeSpec:
     )
 
 
-def _pricing(table: Mapping[str, Any]) -> PricingSpec:
+_EXPLICIT_UNKNOWN = frozenset({"null", "unknown", ""})
+
+
+def _amount(value: Any, where: str, warnings: list[str]) -> float | None:
+    """A price or cap read through `read_amount`. An explicit unknown ("null",
+    "unknown", "") is None without a warning; any other rejected value is None
+    with a warning naming `where` and the value's repr. Never raises."""
+    amount = read_amount(value)
+    if amount is None and value is not None and not (
+        isinstance(value, str) and value.strip().lower() in _EXPLICIT_UNKNOWN
+    ):
+        warnings.append(f"{where} = {value!r} is not a valid amount; treated as unknown")
+    return amount
+
+
+def _price_values(values: Mapping[str, Any], where: str, warnings: list[str]) -> dict[str, Any]:
+    """Every scalar price under a pricing table read through `read_amount`, nested
+    tables included. Lists (such as offpeak_hours_utc) pass through unchanged."""
+    out: dict[str, Any] = {}
+    for key, value in values.items():
+        if isinstance(value, Mapping):
+            out[key] = _price_values(value, f"{where}.{key}", warnings)
+        elif isinstance(value, (list, tuple)):
+            out[key] = value
+        else:
+            out[key] = _amount(value, f"{where}.{key}", warnings)
+    return out
+
+
+def _pricing(table: Mapping[str, Any], name: str = "?",
+             warnings: list[str] | None = None) -> PricingSpec:
+    sink = warnings if warnings is not None else []
     spec = _table(table, "pricing")
     kind = _str(spec, "kind", "none") or "none"
-    values = {k: v for k, v in spec.items() if k != "kind"}
+    values = _price_values(
+        {k: v for k, v in spec.items() if k != "kind"}, f"provider {name}: pricing", sink
+    )
     return PricingSpec(kind=kind, values=values)
 
 
@@ -384,7 +418,8 @@ def _driver_needs_key(driver: str) -> bool:
     return bool(for_driver(driver).needs_api_key)
 
 
-def _provider(name: str, table: Mapping[str, Any], core: Mapping[str, Any]) -> ProviderConfig:
+def _provider(name: str, table: Mapping[str, Any], core: Mapping[str, Any],
+              warnings: list[str] | None = None) -> ProviderConfig:
     driver = _str(table, "driver", None)
     if not driver:
         raise ConfigError(f"provider {name!r} has no driver")
@@ -423,7 +458,10 @@ def _provider(name: str, table: Mapping[str, Any], core: Mapping[str, Any]) -> P
         isinstance(host, str) and host.strip() for host in network_allow
     ):
         raise ConfigError(f"provider {name!r} network_allow must be a list of nonempty hosts")
-    monthly_usd_cap = _num(table, "monthly_usd_cap", None, positive=False)
+    monthly_usd_cap = _amount(
+        table.get("monthly_usd_cap"), f"provider {name}: monthly_usd_cap",
+        warnings if warnings is not None else [],
+    )
     extra = {k: v for k, v in table.items() if k not in _PROVIDER_KEYS}
     if monthly_usd_cap is not None:
         extra["monthly_usd_cap"] = monthly_usd_cap
@@ -462,7 +500,7 @@ def _provider(name: str, table: Mapping[str, Any], core: Mapping[str, Any]) -> P
         experimental=_bool(table, "experimental", False),
         health=_health(table),
         probe=_probe(table),
-        pricing=_pricing(table),
+        pricing=_pricing(table, name, warnings),
         thinking=thinking,
         deny_read=tuple(str(Path(path).expanduser()) for path in deny_read),
         network_allow=tuple(network_allow),
@@ -916,7 +954,7 @@ def load(project_root: Path | None = None, extra: Path | None = None) -> Setting
     for name, table in provider_tables.items():
         if not isinstance(table, Mapping):
             raise ConfigError(f"[providers.{name}] must be a table")
-        cfg = _provider(str(name), table, defaults)
+        cfg = _provider(str(name), table, defaults, warnings)
         providers[cfg.name] = cfg
         if cfg.extra.get("auth") == "login":
             pass

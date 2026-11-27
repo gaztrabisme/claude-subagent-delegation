@@ -6,7 +6,7 @@ import asyncio
 import os
 from typing import Any
 
-from gate_common import audit, load_config
+from gate_common import audit, load_config, redact_obj
 from gate_dispatch import fake_dispatch, real_dispatcher
 from gate_ledger import Ledger
 from temporalio import activity
@@ -77,7 +77,7 @@ async def run_request(req: dict[str, Any]) -> dict[str, Any]:
             runner = real_dispatcher(cfg).dispatch(req, attempt, cfg)
         else:
             runner = fake_dispatch(req, attempt, cfg)
-        result = await _heartbeating(asyncio.ensure_future(runner))
+        result = redact_obj(await _heartbeating(asyncio.ensure_future(runner)))
         audit("child_end", **base, attempt=attempt, outcome=result["outcome"],
               run_id=result["run_id"], cost_usd=result["cost_usd"], verified=result["verified"])
         ledger.set_attempt_state(rid, attempt, "ended")

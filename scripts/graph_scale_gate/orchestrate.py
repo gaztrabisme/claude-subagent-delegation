@@ -65,6 +65,11 @@ def free_port() -> int:
 
 def provider_key_names() -> list[str]:
     """Names (never values) of the `api_key_env` variables the loaded config declares."""
+    return provider_keys()[0]
+
+
+def provider_keys() -> tuple[list[str], list[str]]:
+    """(`api_key_env` names, literal `api_key` values) the loaded config declares."""
     try:
         from subagent import config
     except ImportError:
@@ -73,7 +78,10 @@ def provider_key_names() -> list[str]:
     # Only the user config and the SUBAGENT_CONFIG file name keys; REPO/.subagent/config.toml is
     # a writable runtime location and is never read for this (project_root=None skips it).
     settings = config.load(None)
-    return sorted({n for cfg in settings.providers.values() for n in cfg.api_key_envs})
+    names = sorted({n for cfg in settings.providers.values() for n in cfg.api_key_envs})
+    literals = sorted({cfg.api_key_default for cfg in settings.providers.values()
+                       if getattr(cfg, "api_key_default", None)}, key=len, reverse=True)
+    return names, literals
 
 
 def alive(pid: int) -> bool:
@@ -193,9 +201,10 @@ class Gate:
         # set here, plus SUBAGENT_CONFIG. Names only are ever logged; values never.
         self.worker_env = dict(self.env)
         self.secrets: list[str] = []
+        keys: list[str] = []
         self._pumps: list[threading.Thread] = []
         if args.dispatch == "real":
-            declared = provider_key_names()
+            declared, literals = provider_keys()
             reserved = set(self.env) | set(ENV_ALLOW) | {"SUBAGENT_CONFIG"}
             clash = sorted(n for n in declared if n in reserved)
             if clash:  # refused before any child starts; names only
@@ -204,8 +213,14 @@ class Gate:
             if os.environ.get("SUBAGENT_CONFIG"):  # absolute once; lookup and worker agree
                 os.environ["SUBAGENT_CONFIG"] = os.path.abspath(os.environ["SUBAGENT_CONFIG"])
             keys = [n for n in declared if os.environ.get(n)]
-            self.secrets = sorted({os.environ[n] for n in keys}, key=len, reverse=True)
+            self.secrets = sorted({os.environ[n] for n in keys} | set(literals), key=len,
+                                  reverse=True)
             names = list(keys)
+            xdg = os.environ.get("XDG_CONFIG_HOME", "").strip()
+            if xdg and (Path(xdg).expanduser() / "subagent" / "config.toml").is_file():
+                # the lookup read a user config there; the worker must read the same file
+                os.environ["XDG_CONFIG_HOME"] = os.path.abspath(os.path.expanduser(xdg))
+                names.append("XDG_CONFIG_HOME")
             if os.environ.get("SUBAGENT_CONFIG"):
                 names.append("SUBAGENT_CONFIG")
             for name in names:
@@ -219,6 +234,7 @@ class Gate:
             "lane_caps": {"omlx": 1, "deepseek": 1},
             "estimates": {"omlx": args.omlx_estimate, "deepseek": args.deepseek_estimate},
             "budget_cap_usd": args.budget_cap, "max_attempts": 2, "dispatch": args.dispatch,
+            "key_names": list(keys),  # names only; the worker redacts the values it holds
         }
 
     # -- processes -------------------------------------------------------
@@ -264,13 +280,25 @@ class Gate:
 
     def redact(self, text: bytes) -> bytes:
         for secret in self.secrets:  # longest first, so a prefix value cannot leave a tail
-            text = text.replace(secret.encode("utf-8"), b"[redacted]")
+            text = text.replace(os.fsencode(secret), b"[redacted]")
         return text
+
+    def scrub_file(self, path: Path) -> None:
+        """Second line of defence: replace any key value left in a finished file."""
+        if not self.secrets or not path.is_file():
+            return
+        data = path.read_bytes()
+        clean = self.redact(data)
+        if clean != data:
+            tmp = path.with_name(path.name + ".scrub")
+            tmp.write_bytes(clean)
+            os.replace(tmp, path)
 
     def _pump(self, src: Any, name: str) -> None:
         """Copy the worker's output to its log with every passed key value replaced."""
+        signal.pthread_sigmask(signal.SIG_BLOCK, _SIGS)  # signals belong to the main thread
         try:
-            with open(self.run_dir / name, "ab") as out, src:
+            with src, open(self.run_dir / name, "ab") as out:
                 for line in iter(src.readline, b""):
                     out.write(self.redact(line))
                     out.flush()
@@ -288,11 +316,11 @@ class Gate:
                                     stderr=subprocess.STDOUT, start_new_session=True,
                                     preexec_fn=_unblock)
             self.tracked.add(proc.pid)
-        if piped and getattr(proc, "stdout", None) is not None:
-            thread = threading.Thread(target=self._pump, args=(proc.stdout, f"{name}.log"),
-                                      daemon=True)
-            thread.start()
-            self._pumps.append(thread)
+            if piped and getattr(proc, "stdout", None) is not None:
+                thread = threading.Thread(target=self._pump, args=(proc.stdout, f"{name}.log"),
+                                          daemon=True)
+                thread.start()  # started with the signals blocked, so it inherits that mask
+                self._pumps.append(thread)
         return proc
 
     # -- the run ---------------------------------------------------------
@@ -404,14 +432,15 @@ class Gate:
             path = self.run_dir / name
             if not path.exists():
                 continue
-            lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
-            for number, line in enumerate(lines, 1):
+            text = self.redact(path.read_bytes()).decode("utf-8", errors="replace")
+            for number, line in enumerate(text.splitlines(), 1):
                 if pattern.search(line):
-                    line = self.redact(line.encode("utf-8")).decode("utf-8", errors="replace")
                     audit("runtime_error", source=name, line=number, detail=line[:300])
 
     def report(self, trace: Path) -> int:
         self.ingest_errors()
+        self.scrub_file(self.audit_log)
+        self.scrub_file(trace)
         print(f"audit log: {self.audit_log}\ntrace: {trace}", flush=True)
         proc = subprocess.run([sys.executable, str(HERE / "audit_gate.py"), "report",
                                "--log", str(self.audit_log), "--trace", str(trace)],

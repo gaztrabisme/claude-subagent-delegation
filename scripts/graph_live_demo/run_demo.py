@@ -40,11 +40,15 @@ def _allow_env() -> dict[str, str]:
     return {k: os.environ[k] for k in ENV_ALLOW if k in os.environ}
 
 
-def _declared_key_names() -> list[str]:
-    """Key names from the user config and the SUBAGENT_CONFIG file only (never a repo file)."""
+def _declared_keys() -> tuple[list[str], list[str]]:
+    """(key names, literal api_key values) from the user config and the SUBAGENT_CONFIG file
+    only (never a repo file)."""
     from subagent import config
     settings = config.load(None)
-    return sorted({n for cfg in settings.providers.values() for n in cfg.api_key_envs})
+    names = sorted({n for cfg in settings.providers.values() for n in cfg.api_key_envs})
+    literals = [cfg.api_key_default for cfg in settings.providers.values()
+                if getattr(cfg, "api_key_default", None)]
+    return names, literals
 
 
 def free_port() -> int:
@@ -65,14 +69,31 @@ class Demo:
         self.worker_proc: subprocess.Popen | None = None
         self.fake = args.dispatcher == "fake"
         self.env = _allow_env()
+        self.secrets: list[str] = []
         if not self.fake:  # registry: the declared provider keys and an absolute config path
+            names, literals = _declared_keys()
+            clash = sorted(n for n in names if n in ENV_ALLOW or n == "SUBAGENT_CONFIG")
+            if clash:  # names only, never values
+                raise SystemExit("refused: api_key_env names collide with variables the demo "
+                                 f"sets itself: {', '.join(clash)}")
             named = os.environ.get("SUBAGENT_CONFIG", "").strip()
             if named:
                 self.env["SUBAGENT_CONFIG"] = os.path.abspath(os.path.expanduser(named))
                 os.environ["SUBAGENT_CONFIG"] = self.env["SUBAGENT_CONFIG"]
-            for name in _declared_key_names():
-                if name not in self.env and os.environ.get(name):
+            xdg = os.environ.get("XDG_CONFIG_HOME", "").strip()
+            if xdg and (Path(xdg).expanduser() / "subagent" / "config.toml").is_file():
+                # the child must read the same user config the lookup above read
+                self.env["XDG_CONFIG_HOME"] = os.path.abspath(os.path.expanduser(xdg))
+            for name in names:
+                if os.environ.get(name):
                     self.env[name] = os.environ[name]
+            self.secrets = sorted({self.env[n] for n in names if n in self.env} | set(literals),
+                                  key=len, reverse=True)
+
+    def redact(self, text: str) -> str:
+        for secret in self.secrets:  # longest first
+            text = text.replace(secret, "[redacted]")
+        return text
 
     # -- setup -------------------------------------------------------------
     def setup(self) -> None:
@@ -107,8 +128,10 @@ class Demo:
             out = json.loads(proc.stdout.strip().splitlines()[-1])
         except (ValueError, IndexError):
             out = {"ok": False, "error": {"code": "no_json", "message": proc.stdout + proc.stderr}}
+        if not out.get("ok") and out.get("error") is not None and self.secrets:
+            out["error"] = json.loads(self.redact(json.dumps(out["error"])))
         if check and not out.get("ok"):
-            raise SystemExit(f"graph {' '.join(argv)} failed: {out.get('error')}")
+            raise SystemExit(self.redact(f"graph {' '.join(argv)} failed: {out.get('error')}"))
         return out
 
     def worker_pids(self) -> list[int]:
@@ -228,14 +251,17 @@ class Demo:
             final = self.cli("status", root, "--detail", check=False)
             return self.report(root, final, restart_mid_run, deadline)
         finally:
-            # Nothing may interrupt cleanup: block, ignore, then run it once.
-            old = signal.pthread_sigmask(signal.SIG_BLOCK, _BLOCKED)
+            # Nothing may interrupt cleanup: block, ignore, then run it once. Cleanup sits in
+            # its own finally, so a signal landing before the mask takes effect cannot skip it.
             try:
-                for sig in _BLOCKED:
-                    signal.signal(sig, signal.SIG_IGN)
+                old = signal.pthread_sigmask(signal.SIG_BLOCK, _BLOCKED)
+                try:
+                    for sig in _BLOCKED:
+                        signal.signal(sig, signal.SIG_IGN)
+                finally:
+                    signal.pthread_sigmask(signal.SIG_SETMASK, old)
             finally:
-                signal.pthread_sigmask(signal.SIG_SETMASK, old)
-            self.cleanup()
+                self.cleanup()
 
     # -- report -------------------------------------------------------------------
     def trace_cost(self, run_ids: set[str]) -> float:

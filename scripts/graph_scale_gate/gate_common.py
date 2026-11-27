@@ -24,10 +24,65 @@ def lane_queue(lane: str) -> str:
     return f"lane-{lane}"
 
 
+_CACHE: dict[Any, Any] = {}
+
+
+def _config_literals(cfg: dict[str, Any]) -> list[str]:
+    if cfg.get("dispatch") != "real":
+        return []
+    try:  # literal provider api_key values are secrets too (best effort; values never printed)
+        from subagent import config
+        settings = config.load(None)
+        return [c.api_key_default for c in settings.providers.values()
+                if getattr(c, "api_key_default", None)]
+    except Exception:  # noqa: BLE001 - redaction must not stop the run
+        return []
+
+
+def secret_values() -> list[str]:
+    """Key values this process holds, longest first: the env of every declared key name."""
+    path = os.environ.get("GATE_CONFIG")
+    cfg: dict[str, Any] = {}
+    if path:
+        try:
+            stamp = (path, os.stat(path).st_mtime_ns)
+            if stamp not in _CACHE:
+                cfg = json.loads(Path(path).read_text(encoding="utf-8"))
+                _CACHE[stamp] = (list(cfg.get("key_names") or []), _config_literals(cfg))
+            names, literals = _CACHE[stamp]
+        except (OSError, ValueError):
+            names, literals = [], []
+    else:
+        names, literals = [], []
+    values = {os.environ[n] for n in names if os.environ.get(n)} | set(literals)
+    return sorted((v for v in values if v), key=len, reverse=True)
+
+
+def redact_obj(obj: Any) -> Any:
+    """Return obj with every key value in any string replaced (keys of dicts included)."""
+    secrets = secret_values()
+    if not secrets:
+        return obj
+
+    def walk(x: Any) -> Any:
+        if isinstance(x, str):
+            for secret in secrets:
+                x = x.replace(secret, "[redacted]")
+            return x
+        if isinstance(x, dict):
+            return {walk(k): walk(v) for k, v in x.items()}
+        if isinstance(x, (list, tuple)):
+            return [walk(v) for v in x]
+        return x
+
+    return walk(obj)
+
+
 def audit(kind: str, **fields: Any) -> None:
     """Append one JSONL record. One O_APPEND write per line, safe across processes."""
     path = os.environ["GATE_AUDIT_LOG"]
-    line = json.dumps({"ts": time.time(), "type": kind, **fields}, separators=(",", ":")) + "\n"
+    record = redact_obj({"ts": time.time(), "type": kind, **fields})
+    line = json.dumps(record, separators=(",", ":")) + "\n"
     fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o644)
     try:
         os.write(fd, line.encode("utf-8"))

@@ -18,6 +18,8 @@ import uuid
 from pathlib import Path
 from typing import Any
 
+from gate_common import redact_obj
+
 TASK = ("Create a file named ok.txt in the workspace containing exactly the word OK. "
         "Do nothing else.")
 VERIFICATION = "test -s ok.txt"
@@ -29,7 +31,7 @@ FAKE_FAIL_FIRST = frozenset({"root-2-r007", "root-1-r015"})  # attempt 1 fails, 
 def _append_line(path: Path, record: dict[str, Any]) -> None:
     fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o644)
     try:
-        os.write(fd, (json.dumps(record, separators=(",", ":")) + "\n").encode("utf-8"))
+        os.write(fd, (json.dumps(redact_obj(record), separators=(",", ":")) + "\n").encode("utf-8"))
     finally:
         os.close(fd)
 

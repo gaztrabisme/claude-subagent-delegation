@@ -142,6 +142,7 @@ def _forbidden_sampling_fields(records: Iterable[Mapping[str, Any]],
     `max_model_len`, is reported as "max_tokens".
     """
     present: set[str] = set()
+    extra: list[str] = []
     for record in records:
         sampling = record.get("sampling") or {}
         if not isinstance(sampling, Mapping):
@@ -153,13 +154,17 @@ def _forbidden_sampling_fields(records: Iterable[Mapping[str, Any]],
             present.update(name for name in FORBIDDEN_SAMPLING_FIELDS
                            if name.startswith("chat_template_kwargs.")
                            and name.split(".", 1)[1] in template)
+            # Any key in chat_template_kwargs is a generation field (S157).
+            extra += [f"chat_template_kwargs.{k}" for k in sorted(map(str, template))
+                      if f"chat_template_kwargs.{k}" not in FORBIDDEN_SAMPLING_FIELDS
+                      and f"chat_template_kwargs.{k}" not in extra]
         if "max_tokens" in sampling:
             value = sampling["max_tokens"]
             if (max_model_len is None or isinstance(value, bool)
                     or not isinstance(value, int) or value != max_model_len):
                 present.add("max_tokens")
     ordered = ["max_tokens"] + list(FORBIDDEN_SAMPLING_FIELDS)
-    return [name for name in ordered if name in present]
+    return [name for name in ordered if name in present] + extra
 
 
 def _model_max_len(upstream: str, model: str | None) -> int | None:

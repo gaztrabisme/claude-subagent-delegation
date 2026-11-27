@@ -10,6 +10,7 @@ from typing import Any
 
 from .. import config
 from ..config import ConfigError
+from ..providers.base import os_boundary_refusal
 
 SUBSCRIPTION_CLIS = ("claude", "codex", "copilot", "gemini", "grok")
 
@@ -123,6 +124,18 @@ def _wizard(seed: dict[str, Any] | None, args: argparse.Namespace,
 
 def _write(data: Mapping[str, Any], args: argparse.Namespace) -> int:
     cli = _cli()
+    # RR-17: never write a config whose hook-guard lanes cannot run on this platform.
+    providers = data.get("providers") or {}
+    refused = {
+        name: reason for name, table in (providers.items() if isinstance(providers, dict) else ())
+        if isinstance(table, dict) and (reason := os_boundary_refusal(str(table.get("driver", ""))))
+    }
+    if refused:
+        for name, reason in refused.items():
+            print(f"error: provider {name!r}: {reason}", file=sys.stderr)
+        print("error: nothing written; keep only drivers that run on this platform",
+              file=sys.stderr)
+        return 1
     dest = cli._dest_path(args.path)
     if dest.exists() and not args.force:
         print(

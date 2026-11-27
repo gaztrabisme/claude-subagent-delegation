@@ -37,7 +37,7 @@ from ..config import APPROVAL_HOOK, Settings, log, prepare_private_directory
 from ..guard.classify import _git_metadata_roots
 from ..router import Refusal, codex_reset
 from ..sandbox import SANDBOX_EXEC, agent_profile_kwargs, check_platform, wrap_argv
-from .base import DRIVER_CODEX, Process, ProviderConfig, Session
+from .base import DRIVER_CODEX, Process, ProviderConfig, Session, os_boundary_refusal
 
 GUARD = "sandbox+hook"
 GUARD_NO_HOOK = "sandbox"
@@ -476,6 +476,9 @@ class CodexProvider:
     ) -> tuple[str | None, Session]:
         """Write the agent's CODEX_HOME; the reason codex cannot run, or None."""
         session = Session(provider=cfg.name)
+        refusal = os_boundary_refusal(DRIVER_CODEX)
+        if refusal:
+            return refusal, session
         try:
             session.home = prepare_home(settings, agent_id, cfg)
             binary = self.binary(cfg)
@@ -526,6 +529,9 @@ class CodexProvider:
         session: Session,
         model: str | None,
     ) -> CodexProcess:
+        refusal = os_boundary_refusal(DRIVER_CODEX)
+        if refusal:
+            raise RuntimeError(refusal)
         argv = self.argv(cfg, settings, agent_id, prompt, cwd, session, model)
         env = self.env(settings, agent_id, cfg, session, model)
         check_platform(cfg.deny_read)

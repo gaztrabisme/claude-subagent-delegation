@@ -31,7 +31,7 @@ from ..router import (
     zai_code,
     zai_reset,
 )
-from .base import DRIVER_CLAUDE, Process, ProviderConfig, Session
+from .base import DRIVER_CLAUDE, Process, ProviderConfig, Session, os_boundary_refusal
 
 if TYPE_CHECKING:  # pragma: no cover - typing only
     from ..router import Refusal
@@ -361,6 +361,9 @@ class ClaudeProvider:
     ) -> tuple[str | None, Session]:
         """Write the agent's settings file; the reason claude cannot run, or None."""
         session = Session(provider=cfg.name, home=settings.agent_home(agent_id))
+        refusal = os_boundary_refusal(DRIVER_CLAUDE)
+        if refusal:
+            return refusal, session
         binary = self.binary(cfg)
         try:
             settings.hooks_config(agent_id, cfg, cfg.model)
@@ -446,6 +449,9 @@ class ClaudeProvider:
         session: Session,
         model: str | None,
     ) -> ClaudeProcess:
+        refusal = os_boundary_refusal(DRIVER_CLAUDE)
+        if refusal:
+            raise RuntimeError(refusal)
         argv = self.argv(cfg, settings, agent_id, prompt, cwd, session, model)
         env = self.env(settings, agent_id, cfg, session, model)
         process = _spawn_claude(argv, env, str(cwd))

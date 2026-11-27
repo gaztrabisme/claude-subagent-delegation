@@ -44,7 +44,7 @@ from typing import TYPE_CHECKING, Any
 
 from ..config import Settings
 from ..router import COPILOT_MODEL_UNAVAILABLE, Refusal, clip
-from .base import DRIVER_OMP, Process, ProviderConfig, Session
+from .base import DRIVER_OMP, Process, ProviderConfig, Session, os_boundary_refusal
 from .omp_config import OMP_HOOK, write_agent_config
 from .omp_config import child_env as omp_child_env
 
@@ -395,6 +395,9 @@ class OmpProvider:
     ) -> tuple[str | None, Session]:
         """Write this agent's omp configuration and verify the binary."""
         session = Session(provider=cfg.name)
+        refusal = os_boundary_refusal(DRIVER_OMP)
+        if refusal:
+            return refusal, session
         if not session.session_id:
             session.session_id = str(uuid.uuid4())
         session.home = settings.session_root / "agents" / agent_id / "omp-agent"
@@ -493,6 +496,9 @@ class OmpProvider:
         session: Session,
         model: str | None,
     ) -> OmpProcess:
+        refusal = os_boundary_refusal(DRIVER_OMP)
+        if refusal:
+            raise RuntimeError(refusal)
         if not session.session_id:
             session.session_id = str(uuid.uuid4())
         session.home = settings.session_root / "agents" / agent_id / "omp-agent"

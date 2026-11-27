@@ -163,7 +163,13 @@ def adapt_body(name: str, path: str, raw: bytes, limit: int | None = None) -> by
     adapted = body
     for adapter_name in names:
         if adapter_name == STRIP_SAMPLING:
-            adapted = strip_sampling(adapted, limit if path == "/v1/messages" else None)
+            if path == "/v1/messages":
+                adapted = strip_sampling(adapted, limit)
+            else:
+                # count_tokens generates nothing: no max_tokens, client's value included.
+                adapted = strip_sampling(adapted)
+                if "max_tokens" in adapted:
+                    adapted = {k: v for k, v in adapted.items() if k != "max_tokens"}
         else:
             adapted = ADAPTERS[adapter_name](adapted)
     if adapted is body:

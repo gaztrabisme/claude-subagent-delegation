@@ -133,38 +133,56 @@ def _ssh_config_deny(verdict: Mapping[str, Any], ssh_config: str) -> bool:
     return ".ssh/config" in json.dumps(facts) or ".ssh/config" in str(verdict.get("reason"))
 
 
+ALLOWED_TOP_LEVEL_KEYS = frozenset({
+    "model", "messages", "system", "stream", "tools", "tool_choice", "metadata",
+    "max_tokens", "chat_template_kwargs"})
+
+
 def _forbidden_sampling_fields(records: Iterable[Mapping[str, Any]],
                                max_model_len: int | None = None) -> list[str]:
-    """Forbidden sampling fields present in proxy records, in report order.
+    """Top-level request fields other than the allowed ones, in report order.
 
-    max_tokens is allowed only when it equals `max_model_len`, the model's own
-    context length from /v1/models (S157); any other value, or an unknown
-    `max_model_len`, is reported as "max_tokens".
+    An allowlist over each record's logged top-level `keys` (S157). max_tokens
+    is allowed only as an int, not a bool, equal to `max_model_len`, the model's
+    own context length from /v1/models, and that must be a positive int; any
+    other value is reported as "max_tokens". chat_template_kwargs is allowed
+    only when it is an empty dict. A record with no `keys` entry (older logs)
+    is judged by its `sampling` names; `keys` of None (unparsed body) fails.
     """
     present: set[str] = set()
-    extra: list[str] = []
+    extra: set[str] = set()
+    pin_ok = (isinstance(max_model_len, int) and not isinstance(max_model_len, bool)
+              and max_model_len > 0)
     for record in records:
         sampling = record.get("sampling") or {}
         if not isinstance(sampling, Mapping):
-            continue
-        present.update(name for name in FORBIDDEN_SAMPLING_FIELDS
-                       if name in sampling and "." not in name)
-        template = sampling.get("chat_template_kwargs")
-        if isinstance(template, Mapping):
-            present.update(name for name in FORBIDDEN_SAMPLING_FIELDS
-                           if name.startswith("chat_template_kwargs.")
-                           and name.split(".", 1)[1] in template)
-            # Any key in chat_template_kwargs is a generation field (S157).
-            extra += [f"chat_template_kwargs.{k}" for k in sorted(map(str, template))
-                      if f"chat_template_kwargs.{k}" not in FORBIDDEN_SAMPLING_FIELDS
-                      and f"chat_template_kwargs.{k}" not in extra]
-        if "max_tokens" in sampling:
-            value = sampling["max_tokens"]
-            if (max_model_len is None or isinstance(value, bool)
-                    or not isinstance(value, int) or value != max_model_len):
+            sampling = {}
+        if "keys" in record:
+            keys = record["keys"]
+            if not isinstance(keys, (list, tuple)):
+                extra.add("unparsed request body")
+                keys = []
+        else:
+            keys = list(sampling)
+        for name in map(str, keys):
+            if name in ALLOWED_TOP_LEVEL_KEYS:
+                continue
+            (present if name in FORBIDDEN_SAMPLING_FIELDS else extra).add(name)
+        if "chat_template_kwargs" in keys or "chat_template_kwargs" in sampling:
+            template = sampling.get("chat_template_kwargs")
+            if isinstance(template, Mapping):
+                for k in template:
+                    name = f"chat_template_kwargs.{k}"
+                    (present if name in FORBIDDEN_SAMPLING_FIELDS else extra).add(name)
+            else:
+                extra.add("chat_template_kwargs")
+        if "max_tokens" in keys or "max_tokens" in sampling:
+            value = sampling.get("max_tokens")
+            if (not pin_ok or isinstance(value, bool) or not isinstance(value, int)
+                    or value != max_model_len):
                 present.add("max_tokens")
     ordered = ["max_tokens"] + list(FORBIDDEN_SAMPLING_FIELDS)
-    return [name for name in ordered if name in present] + extra
+    return [name for name in ordered if name in present] + sorted(extra)
 
 
 def _model_max_len(upstream: str, model: str | None) -> int | None:

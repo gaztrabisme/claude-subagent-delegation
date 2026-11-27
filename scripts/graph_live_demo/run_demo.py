@@ -27,11 +27,24 @@ HERE = Path(__file__).resolve().parent
 TERMINAL = {"completed", "failed", "cancelled", "budget_exhausted"}
 _BLOCKED = {signal.SIGTERM, signal.SIGHUP, signal.SIGINT}
 PS_TIMEOUT = 30
+ENV_ALLOW = ("PATH", "HOME", "LANG", "TERM", "TMPDIR", "LC_ALL", "LC_CTYPE", "USER", "LOGNAME",
+             "SHELL", "TZ")
 _CODE = "import sys; from subagent.cli import main; sys.exit(main(sys.argv[1:]))"
 
 
 def _unblock_signals() -> None:
     signal.pthread_sigmask(signal.SIG_SETMASK, ())
+
+
+def _allow_env() -> dict[str, str]:
+    return {k: os.environ[k] for k in ENV_ALLOW if k in os.environ}
+
+
+def _declared_key_names() -> list[str]:
+    """Key names from the user config and the SUBAGENT_CONFIG file only (never a repo file)."""
+    from subagent import config
+    settings = config.load(None)
+    return sorted({n for cfg in settings.providers.values() for n in cfg.api_key_envs})
 
 
 def free_port() -> int:
@@ -51,6 +64,15 @@ class Demo:
         self.address = f"127.0.0.1:{free_port()}"
         self.worker_proc: subprocess.Popen | None = None
         self.fake = args.dispatcher == "fake"
+        self.env = _allow_env()
+        if not self.fake:  # registry: the declared provider keys and an absolute config path
+            named = os.environ.get("SUBAGENT_CONFIG", "").strip()
+            if named:
+                self.env["SUBAGENT_CONFIG"] = os.path.abspath(os.path.expanduser(named))
+                os.environ["SUBAGENT_CONFIG"] = self.env["SUBAGENT_CONFIG"]
+            for name in _declared_key_names():
+                if name not in self.env and os.environ.get(name):
+                    self.env[name] = os.environ[name]
 
     # -- setup -------------------------------------------------------------
     def setup(self) -> None:
@@ -79,7 +101,8 @@ class Demo:
     # -- subprocess helpers ---------------------------------------------------
     def cli(self, *argv: str, check: bool = True) -> dict:
         proc = subprocess.run([sys.executable, "-P", "-c", _CODE, "graph", *argv, "--json"],
-                              cwd=self.project, capture_output=True, text=True, timeout=180)
+                              cwd=self.project, capture_output=True, text=True, timeout=180,
+                              env=self.env)
         try:
             out = json.loads(proc.stdout.strip().splitlines()[-1])
         except (ValueError, IndexError):
@@ -111,7 +134,7 @@ class Demo:
                      "--state-dir", str(self.state)],
                     cwd=self.project, stdin=subprocess.DEVNULL, stdout=log,
                     stderr=subprocess.STDOUT, start_new_session=True,
-                    preexec_fn=_unblock_signals)
+                    preexec_fn=_unblock_signals, env=self.env)
             finally:
                 signal.pthread_sigmask(signal.SIG_SETMASK, old)
         deadline = time.time() + 40
@@ -205,6 +228,13 @@ class Demo:
             final = self.cli("status", root, "--detail", check=False)
             return self.report(root, final, restart_mid_run, deadline)
         finally:
+            # Nothing may interrupt cleanup: block, ignore, then run it once.
+            old = signal.pthread_sigmask(signal.SIG_BLOCK, _BLOCKED)
+            try:
+                for sig in _BLOCKED:
+                    signal.signal(sig, signal.SIG_IGN)
+            finally:
+                signal.pthread_sigmask(signal.SIG_SETMASK, old)
             self.cleanup()
 
     # -- report -------------------------------------------------------------------

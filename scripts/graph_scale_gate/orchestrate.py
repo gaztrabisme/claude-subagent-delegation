@@ -21,6 +21,7 @@ import signal
 import socket
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 from typing import Any
@@ -47,6 +48,7 @@ SERVER_PATTERN = re.compile(
 ENV_ALLOW = ("PATH", "HOME", "LANG", "TERM", "TMPDIR")
 PS_TIMEOUT = 30
 AUDIT_TIMEOUT = 600
+_SIGS = (signal.SIGTERM, signal.SIGHUP, signal.SIGINT)
 PYTHON_PATTERN = re.compile(r"Traceback \(most recent call last\)|^(ERROR|CRITICAL)\b")
 
 
@@ -68,7 +70,9 @@ def provider_key_names() -> list[str]:
     except ImportError:
         sys.path.insert(0, str(REPO / "src"))
         from subagent import config
-    settings = config.load(REPO)
+    # Only the user config and the SUBAGENT_CONFIG file name keys; REPO/.subagent/config.toml is
+    # a writable runtime location and is never read for this (project_root=None skips it).
+    settings = config.load(None)
     return sorted({n for cfg in settings.providers.values() for n in cfg.api_key_envs})
 
 
@@ -104,8 +108,8 @@ def descendants(pid: int) -> list[int]:
 
 @contextlib.contextmanager
 def _signals_blocked() -> Any:
-    """Defer SIGTERM/SIGINT so a signal cannot land between Popen and tracking the pid."""
-    sigs = {signal.SIGTERM, signal.SIGINT}
+    """Defer SIGTERM/SIGHUP/SIGINT so a signal cannot land between Popen and tracking the pid."""
+    sigs = {signal.SIGTERM, signal.SIGHUP, signal.SIGINT}
     old = signal.pthread_sigmask(signal.SIG_BLOCK, sigs)
     try:
         yield
@@ -119,7 +123,7 @@ def _unblock() -> None:
 
 
 class Aborted(BaseException):
-    """Raised from SIGTERM/SIGINT so the run unwinds into `shutdown`."""
+    """Raised from SIGTERM/SIGHUP/SIGINT so the run unwinds into `shutdown`."""
 
 
 def _killpg(proc: subprocess.Popen[Any], sig: int) -> None:
@@ -189,11 +193,18 @@ class Gate:
         # set here, plus SUBAGENT_CONFIG. Names only are ever logged; values never.
         self.worker_env = dict(self.env)
         self.secrets: list[str] = []
+        self._pumps: list[threading.Thread] = []
         if args.dispatch == "real":
+            declared = provider_key_names()
+            reserved = set(self.env) | set(ENV_ALLOW) | {"SUBAGENT_CONFIG"}
+            clash = sorted(n for n in declared if n in reserved)
+            if clash:  # refused before any child starts; names only
+                raise SystemExit("refused: api_key_env names collide with variables the gate "
+                                 f"sets itself: {', '.join(clash)}")
             if os.environ.get("SUBAGENT_CONFIG"):  # absolute once; lookup and worker agree
                 os.environ["SUBAGENT_CONFIG"] = os.path.abspath(os.environ["SUBAGENT_CONFIG"])
-            keys = [n for n in provider_key_names() if os.environ.get(n)]
-            self.secrets = [os.environ[n] for n in keys]
+            keys = [n for n in declared if os.environ.get(n)]
+            self.secrets = sorted({os.environ[n] for n in keys}, key=len, reverse=True)
             names = list(keys)
             if os.environ.get("SUBAGENT_CONFIG"):
                 names.append("SUBAGENT_CONFIG")
@@ -251,15 +262,37 @@ class Gate:
         self.server = None
         audit("server_stopped", pid=pid)
 
+    def redact(self, text: bytes) -> bytes:
+        for secret in self.secrets:  # longest first, so a prefix value cannot leave a tail
+            text = text.replace(secret.encode("utf-8"), b"[redacted]")
+        return text
+
+    def _pump(self, src: Any, name: str) -> None:
+        """Copy the worker's output to its log with every passed key value replaced."""
+        try:
+            with open(self.run_dir / name, "ab") as out, src:
+                for line in iter(src.readline, b""):
+                    out.write(self.redact(line))
+                    out.flush()
+        except (OSError, ValueError):
+            pass
+
     def spawn(self, name: str, *argv: str) -> subprocess.Popen[Any]:
+        piped = bool(self.secrets) and argv[0] == "gate_worker.py"
         with _signals_blocked():
             proc = subprocess.Popen([sys.executable, str(HERE / argv[0]), *argv[1:]],
                                     cwd=REPO,
                                     env=self.worker_env if argv[0] == "gate_worker.py"
-                                    else self.env, stdout=self.log(f"{name}.log"),
+                                    else self.env,
+                                    stdout=subprocess.PIPE if piped else self.log(f"{name}.log"),
                                     stderr=subprocess.STDOUT, start_new_session=True,
                                     preexec_fn=_unblock)
             self.tracked.add(proc.pid)
+        if piped and getattr(proc, "stdout", None) is not None:
+            thread = threading.Thread(target=self._pump, args=(proc.stdout, f"{name}.log"),
+                                      daemon=True)
+            thread.start()
+            self._pumps.append(thread)
         return proc
 
     # -- the run ---------------------------------------------------------
@@ -283,11 +316,11 @@ class Gate:
         print(f"run dir: {self.run_dir}", flush=True)
 
         def on_signal(signum: int, _frame: Any) -> None:
-            for sig in (signal.SIGTERM, signal.SIGINT):  # a second signal must not cut shutdown
+            for sig in _SIGS:  # a second signal must not cut shutdown
                 signal.signal(sig, signal.SIG_IGN)
             raise Aborted(signal.Signals(signum).name)
 
-        previous = {sig: signal.signal(sig, on_signal) for sig in (signal.SIGTERM, signal.SIGINT)}
+        previous = {sig: signal.signal(sig, on_signal) for sig in _SIGS}
         try:
             self.start_server(restart=False)
             self.worker = self.spawn("worker", "gate_worker.py")
@@ -327,7 +360,7 @@ class Gate:
         finally:
             try:
                 with _signals_blocked():  # no signal can land before SIG_IGN is in place
-                    for sig in (signal.SIGTERM, signal.SIGINT):
+                    for sig in _SIGS:
                         signal.signal(sig, signal.SIG_IGN)
             finally:
                 try:
@@ -358,6 +391,8 @@ class Gate:
         for pid in orphans:  # reported as orphans, then removed so none are left behind
             with contextlib.suppress(OSError):
                 os.kill(pid, signal.SIGKILL)
+        for thread in self._pumps:
+            thread.join(5)
         audit("shutdown", clean=not orphans, orphan_pids=orphans)
 
     def ingest_errors(self) -> None:
@@ -372,8 +407,7 @@ class Gate:
             lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
             for number, line in enumerate(lines, 1):
                 if pattern.search(line):
-                    for secret in self.secrets:
-                        line = line.replace(secret, "[redacted]")
+                    line = self.redact(line.encode("utf-8")).decode("utf-8", errors="replace")
                     audit("runtime_error", source=name, line=number, detail=line[:300])
 
     def report(self, trace: Path) -> int:

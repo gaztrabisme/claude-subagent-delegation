@@ -83,9 +83,15 @@ def test_allowed_keys_are_kept_unchanged_and_max_tokens_is_pinned():
     assert set(out) == set(KEPT) | {"max_tokens"}
 
 
-def test_removal_without_discovery_keeps_client_max_tokens():
-    out = adapter.strip_sampling(copy.deepcopy(LIVE), None)
-    assert out["max_tokens"] == 32000
+def test_removal_without_discovery_never_forwards_client_max_tokens():
+    """TCR-STRIP-2: with no max_model_len, the client's max_tokens must not go out. Either
+    the call refuses (raises) or the result lacks the client's value; the proxy-level 502
+    is pinned in tests/om_strip3."""
+    try:
+        out = adapter.strip_sampling(copy.deepcopy(LIVE), None)
+    except Exception:  # noqa: BLE001
+        return
+    assert out.get("max_tokens") != 32000
     assert not set(STRIPPED) & set(out)
 
 

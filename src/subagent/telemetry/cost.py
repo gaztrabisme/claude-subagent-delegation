@@ -115,6 +115,44 @@ class Pricing:
         read_mult = float(spec.get("cache_read_multiplier", self.read))
         return inp, float(spec["output"]), inp * read_mult
 
+    def tier(self, model: str) -> tuple[float, float, float] | None:
+        """(threshold, long_input, long_output) for a model with a long-prompt tier."""
+        spec = self.models[model]
+        if spec.get("long_prompt_threshold") is None:
+            return None
+        return (
+            float(spec["long_prompt_threshold"]),
+            float(spec["long_input"]),
+            float(spec["long_output"]),
+        )
+
+    def usd_message(self, model, input_t, output_t, cache_read_t, write_5m_t, write_1h_t) -> float:
+        """USD for one API message: a tiered model is priced whole at the long rates
+        when this message's prompt (input + cache read + cache write) exceeds the threshold."""
+        tier = self.tier(model)
+        prompt = input_t + cache_read_t + write_5m_t + write_1h_t
+        if tier is None or prompt <= tier[0]:
+            return self.usd(model, input_t, output_t, cache_read_t, write_5m_t, write_1h_t)
+        _, long_in, long_out = tier
+        read_mult = float(self.models[model].get("cache_read_multiplier", self.read))
+        return (
+            input_t * long_in
+            + output_t * long_out
+            + cache_read_t * long_in * read_mult
+            + write_5m_t * long_in * self.w5
+            + write_1h_t * long_in * self.w1h
+        ) / M
+
+    def usd_aggregate(
+        self, model, input_t, output_t, cache_read_t, write_5m_t, write_1h_t
+    ) -> float | None:
+        """USD for tokens summed over many API calls. A tiered model whose aggregate prompt
+        exceeds the threshold is unpriced (None): no single call's prompt size is known."""
+        tier = self.tier(model)
+        if tier is not None and input_t + cache_read_t + write_5m_t + write_1h_t > tier[0]:
+            return None
+        return self.usd(model, input_t, output_t, cache_read_t, write_5m_t, write_1h_t)
+
     def usd(self, model, input_t, output_t, cache_read_t, write_5m_t, write_1h_t) -> float:
         inp, out, read = self.rates(model)
         return (
@@ -175,7 +213,7 @@ def price_run(usage, credits, provider_cfg, pricing, ts) -> dict[str, Any]:
 
     cf = pricing.resolve(pricing.counterfactual)
     counterfactual = (
-        pricing.usd(
+        pricing.usd_aggregate(
             cf,
             _tokens(usage, "input"),
             _tokens(usage, "output"),
@@ -467,7 +505,7 @@ def message_usd(pricing: Pricing, msg: dict) -> tuple[float, bool]:
     if w1h + w5 != cc_total:
         # No split (or an inconsistent one): whatever is unaccounted is billed as 5m writes.
         w5 = max(cc_total - w1h, 0)
-    usd = pricing.usd(
+    usd = pricing.usd_message(
         model,
         int(u.get("input_tokens") or 0),
         int(u.get("output_tokens") or 0),

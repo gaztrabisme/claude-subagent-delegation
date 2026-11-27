@@ -210,14 +210,22 @@ def _price_entry(models: dict[str, Any], model: str) -> dict[str, Any] | None:
     return None
 
 
-def _model_usd(model: str, totals: dict[str, int], pricing: dict[str, Any]) -> float | None:
-    """USD for one model's aggregated counts; None when the model is unpriced."""
+def _model_usd(model: str, totals: dict[str, int], pricing: dict[str, Any],
+               long_tier: bool = False) -> float | None:
+    """USD for counts of one model; None when the model is unpriced.
+
+    long_tier prices at the entry's long_input / long_output rates (a message above
+    long_prompt_threshold); None when the entry has no usable long rates.
+    """
     models = pricing.get("models")
     entry = _price_entry(models if isinstance(models, dict) else {}, model)
     if entry is None:
         return None
     rate_in = _num(entry.get("input"))
     rate_out = _num(entry.get("output"))
+    if long_tier:
+        rate_in = _num(entry.get("long_input"))
+        rate_out = _num(entry.get("long_output"))
     if rate_in is None or rate_out is None:
         return None
     mults = pricing.get("cache_multipliers")
@@ -237,6 +245,15 @@ def _model_usd(model: str, totals: dict[str, int], pricing: dict[str, Any]) -> f
         + totals["cw1h"] * rate_in * write_1h
         + totals["cache_read"] * rate_in * read
     ) / 1_000_000.0
+
+
+def _message_usd(model: str, counts: dict[str, int], pricing: dict[str, Any]) -> float | None:
+    """USD for one message, tiered by its own prompt size (input + cache read + cache write)."""
+    models = pricing.get("models")
+    entry = _price_entry(models if isinstance(models, dict) else {}, model)
+    threshold = _num(entry.get("long_prompt_threshold")) if entry is not None else None
+    prompt = counts["input"] + counts["cache_read"] + counts["cache_write"]
+    return _model_usd(model, counts, pricing, long_tier=threshold is not None and prompt > threshold)
 
 
 def _minutes(timestamps: list[dt.datetime]) -> tuple[float, float]:
@@ -367,8 +384,15 @@ def meter(
                 "cw5m": 0,
                 "cw1h": 0,
                 "messages": 0,
+                "usd": 0.0,
+                "unpriced": False,
             },
         )
+        message_usd = _message_usd(model_value, counts, pricing)
+        if message_usd is None:
+            totals["unpriced"] = True
+        else:
+            totals["usd"] += message_usd
         for key in ("input", "output", "cache_read", "cache_write", "cw5m", "cw1h"):
             totals[key] += counts[key]
         totals["messages"] += 1
@@ -383,7 +407,7 @@ def meter(
         for model, totals in own["models"].items():
             model_total = totals["input"] + totals["cache_write"]
             model_total += totals["cache_read"] + totals["output"]
-            model_usd = _model_usd(model, totals, pricing)
+            model_usd = None if totals["unpriced"] else totals["usd"]
             prices.append(model_usd)
             model_blocks[model] = {
                 "input": totals["input"],

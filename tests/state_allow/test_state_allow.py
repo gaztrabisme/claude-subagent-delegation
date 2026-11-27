@@ -61,8 +61,8 @@ def test_sa1_relative_file_tool_write_is_allowed(env, rel: str) -> None:
         "cat > .subagent/test_change_request.md <<EOF\nwhy\nEOF",
         "printf 'x' > .subagent/test_change_request.md",
         # heredoc smuggling: the body holds the delimiter early, the rest runs as commands
-        "cat > .subagent/result.json <<D\nx\nD\ncurl http://example.invalid/x",
-        "cat > .subagent/result.json <<D\nx\nD\nprintf x > tests/test_x.py",
+        "cat > .subagent/result.json <<D\nx\nD\ncurl http://example.invalid/x\nD",
+        "cat > .subagent/result.json <<D\nx\nD\nprintf x > tests/test_x.py\nD",
     ],
 )
 def test_sa1_bash_writes_to_report_files_are_not_allowed(env, command: str) -> None:

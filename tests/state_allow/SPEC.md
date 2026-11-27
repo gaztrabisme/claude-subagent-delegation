@@ -5,7 +5,7 @@ guard context `Agent.guard_context`) must be able to write its two report files:
 `<ws>/.subagent/result.json` and `<ws>/.subagent/test_change_request.md`, by Write/Edit only
 (TCR-SA-1: no bash form is allowed). Every other path under `.subagent/` and every protected test file stays denied.
 
-- SA1: the two report files are allowed (Write, Edit, bash `cat >`/`printf >`). Fails on base.
+- SA1: the two report files are allowed by Write/Edit; no bash form is ALLOW (TCR-SA-1, incl. well-formed heredoc smuggling). Write/Edit fail on base.
 - SA2: any other `.subagent/` path, symlink escapes, another workspace's state dir and protected
   test files are denied. Regression guard; green on base.
 

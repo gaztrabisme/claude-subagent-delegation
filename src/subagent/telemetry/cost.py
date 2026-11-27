@@ -25,7 +25,7 @@ from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
-from ..amounts import checked_sum, read_amount, read_part
+from ..amounts import checked_signed_sum, checked_sum, read_amount, read_part, signed_difference
 
 HOME = Path.home()
 DEFAULT_TRACES = [
@@ -658,7 +658,7 @@ def build_rows(pricing: Pricing, runs, calls, messages, linked) -> list[dict]:
         prov = r["provider_usd"]
         excl = (
             None if counterfactual is None or parent_usd is None
-            else read_amount(counterfactual - parent_usd)
+            else signed_difference(counterfactual, parent_usd)
         )
         rows.append(
             {
@@ -678,6 +678,7 @@ def build_rows(pricing: Pricing, runs, calls, messages, linked) -> list[dict]:
                 "output": r["output"],
                 "cache_read": r["cache_read"],
                 "cache_write": r["cache_write"],
+                "usage_invalid": bool(r.get("usage_invalid")),
                 "counterfactual_usd": counterfactual,
                 "provider_usd": prov,
                 "parent_session_id": first["session_id"] if first else None,
@@ -688,7 +689,7 @@ def build_rows(pricing: Pricing, runs, calls, messages, linked) -> list[dict]:
                 "parent_usd_unsplit": parent_usd_unsplit,
                 "parent_shared_messages": sum(1 for m in mids if len(msg_runs[m]) > 1),
                 "parent_unknown_model": unknown_model,
-                "net_saving_usd": None if (prov is None or excl is None) else excl - prov,
+                "net_saving_usd": signed_difference(excl, prov),
                 "net_saving_usd_excl_provider": excl,
                 "duplicate_run_id": r["duplicate_run_id"],
             }
@@ -697,9 +698,21 @@ def build_rows(pricing: Pricing, runs, calls, messages, linked) -> list[dict]:
 
 
 def _is_refusal(row) -> bool:
+    if row.get("usage_invalid"):
+        return False  # a rejected token value is unknown, not zero
     return row["state"] == "failed" and not (
         row["input"] or row["output"] or row["cache_read"] or row["cache_write"]
     )
+
+
+_COUNT_COLUMNS = ("input", "output", "cache_read", "cache_write")
+
+
+def _child_total(rows) -> int | None:
+    """Sum of the four count columns over run rows; None when any run's usage was rejected."""
+    if any(r.get("usage_invalid") for r in rows):
+        return None
+    return sum(r[k] for r in rows for k in _COUNT_COLUMNS)
 
 
 def _sum_or_null(values):
@@ -722,14 +735,12 @@ def lane_rows(rows: list[dict]) -> list[dict]:
                 "verified_passed": passed,
                 "verified_rate": passed / n if n else None,
                 "refusals": sum(1 for r in g if _is_refusal(r)),
-                "child_tokens": sum(
-                    r["input"] + r["output"] + r["cache_read"] + r["cache_write"] for r in g
-                ),
+                "child_tokens": _child_total(g),
                 "counterfactual_usd": _sum_or_null([r["counterfactual_usd"] for r in g]),
                 "parent_usd": checked_sum(r["parent_usd"] for r in g),
                 "provider_usd": _sum_or_null([r["provider_usd"] for r in g]),
-                "net_saving_usd": _sum_or_null([r["net_saving_usd"] for r in g]),
-                "net_saving_usd_excl_provider": _sum_or_null(
+                "net_saving_usd": checked_signed_sum([r["net_saving_usd"] for r in g]),
+                "net_saving_usd_excl_provider": checked_signed_sum(
                     [r["net_saving_usd_excl_provider"] for r in g]
                 ),
                 "joined_fraction": sum(1 for r in g if r["parent_calls"] > 0) / n if n else None,

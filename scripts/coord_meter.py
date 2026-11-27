@@ -18,6 +18,11 @@ from pathlib import Path
 from typing import Any
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
+try:
+    from subagent.amounts import checked_sum, read_amount, read_part
+except ImportError:  # run as a bare script from a checkout
+    sys.path.insert(0, str(REPO_ROOT / "src"))
+    from subagent.amounts import checked_sum, read_amount, read_part
 DEFAULT_PRICING = REPO_ROOT / "src" / "subagent" / "pricing.toml"
 ACTIVE_GAP_SECONDS = 300.0
 DEFAULT_WRITE_5M = 1.25
@@ -71,26 +76,21 @@ def _aware_cli(raw: str) -> dt.datetime:
 
 
 def _num(value: Any) -> float | None:
-    """A pricing value as a float; None for 'null', 'unknown', missing or non-numeric."""
-    if isinstance(value, bool):
+    """A pricing value as a finite non-negative float; None when absent or rejected."""
+    return read_amount(value)
+
+
+def _count(holder: Any, key: str) -> int | None:
+    """A count field as an int: 0 when absent or None, None when present but rejected."""
+    part = read_part(holder, key)
+    return None if part is None else int(part)
+
+
+def _nsum(parts: list[int | None]) -> int | None:
+    """Sum of counts; None when any part is unknown."""
+    if any(p is None for p in parts):
         return None
-    if isinstance(value, (int, float)):
-        return float(value)
-    if isinstance(value, str):
-        try:
-            return float(value.strip())
-        except ValueError:
-            return None
-    return None
-
-
-def _as_int(value: Any) -> int:
-    """A count field as an int; 0 when absent or not numeric."""
-    if isinstance(value, bool):
-        return 0
-    if isinstance(value, (int, float)):
-        return int(value)
-    return 0
+    return sum(p for p in parts if p is not None)
 
 
 def _read_jsonl(path: Path) -> list[tuple[dt.datetime, dict[str, Any]]]:
@@ -166,21 +166,27 @@ def _usage_of(rec: dict[str, Any]) -> dict[str, Any]:
     return usage if isinstance(usage, dict) else {}
 
 
-def _field_sum(sources: list[dict[str, Any]], key: str, nested: str | None = None) -> int:
-    """Sum one usage field (optionally inside a nested dict) over the source usages."""
-    total = 0
+def _field_sum(sources: list[dict[str, Any]], key: str, nested: str | None = None) -> int | None:
+    """Sum one usage field (optionally inside a nested dict) over the source usages.
+
+    None when any source holds a rejected value for it.
+    """
+    parts: list[int | None] = []
     for source in sources:
         holder = source
         if nested is not None:
             holder = source.get(nested)
             if not isinstance(holder, dict):
                 continue
-        total += _as_int(holder.get(key))
-    return total
+        parts.append(_count(holder, key))
+    return _nsum(parts)
 
 
-def _usage_counts(usage: dict[str, Any]) -> dict[str, int]:
-    """Message counts: iterations summed per field when non-empty, else the top-level fields."""
+def _usage_counts(usage: dict[str, Any]) -> dict[str, int | None]:
+    """Message counts: iterations summed per field when non-empty, else the top-level fields.
+
+    A field is None when any contributing value is rejected.
+    """
     iterations = usage.get("iterations")
     if isinstance(iterations, list) and iterations:
         sources = [item for item in iterations if isinstance(item, dict)]
@@ -189,8 +195,9 @@ def _usage_counts(usage: dict[str, Any]) -> dict[str, int]:
     cache_write = _field_sum(sources, "cache_creation_input_tokens")
     write_5m = _field_sum(sources, "ephemeral_5m_input_tokens", nested="cache_creation")
     write_1h = _field_sum(sources, "ephemeral_1h_input_tokens", nested="cache_creation")
-    if write_5m + write_1h < cache_write:  # unattributed remainder prices as 5-minute
-        write_5m += cache_write - write_5m - write_1h
+    if cache_write is not None and write_5m is not None and write_1h is not None:
+        if write_5m + write_1h < cache_write:  # unattributed remainder prices as 5-minute
+            write_5m += cache_write - write_5m - write_1h
     return {
         "input": _field_sum(sources, "input_tokens"),
         "output": _field_sum(sources, "output_tokens"),
@@ -210,7 +217,7 @@ def _price_entry(models: dict[str, Any], model: str) -> dict[str, Any] | None:
     return None
 
 
-def _model_usd(model: str, totals: dict[str, int], pricing: dict[str, Any],
+def _model_usd(model: str, totals: dict[str, int | None], pricing: dict[str, Any],
                long_tier: bool = False) -> float | None:
     """USD for counts of one model; None when the model is unpriced.
 
@@ -228,6 +235,8 @@ def _model_usd(model: str, totals: dict[str, int], pricing: dict[str, Any],
         rate_out = _num(entry.get("long_output"))
     if rate_in is None or rate_out is None:
         return None
+    if any(totals[k] is None for k in ("input", "output", "cw5m", "cw1h", "cache_read")):
+        return None  # a rejected count makes the cost unknown
     mults = pricing.get("cache_multipliers")
     mults = mults if isinstance(mults, dict) else {}
     write_5m = _num(mults.get("cache_write_5m"))
@@ -238,22 +247,31 @@ def _model_usd(model: str, totals: dict[str, int], pricing: dict[str, Any],
     write_5m = DEFAULT_WRITE_5M if write_5m is None else write_5m
     write_1h = DEFAULT_WRITE_1H if write_1h is None else write_1h
     read = DEFAULT_READ if read is None else read
-    return (
-        totals["input"] * rate_in
-        + totals["output"] * rate_out
-        + totals["cw5m"] * rate_in * write_5m
-        + totals["cw1h"] * rate_in * write_1h
-        + totals["cache_read"] * rate_in * read
-    ) / 1_000_000.0
+    try:
+        usd = (
+            totals["input"] * rate_in
+            + totals["output"] * rate_out
+            + totals["cw5m"] * rate_in * write_5m
+            + totals["cw1h"] * rate_in * write_1h
+            + totals["cache_read"] * rate_in * read
+        ) / 1_000_000.0
+    except OverflowError:
+        return None
+    return read_amount(usd)
 
 
-def _message_usd(model: str, counts: dict[str, int], pricing: dict[str, Any]) -> float | None:
+def _message_usd(
+    model: str, counts: dict[str, int | None], pricing: dict[str, Any]
+) -> float | None:
     """USD for one message, tiered by its own prompt size (input + cache read + cache write)."""
     models = pricing.get("models")
     entry = _price_entry(models if isinstance(models, dict) else {}, model)
     threshold = _num(entry.get("long_prompt_threshold")) if entry is not None else None
-    prompt = counts["input"] + counts["cache_read"] + counts["cache_write"]
-    return _model_usd(model, counts, pricing, long_tier=threshold is not None and prompt > threshold)
+    prompt = _nsum([counts["input"], counts["cache_read"], counts["cache_write"]])
+    if prompt is None:
+        return None  # the tier cannot be chosen from a rejected count
+    long_tier = threshold is not None and prompt > threshold
+    return _model_usd(model, counts, pricing, long_tier=long_tier)
 
 
 def _minutes(timestamps: list[dt.datetime]) -> tuple[float, float]:
@@ -330,10 +348,11 @@ def meter(
                 if pair not in msg_first or stamp < msg_first[pair]:
                     msg_first[pair] = stamp
                 counts = _usage_counts(_usage_of(rec))
+                known = {k: v or 0 for k, v in counts.items()}
                 size = (
-                    counts["input"] + counts["cache_write"] + counts["cache_read"]
-                    + counts["output"],
-                    counts["output"],
+                    known["input"] + known["cache_write"] + known["cache_read"]
+                    + known["output"],
+                    known["output"],
                 )
                 if pair not in msg_best or size > msg_best[pair][0]:
                     msg_best[pair] = (size, rec)
@@ -371,7 +390,8 @@ def meter(
         counts = _usage_counts(_usage_of(rec))
         if model_value == "<synthetic>":
             continue
-        if counts["input"] + counts["cache_write"] + counts["cache_read"] + counts["output"] == 0:
+        io_parts = [counts["input"], counts["cache_write"], counts["cache_read"], counts["output"]]
+        if _nsum(io_parts) == 0:  # a rejected count is unknown, never an empty message
             continue
         models = stats[by_path[path].role]["models"]
         totals = models.setdefault(
@@ -386,28 +406,35 @@ def meter(
                 "messages": 0,
                 "usd": 0.0,
                 "unpriced": False,
+                "usd_unknown": False,
             },
         )
         message_usd = _message_usd(model_value, counts, pricing)
         if message_usd is None:
-            totals["unpriced"] = True
+            if any(v is None for v in counts.values()):
+                totals["usd_unknown"] = True
+            else:
+                totals["unpriced"] = True
         else:
             totals["usd"] += message_usd
         for key in ("input", "output", "cache_read", "cache_write", "cw5m", "cw1h"):
-            totals[key] += counts[key]
+            totals[key] = _nsum([totals[key], counts[key]])
         totals["messages"] += 1
 
     blocks: dict[str, Any] = {}
-    grand_tokens = 0
     for name in role_names:
         own = stats[name]
         model_blocks: dict[str, Any] = {}
-        role_tokens = dict.fromkeys(TOKEN_KEYS, 0)
+        role_parts: dict[str, list[int | None]] = {key: [] for key in TOKEN_KEYS}
         prices: list[float | None] = []
+        usd_unknown = False
         for model, totals in own["models"].items():
-            model_total = totals["input"] + totals["cache_write"]
-            model_total += totals["cache_read"] + totals["output"]
-            model_usd = None if totals["unpriced"] else totals["usd"]
+            model_total = _nsum(
+                [totals["input"], totals["cache_write"], totals["cache_read"], totals["output"]]
+            )
+            model_usd = None if totals["unpriced"] else read_amount(totals["usd"])
+            if totals["usd_unknown"] or (model_usd is None and not totals["unpriced"]):
+                usd_unknown = True
             prices.append(model_usd)
             model_blocks[model] = {
                 "input": totals["input"],
@@ -416,56 +443,64 @@ def meter(
                 "output": totals["output"],
                 "total": model_total,
                 "messages": totals["messages"],
-                "usd": model_usd,
+                "usd": None if totals["usd_unknown"] else model_usd,
             }
             for key in ("input", "cache_write", "cache_read", "output"):
-                role_tokens[key] += totals[key]
-            role_tokens["total"] += model_total
+                role_parts[key].append(totals[key])
+            role_parts["total"].append(model_total)
+        role_tokens = {key: _nsum(parts) for key, parts in role_parts.items()}
         wall, active = _minutes(own["times"])
-        grand_tokens += role_tokens["total"]
         blocks[name] = {
             "records": len(own["times"]),
             "messages": sum(t["messages"] for t in own["models"].values()),
             "models": model_blocks,
             "tokens": role_tokens,
-            "usd": sum(p for p in prices if p is not None),
-            "unpriced_models": sorted(m for m, p in zip(own["models"], prices) if p is None),
+            "usd": None if usd_unknown else checked_sum(p for p in prices if p is not None),
+            "unpriced_models": sorted(
+                m for m, t in own["models"].items() if t["unpriced"]
+            ),
             "wall_minutes": wall,
             "active_minutes": active,
             "human_messages": own["human"],
         }
+    grand_tokens = _nsum([blocks[name]["tokens"]["total"] for name in role_names])
     for name in role_names:
         share = blocks[name]["tokens"]["total"]
-        blocks[name]["share_of_claude_tokens"] = share / grand_tokens if grand_tokens else 0.0
+        if share is None or grand_tokens is None:
+            blocks[name]["share_of_claude_tokens"] = None
+        else:
+            blocks[name]["share_of_claude_tokens"] = share / grand_tokens if grand_tokens else 0.0
 
     coordination: dict[str, Any] | None = None
     if io_share:
-        grand_io = sum(
-            blocks[name]["tokens"]["input"] + blocks[name]["tokens"]["output"]
-            for name in role_names
-        )
         for name in role_names:
-            io_tokens = blocks[name]["tokens"]["input"] + blocks[name]["tokens"]["output"]
-            blocks[name]["io_tokens"] = io_tokens
-            blocks[name]["share_of_claude_io_tokens"] = (
-                io_tokens / grand_io if grand_io else 0.0
-            )
+            tok = blocks[name]["tokens"]
+            blocks[name]["io_tokens"] = _nsum([tok["input"], tok["output"]])
+        grand_io = _nsum([blocks[name]["io_tokens"] for name in role_names])
+        for name in role_names:
+            io_tokens = blocks[name]["io_tokens"]
+            if io_tokens is None or grand_io is None:
+                blocks[name]["share_of_claude_io_tokens"] = None
+            else:
+                blocks[name]["share_of_claude_io_tokens"] = (
+                    io_tokens / grand_io if grand_io else 0.0
+                )
         coordination_roles = [
             name for name in role_names if name == "coordinator" or name.startswith("m-")
         ]
-        coordination_io = sum(blocks[name]["io_tokens"] for name in coordination_roles)
+        coordination_io = _nsum([blocks[name]["io_tokens"] for name in coordination_roles])
         coordination = {
             "roles": coordination_roles,
             "io_tokens": coordination_io,
             "share_of_claude_io_tokens": (
-                coordination_io / grand_io if grand_io else 0.0
+                None if coordination_io is None or grand_io is None
+                else (coordination_io / grand_io if grand_io else 0.0)
             ),
         }
 
-    total_tokens = dict.fromkeys(TOKEN_KEYS, 0)
-    for block in blocks.values():
-        for key in TOKEN_KEYS:
-            total_tokens[key] += block["tokens"][key]
+    total_tokens = {
+        key: _nsum([block["tokens"][key] for block in blocks.values()]) for key in TOKEN_KEYS
+    }
     total_unpriced = sorted({m for b in blocks.values() for m in b["unpriced_models"]})
     out: dict[str, Any] = {
         "window": {"start": _iso_z(start), "end": _iso_z(end)},
@@ -476,7 +511,7 @@ def meter(
         out["coordination"] = coordination
     out["total"] = {
         "tokens": total_tokens,
-        "usd": sum(block["usd"] for block in blocks.values()),
+        "usd": checked_sum(block["usd"] for block in blocks.values()),
         "unpriced_models": total_unpriced,
         "messages": sum(block["messages"] for block in blocks.values()),
     }

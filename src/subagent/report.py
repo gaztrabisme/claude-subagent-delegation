@@ -45,7 +45,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from .amounts import checked_sum, read_amount, read_part
+from .amounts import checked_sum, read_amount, read_part, signed_difference
 from .config import ConfigError
 from .config import load as config_load
 from .telemetry.cost import DEFAULT_TRACES, M, Pricing, lane_rows, print_table, provider_costs
@@ -115,6 +115,13 @@ def _percentile(values: list[Any], p: float) -> float | None:
 def _sum_or_none(values: list[Any]) -> float | None:
     """The sum, or None when any value is unknown (USD never treats null as zero)."""
     return checked_sum(values)
+
+
+def _count_sum(rows: list[dict[str, Any]], key: str) -> int | None:
+    """Sum of one count column over run rows; None when any run's usage was rejected."""
+    if any(r.get("usage_invalid") for r in rows):
+        return None
+    return sum(r[key] for r in rows)
 
 
 def read_records(paths: list[Path]) -> list[dict[str, Any]]:
@@ -303,10 +310,7 @@ def _price_row(row: dict[str, Any], specs: dict[str, dict[str, Any]]) -> None:
                     )
 
     cf = row["counterfactual"]
-    row["net_saving_usd"] = (
-        (cf - row["provider_usd"]) if (cf is not None and row["provider_usd"] is not None)
-        else None
-    )
+    row["net_saving_usd"] = signed_difference(cf, row["provider_usd"])
 
 
 def _rounds_per_delegation(provider: str, delegations: list[dict[str, Any]],
@@ -347,15 +351,15 @@ def _provider_rows(run_rows: list[dict[str, Any]],
             "runs": n,
             "verified_passed": passed,
             "verified_rate": passed / n if n else None,
-            "tokens_in": sum(r["input"] for r in g),
-            "tokens_out": sum(r["output"] for r in g),
-            "tokens_cache_read": sum(r["cache_read"] for r in g),
-            "tokens_cache_write": sum(r["cache_write"] for r in g),
+            "tokens_in": _count_sum(g, "input"),
+            "tokens_out": _count_sum(g, "output"),
+            "tokens_cache_read": _count_sum(g, "cache_read"),
+            "tokens_cache_write": _count_sum(g, "cache_write"),
             "credits": _sum_or_none([r["credits"] for r in g]),
             "provider_usd": prov,
             "api_equivalent_usd": api,
             "counterfactual_usd": cf,
-            "saving_usd": (cf - prov) if (cf is not None and prov is not None) else None,
+            "saving_usd": signed_difference(cf, prov),
             "wall_p50": _percentile([r["wall_seconds"] for r in g], 0.5),
             "wall_p90": _percentile([r["wall_seconds"] for r in g], 0.9),
             "ttft_p50": _percentile([r["ttft_seconds"] for r in g], 0.5),
@@ -387,14 +391,16 @@ def _delegation_row(d: Mapping[str, Any], provider_usd: float | None,
         known.get(r.get("provider"), r.get("provider")) for r in rounds if r.get("provider")
     })
     usage_total = d.get("usage_total") or {}
-    if usage_total.get("total") is not None:
+    if usage_total.get("invalid") is True:
+        tokens = None  # the loop saw a rejected part: the total is unknown
+    elif usage_total.get("total") is not None:
         tokens = _num(usage_total["total"])
     else:
         tokens = _sum_or_none(
             [read_part(usage_total, k) for k in ("input", "output", "cache_read", "cache_write")]
         )
     if tokens is not None:
-        tokens = int(tokens)
+        tokens = math.trunc(tokens)
     cost_total = d.get("cost_total") or {}
     row = {
         "delegation_id": d.get("delegation_id"),

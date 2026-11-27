@@ -44,7 +44,7 @@ from contextlib import suppress
 from pathlib import Path
 from types import SimpleNamespace
 
-from ..amounts import checked_sum
+from ..amounts import checked_sum, read_part
 from ..goal import GoalError, GoalRow, parse_goal
 from ..goal_runtime import GoalReviewer, evaluate_goal, goal_error_messages, pending_uat
 from ..providers import copilot as copilot_driver
@@ -498,13 +498,31 @@ def _run_block(run, model=None, phase=None):
 
 
 def _usage_sum(usages):
+    """Per-field int totals. A part that `read_amount` rejects counts 0 in its field and
+    adds `"invalid": true` to the result (absent when nothing was rejected), so a reader
+    knows the totals are not trustworthy."""
     total = dict.fromkeys(_USAGE_FIELDS, 0)
+    invalid = False
     for usage in usages:
         if not isinstance(usage, dict):
             continue
         for key in _USAGE_FIELDS:
-            total[key] += int(usage.get(key) or 0)
+            part = read_part(usage, key)
+            if part is None:
+                invalid = True
+                continue
+            total[key] += int(part)
+    if invalid:
+        total["invalid"] = True
     return total
+
+
+def _credits_total(values):
+    """Credits summed and rounded to 2 places: None for no values, or when any value is
+    rejected or the total is not finite."""
+    values = list(values)
+    total = checked_sum(values) if values else None
+    return None if total is None else round(total, 2)
 
 
 def _cost_sum(costs):
@@ -619,7 +637,7 @@ def _delegation_record(*, mode, status, stopped_because, changed_files, wall_sec
         "test_writer": test_writer,
         "setup": setup or None,
         "usage_total": _usage_sum([b.get("usage") for b in every]),
-        "credits_total": round(sum(float(v) for v in credits), 2) if credits else None,
+        "credits_total": _credits_total(credits),
         "cost_total": _cost_sum([b.get("cost") for b in every]),
         "wall_seconds": wall_seconds,
         "changed_files": changed_files,
@@ -1042,7 +1060,7 @@ def _parallel_work(
             "seconds": round(time.time() - started),
             "checkpoint": cp["id"],
             "log": str(log.relative_to(root)),
-            "worker_credits": round(sum(credits), 2) if credits else None,
+            "worker_credits": _credits_total(credits),
             "violations": ([{"file": "(test run)", "change": count_problem}]
                            if count_problem else None),
             "live_view_error": live_view_error,
@@ -1052,7 +1070,8 @@ def _parallel_work(
                 default=None,
             ),
         }
-        total = f" · AI credits {sum(credits):.2f}" if credits else ""
+        credits_sum = _credits_total(credits)
+        total = f" · AI credits {credits_sum:.2f}" if credits_sum is not None else ""
         sink.write(
             f"{END_MARKER}: {status} · {result['seconds']}s · {len(applied)} files applied{total}"
         )
@@ -1485,7 +1504,7 @@ Claude only
         if goal is not None:
             hand_back["uat"] = pending_uat(goal)
         credits = [c for c in extras["credits"] if c is not None]
-        hand_back.update({"worker_credits": round(sum(credits), 2) if credits else None,
+        hand_back.update({"worker_credits": _credits_total(credits),
                           "live_view_error": live_view_error})
         _write_delegation(server, _delegation_record(
             mode="auto", status=hand_back.get("status"), stopped_because=None,
@@ -1599,7 +1618,7 @@ Claude only
         "rounds": [_round_brief(n, r) for n, r in enumerate(rounds, 1)],
         "tests": last.get("tests"),
         "changed_files": changed,
-        "worker_credits": round(sum(credits), 2) if credits else None,
+        "worker_credits": _credits_total(credits),
         "first_checkpoint": first.get("checkpoint"),
         "escalated_to_hard": escalated or None,
         "live_view_error": live_view_error,
@@ -1984,7 +2003,7 @@ Returns a result dict."""
         f"· model {model or 'default'}"
     )
     live = LiveLog(sink, log.with_suffix(".jsonl"), root)
-    review, credits, attempts, used, errored, timed_out = {}, 0.0, 0, model, False, False
+    review, credit_parts, attempts, used, errored, timed_out = {}, [], 0, model, False, False
     review_runs = []
     for attempt in range(2):  # retry once if the reviewer produced no verdict
         attempts += 1
@@ -2008,7 +2027,8 @@ Returns a result dict."""
             agent.close("run deadline exceeded", kind="timeout")
         run.done.wait()
         review_runs.append(run)
-        credits += run.usage.credits or 0.0
+        # absent counts 0; a rejected value makes the total unknown
+        credit_parts.append(0.0 if run.usage.credits is None else run.usage.credits)
         used = model
         errored = run.state == "failed"
         timed_out = run.finish_reason == "timeout"
@@ -2017,6 +2037,7 @@ Returns a result dict."""
         if review.get("verdict") in ("ok", "concerns") or errored or timed_out:
             break
         sink.write("=== reviewer returned no verdict; asking once more")
+    credits = checked_sum(credit_parts)
     note = None
     if hash_tree(root) != before:
         checkpoint.restore(root, cp)

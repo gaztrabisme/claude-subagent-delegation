@@ -358,6 +358,9 @@ def delegation_fields(records: list[dict], runs: list[dict] | None = None,
                 provider = rnd["provider"]  # the worker that ran last
         usage = record.get("usage_total") or {}
         # absent or None counts 0; a present value that is rejected makes the total unknown
+        if usage.get("invalid") is True:  # the loop saw a rejected part: every token total is unknown
+            for parts in token_parts.values():
+                parts.append(None)
         token_parts["in"].append(read_part(usage, "input", "input_tokens"))
         token_parts["out"].append(read_part(usage, "output", "output_tokens"))
         token_parts["cache"].append(read_part(usage, "cache_read", "cache_read_input_tokens"))

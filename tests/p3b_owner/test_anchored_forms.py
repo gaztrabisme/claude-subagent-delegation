@@ -212,6 +212,21 @@ def test_flag_listing_order_is_appearance_order_not_sorted(tmp_path):
     assert json.loads(target.read_text(encoding="utf-8")) == ["S120", "S9", "S100"]
 
 
+def test_s90_and_s90b_headings_each_list_their_own_id(tmp_path):
+    text = (
+        "# D\n\n"
+        '## S90 first\n\n**the owner:** "x"\n\n'
+        '## S90b second\n\n**the owner:** "y"\n\n'
+        "## S91 none\n\nnothing\n"
+    )
+    target = tmp_path / "sections.json"
+    d = out(tmp_path, "--owner-sections-out", str(target), repos=_repo_file(tmp_path, text))
+    listing = json.loads(target.read_text(encoding="utf-8"))
+    assert d["owner_questions"]["owner_answers"] == 2
+    assert listing == ["S90", "S90b"]
+    assert listing.count("S90") == 1
+
+
 def test_without_flag_no_extra_file_appears(tmp_path):
     rf = _repo_file(tmp_path, LISTING_TEXT)
     before = set(os.listdir(tmp_path))

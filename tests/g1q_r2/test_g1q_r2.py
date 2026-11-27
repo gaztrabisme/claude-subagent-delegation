@@ -170,8 +170,12 @@ def test_cost_table_shows_unpriced_not_zero_or_partial_sum(haiku_pricing: cost.P
     cost.print_table(lanes, out=buf)
     text = buf.getvalue()
     assert "unpriced" in text
-    body = text.splitlines()[-1].split()
-    assert "0.00" not in body and "0.01" not in body
+    lines = text.splitlines()
+    header, body = lines[0].split(), lines[-1].split()
+    assert len(header) == len(body)
+    cells = dict(zip(header, body, strict=True))
+    assert cells["cf_usd"] == "unpriced" and cells["net_excl_prov"] == "unpriced"
+    assert "0.01" not in body
 
 
 def _long_run_trace(tmp_path: Path, *sizes: int) -> Path:

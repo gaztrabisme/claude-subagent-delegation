@@ -67,22 +67,24 @@ def test_a11_codex_uses_danger_full_access_only_when_wrapped_with_network_deny(
     inner = argv[3:]
     assert inner[inner.index("-s") + 1] == "danger-full-access"
 
-    # Unwrapped argv() or off-macOS spawn without a profile wrap must keep workspace-write.
+    # TCR-R1e-2: off macOS the codex driver refuses to start (RR-17); nothing is spawned.
     monkeypatch.setattr(sandbox.sys, "platform", "linux")
     captured.clear()
     reg2 = Registry(settings, start_reaper=False)
     try:
-        agent2 = reg2.create_agent("c-linux", ws, provider="codex")
-        run2 = agent2.submit("task", verification="true")
-        run2.done.wait(timeout=5)
+        try:
+            agent2 = reg2.create_agent("c-linux", ws, provider="codex")
+            run2 = agent2.submit("task", verification="true")
+            run2.done.wait(timeout=5)
+            message = f"{run2.error or ''} {run2.error_detail or ''}"
+        except RuntimeError as exc:
+            message = str(exc)
     finally:
         reg2.shutdown()
 
-    assert captured
-    linux_argv = captured[0]
-    assert linux_argv[0] != "/usr/bin/sandbox-exec"
-    assert linux_argv[linux_argv.index("-s") + 1] == "workspace-write"
-    assert "danger-full-access" not in linux_argv
+    assert "RR-17" in message, message
+    assert "captured" not in message
+    assert not captured, f"codex spawned off macOS: {captured}"
 
 
 def test_a11_codex_argv_method_keeps_workspace_write_even_with_deny_read_off_macos(

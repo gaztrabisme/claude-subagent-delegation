@@ -216,8 +216,29 @@ def test_a9_antigravity_keeps_sandbox_flag(tmp_path: Path, monkeypatch) -> None:
 def test_a9_off_macos_behaves_as_base_without_deny_read(
     tmp_path: Path, monkeypatch, driver_name: str
 ) -> None:
-    """A9: off macOS without deny_read, claude/codex/omp are not wrapped in sandbox-exec."""
+    """A9 (TCR-R1e-2): off macOS, claude/codex/omp refuse to start (RR-17): nothing is spawned."""
     monkeypatch.setattr(sandbox.sys, "platform", "linux")
     ws, _, settings = _setup_providers(tmp_path, monkeypatch)
-    argv = _capture_spawn_argv(monkeypatch, settings, ws, driver_name, f"linux-{driver_name}")
-    assert argv[0] != "/usr/bin/sandbox-exec"
+    started: list[list[str]] = []
+
+    def fake_start(self, *, stdin=False, closed_stdin=False):
+        started.append(list(self.argv))
+        raise RuntimeError("captured-spawn")
+
+    monkeypatch.setattr("subagent.providers.base.Process._start", fake_start)
+    reg = Registry(settings, start_reaper=False)
+    try:
+        try:
+            agent = reg.create_agent(
+                driver_name, ws, provider=driver_name, agent_id=f"linux-{driver_name}"
+            )
+            run = agent.submit("do work", verification="true")
+            run.done.wait(timeout=5)
+            message = f"{run.error or ''} {run.error_detail or ''}"
+        except RuntimeError as exc:
+            message = str(exc)
+    finally:
+        reg.shutdown()
+    assert "RR-17" in message, message
+    assert "captured-spawn" not in message
+    assert not started, f"{driver_name} spawned off macOS: {started}"

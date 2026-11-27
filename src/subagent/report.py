@@ -80,13 +80,17 @@ class Report:
 
 
 def _num(v: Any) -> float | None:
-    """A number from a trace/config value, or None when unknown."""
+    """A finite number from a trace/config value, or None when unknown (a bool, NaN,
+    an infinity and an int too large for a float are unknown)."""
+    if isinstance(v, bool):
+        return None
     if v is None or (isinstance(v, str) and v.strip().lower() in ("null", "unknown", "")):
         return None
     try:
-        return float(v)
-    except (TypeError, ValueError):
+        f = float(v)
+    except (TypeError, ValueError, OverflowError):
         return None
+    return f if math.isfinite(f) else None
 
 
 def _ts(rec: Mapping[str, Any]) -> float:

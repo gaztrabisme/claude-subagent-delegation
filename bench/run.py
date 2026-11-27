@@ -29,6 +29,7 @@ import concurrent.futures as cf
 import csv
 import hashlib
 import json
+import math
 import os
 import shutil
 import statistics
@@ -322,13 +323,19 @@ def read_cell_records(cell: Path) -> tuple[list[dict], list[dict]]:
 
 
 def _num(mapping, *names):
-    """The first present, numeric key of `mapping` (delegation fields are in flux)."""
+    """The first present, finite numeric key of `mapping` (delegation fields are in
+    flux). A bool, NaN or an infinity is skipped like a non-number."""
     if not isinstance(mapping, dict):
         return None
     for name in names:
         value = mapping.get(name)
         if isinstance(value, (int, float)) and not isinstance(value, bool):
-            return value
+            try:
+                finite = math.isfinite(value)
+            except OverflowError:
+                finite = False
+            if finite:
+                return value
     return None
 
 

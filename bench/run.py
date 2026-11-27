@@ -344,7 +344,9 @@ def delegation_fields(records: list[dict], runs: list[dict] | None = None,
         return dict.fromkeys(NULL_COLUMNS)
     provider = None
     tokens = {"in": 0, "out": 0, "cache": 0}
-    credits = counterfactual = 0.0
+    credits = 0.0
+    counterfactual = 0.0
+    cf_unknown = False
     rounds = reviews = 0
     verified = None
     for record in records:
@@ -358,7 +360,11 @@ def delegation_fields(records: list[dict], runs: list[dict] | None = None,
             (_num(usage, "cache_write", "cache_creation_input_tokens") or 0)
         credits += _num(record, "credits_total") or 0
         cost = record.get("cost_total") or {}
-        counterfactual += _num(cost, "counterfactual_usd") or 0
+        cf = _num(cost, "counterfactual_usd")
+        if cf is None:
+            cf_unknown = True
+        else:
+            counterfactual += cf
         rounds += len(record.get("rounds") or [])
         reviews += len(record.get("reviews") or [])
         if isinstance(record.get("verified_pass"), bool):
@@ -366,16 +372,18 @@ def delegation_fields(records: list[dict], runs: list[dict] | None = None,
     if config_path is not None:
         usd = subagent_report.worker_usd(config_path, [*records, *(runs or [])])
     else:
-        total = sum(_num(r.get("cost_total"), "provider_usd") or 0 for r in records)
-        usd = round(total, 4) if total else None
+        # a record with no cost_total at all carries no cost to add; one with
+        # a cost_total that lacks provider_usd is unpriced
+        parts = [_num(r["cost_total"], "provider_usd") for r in records if r.get("cost_total")]
+        usd = None if not parts or any(x is None for x in parts) else round(sum(parts), 4)
     return {
         "worker_provider": provider,
         "worker_tokens_in": tokens["in"] or None,
         "worker_tokens_out": tokens["out"] or None,
         "worker_tokens_cache": tokens["cache"] or None,
         "worker_credits": round(credits, 2) if credits else None,
-        "worker_usd": round(usd, 4) if usd else None,
-        "counterfactual_usd": round(counterfactual, 4) if counterfactual else None,
+        "worker_usd": round(usd, 4) if usd is not None else None,
+        "counterfactual_usd": None if cf_unknown else round(counterfactual, 4),
         "rounds": rounds or None,
         "reviews": reviews or None,
         "verified_pass": verified,

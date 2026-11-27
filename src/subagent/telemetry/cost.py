@@ -687,7 +687,7 @@ def _fmt(v, kind):
     if kind == "usd_unpriced":
         kind = "usd"
     if kind == "usd":
-        return "0" if v == 0 else f"{v:,.2f}"
+        return f"{v:,.2f}"
     if kind == "pct":
         return f"{v * 100:.0f}%"
     if kind == "int":

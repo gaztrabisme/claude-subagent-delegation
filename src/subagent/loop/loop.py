@@ -512,9 +512,8 @@ def _cost_sum(costs):
     recorded provider_usd null; `subagent report` and the bench then allocate
     it (report.worker_usd) instead of treating it as zero."""
     provider = [c.get("provider_usd") for c in costs if isinstance(c, dict)]
-    counterfactual = sum(
-        float(c.get("counterfactual_usd") or 0) for c in costs if isinstance(c, dict)
-    )
+    cf = [c.get("counterfactual_usd") for c in costs if isinstance(c, dict)]
+    counterfactual = None if any(x is None for x in cf) else float(sum(cf))
     provider_usd = (
         None if not provider or any(p is None for p in provider) else float(sum(provider))
     )

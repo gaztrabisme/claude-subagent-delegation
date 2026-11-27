@@ -136,6 +136,10 @@ def _collect_files(projects: Path, sessions: list[str], roles: dict[str, Any]) -
         subagents = projects / sid / "subagents"
         if subagents.is_dir() and _inside(subagents, root):
             for path in sorted(subagents.glob("agent-*.jsonl")):
+                if not path.is_file():
+                    print(f"coord_meter: warning: skipping non-regular agent file: {path}",
+                          file=sys.stderr)
+                    continue
                 if not _inside(path, root):
                     continue
                 agent = path.name.removeprefix("agent-").removesuffix(".jsonl")

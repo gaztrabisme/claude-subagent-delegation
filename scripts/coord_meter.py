@@ -333,7 +333,7 @@ def meter(
     # has the earliest timestamp; ties break by earlier --session, then file name.
     best_uuid: dict[str, tuple[dt.datetime, int, Path]] = {}
     msg_first: dict[tuple[str, Path], tuple[dt.datetime, int]] = {}
-    msg_best: dict[tuple[str, Path], tuple[tuple[int, int], dict[str, Any]]] = {}
+    msg_best: dict[tuple[str, Path], tuple[tuple[bool, int, int], dict[str, Any]]] = {}
     for file in files:
         for ts, rec in file.records:
             uuid = rec.get("uuid")
@@ -354,8 +354,10 @@ def meter(
                     + known["output"],
                     known["output"],
                 )
-                if pair not in msg_best or size > msg_best[pair][0]:
-                    msg_best[pair] = (size, rec)
+                # a record with a rejected count makes the message unknown, so it always wins
+                rank = (any(v is None for v in counts.values()), *size)
+                if pair not in msg_best or rank > msg_best[pair][0]:
+                    msg_best[pair] = (rank, rec)
     msg_owner: dict[str, tuple[dt.datetime, int, Path]] = {}
     for (mid, path), (ts, index) in msg_first.items():
         key = (ts, index, path)

@@ -44,7 +44,7 @@ from contextlib import suppress
 from pathlib import Path
 from types import SimpleNamespace
 
-from ..amounts import checked_sum, read_part
+from ..amounts import checked_sum, read_amount, read_part
 from ..goal import GoalError, GoalRow, parse_goal
 from ..goal_runtime import GoalReviewer, evaluate_goal, goal_error_messages, pending_uat
 from ..providers import copilot as copilot_driver
@@ -525,6 +525,29 @@ def _credits_total(values):
     return None if total is None else round(total, 2)
 
 
+def _run_credits(run):
+    """(credits rounded to 2 places or None, rejected) for one run. No credits reported is
+    (None, False); a rejected value (NaN, inf, negative, bool, garbage) is (None, True)."""
+    raw = None if run is None else run.usage.credits
+    if raw is None:
+        return None, False
+    if read_amount(raw) is None:
+        return None, True
+    return round(read_amount(raw), 2), False
+
+
+def _credits_invalid(entries):
+    """True when any result entry is marked as carrying rejected credits."""
+    return any(isinstance(e, dict) and e.get("worker_credits_invalid") for e in entries)
+
+
+def _note_credits(extras, entry):
+    """Record one entry's credits in extras; an invalid entry makes the aggregate unknown."""
+    extras["credits"].append(entry.get("worker_credits"))
+    if _credits_invalid([entry]):
+        extras["credits_invalid"] = True
+
+
 def _cost_sum(costs):
     """The run-end costs, summed. A block whose cost is not a dict (None: pricing
     raised, or the driver returned no cost) is unknown, not $0, and so is an empty
@@ -804,8 +827,11 @@ def run_round(root, server, args, live_view=True, goal=None):
         "_goal_budget": max(0.0, run.deadline - time.time())
         if run is not None and run.deadline is not None else None,
     }
-    if run is not None and run.usage.credits is not None:
-        result["worker_credits"] = round(run.usage.credits, 2)
+    run_credits, credits_rejected = _run_credits(run)
+    if run_credits is not None:
+        result["worker_credits"] = run_credits
+    if credits_rejected:
+        result["worker_credits_invalid"] = True
     if live_view_error:
         result["live_view_error"] = live_view_error
     if worker.fallback_note:
@@ -824,8 +850,7 @@ def run_round(root, server, args, live_view=True, goal=None):
     if not changed and status == "done":
         result["warning"] = "tests pass but the worker changed no files"
 
-    credits_val = run.usage.credits if run is not None else None
-    credits = f" · AI credits {credits_val:.2f}" if credits_val is not None else ""
+    credits = f" · AI credits {run_credits:.2f}" if run_credits is not None else ""
     sink.write(
         f"{END_MARKER}: {status} · {result['seconds']}s · {len(changed)} files changed{credits}"
         f"{_provider_error_log(result.get('provider_error'))}"
@@ -1011,6 +1036,7 @@ def _parallel_work(
             failed = w["error"] is not None or (
                 run is not None and run.state == "failed" and not timed_out
             )
+            entry_credits, entry_credits_rejected = _run_credits(run)
             entry = {
                 "name": task["name"],
                 "status": _status(violations, timed_out, failed, report, None),
@@ -1022,8 +1048,8 @@ def _parallel_work(
                 "conflicts": [f"{f} (already changed by {applied[f]})" for f in conflicts] or None,
                 "violations": violations or None,
                 "model_fallback": w["fallback_note"],
-                "worker_credits": (round(run.usage.credits, 2)
-                                   if run is not None and run.usage.credits is not None else None),
+                "worker_credits": entry_credits,
+                "worker_credits_invalid": True if entry_credits_rejected else None,
                 "test_change_request": request.read_text()[:4000] if request.exists() else None,
             }
             results.append({k: v for k, v in entry.items() if v is not None})
@@ -1053,6 +1079,7 @@ def _parallel_work(
         else:
             status = "done" if statuses == {"done"} else "partial"
         credits = [r["worker_credits"] for r in results if "worker_credits" in r]
+        credits_total = None if _credits_invalid(results) else _credits_total(credits)
         result = {
             "status": status,
             "tasks": results,
@@ -1060,7 +1087,7 @@ def _parallel_work(
             "seconds": round(time.time() - started),
             "checkpoint": cp["id"],
             "log": str(log.relative_to(root)),
-            "worker_credits": _credits_total(credits),
+            "worker_credits": credits_total,
             "violations": ([{"file": "(test run)", "change": count_problem}]
                            if count_problem else None),
             "live_view_error": live_view_error,
@@ -1275,6 +1302,7 @@ found by the
             state / "test_writer.json",
             {"outline_hash": outline_hash, "session": session.record_for(agent), "files": files},
         )
+    writer_credits, writer_credits_rejected = _run_credits(run)
     result = {
         "status": status,
         "model": used,
@@ -1285,7 +1313,7 @@ found by the
         ),
         "notes": report.get("notes") or None,
         "reverted_files": reverted or None,
-        "worker_credits": round(run.usage.credits, 2) if run.usage.credits is not None else None,
+        "worker_credits": writer_credits,
         "provider_error": _provider_error(run, server.settings)
         if status == "test_writer_error" else None,
         "log_tail": tail(log.read_text(errors="ignore"), 30)
@@ -1293,7 +1321,9 @@ found by the
         else None,
         "_runs": [_run_block(run, used, phase="test_writer")],
     }
-    credits = f" · AI credits {run.usage.credits:.2f}" if run.usage.credits is not None else ""
+    if writer_credits_rejected:
+        result["worker_credits_invalid"] = True
+    credits = f" · AI credits {writer_credits:.2f}" if writer_credits is not None else ""
     sink.write(
         f"{END_MARKER}: test writer {status} · {len(written)} files{credits}"
         f"{_provider_error_log(result.get('provider_error'))}"
@@ -1323,7 +1353,8 @@ def _prepare_tests(root, server, args):
             if t.get("plan")
         ]
     )
-    extras = {"test_writer": None, "test_review": None, "credits": [], "blocks": []}
+    extras = {"test_writer": None, "test_review": None, "credits": [], "credits_invalid": False,
+              "blocks": []}
     writer = None
     if args.test_outline:
         target = (
@@ -1339,7 +1370,7 @@ def _prepare_tests(root, server, args):
             else write_tests_from_outline(root, server, args.test_outline, plans)
         )
         extras["test_writer"] = writer
-        extras["credits"].append(writer.get("worker_credits"))
+        _note_credits(extras, writer)
         extras["blocks"].extend(writer.get("_runs") or [])
         if writer["status"] not in ("done", "skipped"):
             return {
@@ -1351,7 +1382,7 @@ def _prepare_tests(root, server, args):
         return None, extras
     review_plans = plans + ([args.test_outline] if args.test_outline else [])
     review = do_test_review(root, server, args.tier, review_plans)
-    extras["credits"].append(review.get("worker_credits"))
+    _note_credits(extras, review)
     extras["blocks"].extend(review.get("_runs") or [])
     wrong = _wrong_tests(review)
     if wrong and writer and writer["status"] == "done":
@@ -1365,7 +1396,7 @@ def _prepare_tests(root, server, args):
                 root, server, args.test_outline, plans, issues=wrong
             )
         )
-        extras["credits"].append(fix.get("worker_credits"))
+        _note_credits(extras, fix)
         extras["blocks"].extend(fix.get("_runs") or [])
         writer["fix_pass"] = fix["status"]
         if fix.get("notes"):
@@ -1373,7 +1404,7 @@ def _prepare_tests(root, server, args):
         if fix["status"] == "done":
             # force: even if the fix pass changed nothing, the wrong tests must be checked again.
             review = do_test_review(root, server, args.tier, review_plans, force=True)
-            extras["credits"].append(review.get("worker_credits"))
+            _note_credits(extras, review)
             extras["blocks"].extend(review.get("_runs") or [])
             wrong = _wrong_tests(review)
     extras["test_review"] = review
@@ -1504,7 +1535,8 @@ Claude only
         if goal is not None:
             hand_back["uat"] = pending_uat(goal)
         credits = [c for c in extras["credits"] if c is not None]
-        hand_back.update({"worker_credits": _credits_total(credits),
+        hand_back.update({"worker_credits": (None if extras["credits_invalid"]
+                                             else _credits_total(credits)),
                           "live_view_error": live_view_error})
         _write_delegation(server, _delegation_record(
             mode="auto", status=hand_back.get("status"), stopped_because=None,
@@ -1608,6 +1640,7 @@ Claude only
         r.get("worker_credits") for r in rounds + reviews if r.get("worker_credits") is not None
     ]
     credits += [c for c in extras["credits"] if c is not None]
+    credits_unknown = extras["credits_invalid"] or _credits_invalid(rounds + reviews)
     summary = last.get("summary") or "; ".join(
         f"{t['name']}: {t.get('summary', '')}" for t in last.get("tasks", [])
     )
@@ -1618,7 +1651,7 @@ Claude only
         "rounds": [_round_brief(n, r) for n, r in enumerate(rounds, 1)],
         "tests": last.get("tests"),
         "changed_files": changed,
-        "worker_credits": _credits_total(credits),
+        "worker_credits": None if credits_unknown else _credits_total(credits),
         "first_checkpoint": first.get("checkpoint"),
         "escalated_to_hard": escalated or None,
         "live_view_error": live_view_error,
@@ -2038,6 +2071,7 @@ Returns a result dict."""
             break
         sink.write("=== reviewer returned no verdict; asking once more")
     credits = checked_sum(credit_parts)
+    credits_rejected = credits is None
     note = None
     if hash_tree(root) != before:
         checkpoint.restore(root, cp)
@@ -2046,11 +2080,13 @@ Returns a result dict."""
         "verdict": review.get("verdict") or ("error" if errored or timed_out else "no_report"),
         "issues": review.get("issues") or [],
         "model": used,
-        "worker_credits": round(credits, 2) if credits else None,
+        "worker_credits": round(checked_sum([credits]), 2) if credits else None,
         "note": note,
         "attempts": attempts if attempts > 1 else None,
         "_runs": [_run_block(r, model) for r in review_runs],
     }
+    if credits_rejected:
+        result["worker_credits_invalid"] = True
     if result_name == "goal_result.json":
         result["rows"] = review.get("rows") or []
     tail_credits = f" · AI credits {credits:.2f}" if credits else ""

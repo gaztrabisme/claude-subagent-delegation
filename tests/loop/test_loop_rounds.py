@@ -191,8 +191,9 @@ class BackgroundAndUndo(Sandbox):
         while time.monotonic() < deadline:
             child_sockets = sorted(sockets() - before)
             if child_sockets:
+                first = sockets()
                 time.sleep(1.0)  # let a second socket of the same run show up before counting
-                child_sockets = sorted(sockets() - before)
+                child_sockets = sorted(first | sockets())  # union: a dropped socket still counts
                 break
             time.sleep(0.05)
 

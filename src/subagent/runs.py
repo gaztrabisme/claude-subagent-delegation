@@ -1008,12 +1008,6 @@ class Agent:
         # Guard context carries configured child-secret names even before the
         # loop adds its protected tests and state allowlist.
         self.guard_context: dict[str, Any] = provider_guard_context(settings)
-        # The delegate path's worker may write exactly its two report files.
-        _state = Path(workspace).absolute() / ".subagent"
-        self.guard_context["state_allow"] = [
-            str(_state / "result.json"),
-            str(_state / "test_change_request.md"),
-        ]
         self.agent_id = agent_id
         self.approval_key = approval_key
         self.name = name
@@ -1089,6 +1083,17 @@ class Agent:
     @property
     def busy(self) -> bool:
         return any(r.state == WORKING for r in self._runs.values())
+
+    def grant_report_files(self) -> None:
+        """Let a delegate worker (no goal, no loop role) write exactly its two report files.
+
+        Called only by the delegate entry points; every other agent starts with no grant.
+        """
+        state = Path(self.workspace).absolute() / ".subagent"
+        self.guard_context["state_allow"] = [
+            str(state / "result.json"),
+            str(state / "test_change_request.md"),
+        ]
 
     def wait_ready(self, timeout: float = 60.0) -> str | None:
         if not self._ready.wait(timeout):

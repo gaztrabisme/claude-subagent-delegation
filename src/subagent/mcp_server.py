@@ -433,6 +433,8 @@ async def delegate(
             provider_explicit=wanted is not None,
             override_envelope=override_envelope,
         )
+        if parsed_goal is None:
+            agent.grant_report_files()
         pre_run = pre_verify = None
         try:
             pre_run, pre_verify = _goal_guard_hooks(agent)

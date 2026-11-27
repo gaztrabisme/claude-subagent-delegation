@@ -119,8 +119,6 @@ class BackgroundAndUndo(Sandbox):
 
         from subagent.process_tree import descendant_pids
 
-        uid_dir = fallback_dirs[0]
-
         def own_pids():
             """The background runner's pid (current.json) and every descendant of it."""
             try:
@@ -129,33 +127,60 @@ class BackgroundAndUndo(Sandbox):
                 return set()
             return {runner, *descendant_pids(runner)}
 
-        def lsof_sockets(pids):
-            """Unix socket paths the given pids hold, for the compact random-name form."""
-            if not pids:
-                return set()
-            out = subprocess.run(
-                ["lsof", "-nP", "-U", "-a", "-p", ",".join(map(str, sorted(pids))), "-Fn"],
-                capture_output=True, text=True).stdout
-            return {line[1:] for line in out.splitlines() if line.startswith("n/")}
+        def holders():
+            """{socket path: pids holding it} from one lsof run, or None when lsof is unusable
+            (missing, slow, failing, unparsable): the caller then attributes nothing."""
+            try:
+                proc = subprocess.run(["lsof", "-nP", "-U", "-Fpn"], capture_output=True,
+                                      text=True, timeout=10)
+            except (OSError, subprocess.SubprocessError):
+                return None
+            if proc.returncode not in (0, 1):
+                return None
+            held, pid = {}, None
+            for line in proc.stdout.splitlines():
+                if line.startswith("p") and line[1:].isdigit():
+                    pid = int(line[1:])
+                elif line.startswith("n/") and pid is not None:
+                    held.setdefault(line[1:].split(" type=")[0], set()).add(pid)
+            return held
 
-        def sockets():
-            """Sockets that belong to this run: in its private session root, or a fallback
-            socket named a-<pid>-<n>.sock for the runner or one of its descendants, or (the
-            compact form, which carries no pid) one a runner process holds open. Sockets other
-            processes of this user create in the shared fallback directories do not count."""
+        def raw_sockets():
+            """Every socket in the session root and in both shared fallback directories."""
             found = set(session_root.glob("a[0-9a-f]*"))
-            pids = own_pids()
-            for path in uid_dir.glob("*"):
-                named = re.fullmatch(r"a-(\d+)-\d+\.sock", path.name)
-                if path.is_socket() and named and int(named.group(1)) in pids:
-                    found.add(path)
-            compact = fallback_dirs[1]
-            if any(p.is_socket() for p in compact.glob("*")):
-                held = lsof_sockets(pids)
-                found.update(p for p in compact.glob("*") if p.is_socket() and str(p) in held)
+            for directory in fallback_dirs:
+                found.update(p for p in directory.glob("*") if p.is_socket())
             return found
 
-        before = sockets()
+        before = raw_sockets()  # unfiltered baseline, as the old test took it
+
+        def sockets():
+            """New sockets, minus those PROVEN to belong to another process: a name
+            a-<pid>-<n>.sock whose pid is outside the runner's tree, or a successful lsof
+            showing holders none of which is in the tree. Anything unattributed counts."""
+            pids = own_pids()
+            new = raw_sockets() - before
+            if not pids:
+                return new  # no runner pid yet: nothing can be proven foreign
+            counted, unnamed = set(), set()
+            for path in new:
+                named = re.fullmatch(r"a-(\d+)-\d+\.sock", path.name)
+                if path.parent == session_root or not path.parent.is_relative_to(
+                        subagent_config.SHORT_SOCKET_ROOT):
+                    counted.add(path)
+                elif named:
+                    if int(named.group(1)) in pids:
+                        counted.add(path)
+                else:
+                    unnamed.add(path)
+            if unnamed:
+                held = holders()
+                for path in unnamed:
+                    owners = (held or {}).get(str(path))
+                    if not owners or owners & pids:
+                        counted.add(path)
+            return counted
+
         code, started = self.delegate(
             "run", "--plan", ".subagent/PLAN.md", "--background", cwd=root, scenario="slow"
         )
@@ -166,6 +191,8 @@ class BackgroundAndUndo(Sandbox):
         while time.monotonic() < deadline:
             child_sockets = sorted(sockets() - before)
             if child_sockets:
+                time.sleep(1.0)  # let a second socket of the same run show up before counting
+                child_sockets = sorted(sockets() - before)
                 break
             time.sleep(0.05)
 

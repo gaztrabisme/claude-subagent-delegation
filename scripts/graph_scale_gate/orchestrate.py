@@ -19,6 +19,7 @@ import re
 import shutil
 import signal
 import socket
+import stat
 import subprocess
 import sys
 import threading
@@ -283,16 +284,35 @@ class Gate:
             text = text.replace(os.fsencode(secret), b"[redacted]")
         return text
 
-    def scrub_file(self, path: Path) -> None:
-        """Second line of defence: replace any key value left in a finished file."""
+    def scrub_file(self, path: Path) -> bool:
+        """Second line of defence: replace any key value left in a finished run-dir file.
+
+        A file outside the run dir is only scanned, never modified. Returns True when
+        such a file still holds a key value (a leak the gate cannot repair)."""
         if not self.secrets or not path.is_file():
-            return
+            return False
         data = path.read_bytes()
         clean = self.redact(data)
-        if clean != data:
-            tmp = path.with_name(path.name + ".scrub")
-            tmp.write_bytes(clean)
-            os.replace(tmp, path)
+        if clean == data:
+            return False
+        try:
+            inside = path.resolve().is_relative_to(self.run_dir.resolve())
+        except OSError:
+            inside = False
+        if not inside:
+            return True
+        tmp = path.with_name(path.name + ".scrub")
+        try:
+            if not stat.S_ISREG(os.lstat(tmp).st_mode):
+                raise OSError(f"refusing non-regular scrub temp {tmp.name}")
+            os.unlink(tmp)
+        except FileNotFoundError:
+            pass
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+        with os.fdopen(fd, "wb") as out:
+            out.write(clean)
+        os.replace(tmp, path)
+        return False
 
     def _pump(self, src: Any, name: str) -> None:
         """Copy the worker's output to its log with every passed key value replaced."""
@@ -440,12 +460,15 @@ class Gate:
     def report(self, trace: Path) -> int:
         self.ingest_errors()
         self.scrub_file(self.audit_log)
-        self.scrub_file(trace)
+        leaked = self.scrub_file(trace)
         print(f"audit log: {self.audit_log}\ntrace: {trace}", flush=True)
+        if leaked:
+            print(f"FAIL: a passed key value is present in {trace.name} (outside the run dir; "
+                  "not modified)", flush=True)
         proc = subprocess.run([sys.executable, str(HERE / "audit_gate.py"), "report",
                                "--log", str(self.audit_log), "--trace", str(trace)],
                               check=False, timeout=AUDIT_TIMEOUT, env=self.env)
-        return proc.returncode
+        return proc.returncode or (1 if leaked else 0)
 
 
 def main() -> int:

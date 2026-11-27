@@ -141,7 +141,9 @@ def build(args: argparse.Namespace) -> dict[str, Any]:
             if res["failed"] and any(
                 f.startswith(("paths ", "covers ", "merge missing")) for f in res["failed"]
             ):
-                warnings.append(f"map entry {rank}: malformed mechanism: {'; '.join(res['failed'])}")
+                warnings.append(
+                    f"map entry {rank}: malformed mechanism: {'; '.join(res['failed'])}"
+                )
             mechs.append(res)
         merged = [m for m in mechs if m["merged"]]
         if any(m["covers"] == "full" for m in merged):

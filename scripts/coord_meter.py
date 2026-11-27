@@ -195,9 +195,13 @@ def _usage_counts(usage: dict[str, Any]) -> dict[str, int | None]:
     cache_write = _field_sum(sources, "cache_creation_input_tokens")
     write_5m = _field_sum(sources, "ephemeral_5m_input_tokens", nested="cache_creation")
     write_1h = _field_sum(sources, "ephemeral_1h_input_tokens", nested="cache_creation")
-    if cache_write is not None and write_5m is not None and write_1h is not None:
-        if write_5m + write_1h < cache_write:  # unattributed remainder prices as 5-minute
-            write_5m += cache_write - write_5m - write_1h
+    if (
+        cache_write is not None
+        and write_5m is not None
+        and write_1h is not None
+        and write_5m + write_1h < cache_write  # unattributed remainder prices as 5-minute
+    ):
+        write_5m += cache_write - write_5m - write_1h
     return {
         "input": _field_sum(sources, "input_tokens"),
         "output": _field_sum(sources, "output_tokens"),

@@ -356,6 +356,13 @@ def _tripwire(threshold: float, cur: float | None, prev: float | None,
               records_only: dict[str, set[str]], book: list[str],
               texts: dict[str, str], reason: str | None = None,
               unreadable: bool = False) -> dict[str, Any]:
+    if not reason and not unreadable:
+        if cur is None and prev is None:
+            reason = "no reading: no commits in the current or previous window"
+        elif cur is None:
+            reason = "no reading: no commits in the current window"
+        elif prev is None:
+            reason = "no reading: no commits in the previous window"
     tripped: bool | None = (
         None if reason or unreadable
         else cur is not None and prev is not None and cur > threshold and prev > threshold)

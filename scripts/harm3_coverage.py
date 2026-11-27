@@ -78,18 +78,28 @@ def read_map(path: Path, warnings: list[str]) -> dict[str, list[Any]]:
 
 def check(repo: Path, base: str, mech: dict[str, Any]) -> dict[str, Any]:
     failed: list[str] = []
-    merge = str(mech.get("merge", ""))
-    if merge.startswith("-") or not merge or _git(
+    paths = mech.get("paths")
+    if not isinstance(paths, list) or not paths:
+        failed.append("paths missing, not a list or empty")
+    if mech.get("covers") not in ("full", "part"):
+        failed.append("covers is not 'full' or 'part'")
+    raw_merge = mech.get("merge")
+    if not isinstance(raw_merge, str) or not raw_merge:
+        failed.append("merge missing or not a string")
+    merge = raw_merge if isinstance(raw_merge, str) else ""
+    if failed:
+        pass
+    elif merge.startswith("-") or _git(
         repo, "rev-parse", "--verify", "--quiet", f"{merge}^{{commit}}",
     ) != 0:
         failed.append(f"merge {merge} unknown")
     elif _git(repo, "merge-base", "--is-ancestor", merge, base) != 0:
         failed.append(f"merge {merge} not an ancestor of {base}")
-    paths = mech.get("paths", [])
-    for p in paths if isinstance(paths, list) else []:
-        p = str(p)
-        if not p or _git(repo, "cat-file", "-e", f"{base}:{p}") != 0:
-            failed.append(f"missing path {p}")
+    if not failed:
+        for p in paths:
+            p = str(p)
+            if not p or _git(repo, "cat-file", "-e", f"{base}:{p}") != 0:
+                failed.append(f"missing path {p}")
     return {
         "mechanism": mech.get("mechanism"),
         "covers": mech.get("covers"),
@@ -127,7 +137,12 @@ def build(args: argparse.Namespace) -> dict[str, Any]:
         for e in entries:
             if not isinstance(e, dict):
                 raise InputError(f"map entry {rank} holds a non-object mechanism")
-            mechs.append(check(repo, args.base, e))
+            res = check(repo, args.base, e)
+            if res["failed"] and any(
+                f.startswith(("paths ", "covers ", "merge missing")) for f in res["failed"]
+            ):
+                warnings.append(f"map entry {rank}: malformed mechanism: {'; '.join(res['failed'])}")
+            mechs.append(res)
         merged = [m for m in mechs if m["merged"]]
         if any(m["covers"] == "full" for m in merged):
             status = "covered"

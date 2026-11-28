@@ -274,6 +274,11 @@ class AdapterProxy:
                             if not isinstance(entry, dict) or not isinstance(entry.get("id"), str):
                                 continue
                             value = entry.get("max_model_len")
+                            if not (type(value) is int and value > 0):
+                                # llama.cpp reports the served context as meta.n_ctx;
+                                # n_ctx_train (the trained context) is never used.
+                                meta = entry.get("meta")
+                                value = meta.get("n_ctx") if isinstance(meta, dict) else None
                             refreshed[entry["id"]] = (
                                 value if type(value) is int and value > 0 else None)
                         model_limits = refreshed

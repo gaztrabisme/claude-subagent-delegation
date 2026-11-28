@@ -340,6 +340,24 @@ def _no_network_health(monkeypatch):
     monkeypatch.setattr(health, "_run", lambda argv, timeout=health.RESOLVE_TIMEOUT: "")
 
 
+@pytest.fixture(autouse=True)
+def _isolate_sam_logger_and_relays():
+    """A test that calls `configure_logging` (the real smoke does) must not change the `sam`
+    logger for the next one, and no adapter relay outlives its test. Tolerant of tests that
+    restore these themselves: it saves the state seen at test start and puts exactly that back."""
+    import logging
+
+    from subagent import adapter
+
+    log = logging.getLogger("sam")
+    saved = (list(log.handlers), log.level, log.propagate)
+    yield
+    adapter.shutdown()
+    log.handlers[:] = saved[0]
+    log.setLevel(saved[1])
+    log.propagate = saved[2]
+
+
 class MockEndpoint:
     """A local HTTP server standing in for Anthropic-compatible endpoints,
     llama.cpp's /health and oMLX's /api/status.

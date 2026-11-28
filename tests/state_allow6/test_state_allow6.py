@@ -25,6 +25,7 @@ def _build(tmp_path: Path, role: str = "delegate"):
     test_file.write_text("def test_x(): pass\n", encoding="utf-8")
     settings = make_settings(tmp_path, workspace=str(ws), supervisor="off")
     agent = Registry(settings, start_reaper=False).create_agent("sf", ws, provider="glm")
+    agent.grant_report_files()  # TCR-SA-3: the delegate path grants its two report files explicitly
     if role == "reviewer":
         agent.guard_context.update({"state_allow": list(REVIEW_ALLOW)})
     agent.guard_context["protected"] = [str(test_file)]

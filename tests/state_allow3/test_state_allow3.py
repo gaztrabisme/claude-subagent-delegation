@@ -20,6 +20,7 @@ def env(tmp_path: Path):
     settings = make_settings(tmp_path, workspace=str(ws), supervisor="off")
     registry = Registry(settings, start_reaper=False)
     agent = registry.create_agent("sc", ws, provider="glm")
+    agent.grant_report_files()  # TCR-SA-3: the delegate path grants its two report files explicitly
     return ws, agent.guard_context, tmp_path
 
 

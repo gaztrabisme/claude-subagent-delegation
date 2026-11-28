@@ -26,7 +26,9 @@ def env(tmp_path: Path):
 
 def _agent(env):
     ws, registry, _s, _t = env
-    return registry.create_agent("sd", ws, provider="glm")
+    agent = registry.create_agent("sd", ws, provider="glm")
+    agent.grant_report_files()  # TCR-SA-3: the delegate path grants its two report files explicitly
+    return agent
 
 
 def _write(ws: Path, ctx: dict, path: str):
@@ -64,10 +66,42 @@ def _allows(ws: Path, ctx: dict, name: str) -> bool:
     return _write(ws, ctx, str(ws / ".subagent" / name)).action == ALLOW
 
 
+def _delegate_tool_context(env) -> dict:
+    """The guard context of an agent made by the MCP `delegate` tool (Agent.delegate stubbed to read it)."""
+    import asyncio
+
+    from subagent import mcp_server
+    from subagent.runs import Agent
+
+    ws, registry, settings, _tmp = env
+    seen: dict = {}
+
+    class _Run:
+        run_id, agent_id, state, lane = "r", "a", "completed", "glm"
+
+        def detail(self):
+            return {"run_id": "r", "agent_id": "a", "state": "completed"}
+
+    def fake_delegate(self, *args, **kwargs):
+        seen["ctx"] = self.guard_context
+        return _Run()
+
+    mp = pytest.MonkeyPatch()
+    try:
+        mp.setattr(Agent, "delegate", fake_delegate)
+        mp.setattr(Agent, "wait_ready", lambda self, timeout=None: None)
+        mp.setattr(mcp_server, "settings", settings)
+        mp.setattr(mcp_server, "registry", registry)
+        asyncio.run(mcp_server.delegate("task", "true", workspace=str(ws), provider="glm"))
+    finally:
+        mp.undo()
+    return seen["ctx"]
+
+
 def test_sd2_delegate_worker_gets_both_report_files(env) -> None:
     """SD2 (regression, green expected): the delegate worker context allows both report files."""
     ws = env[0]
-    ctx = _agent(env).guard_context
+    ctx = _delegate_tool_context(env)  # TCR-SA-3: through the real MCP delegate path
     assert _allows(ws, ctx, "result.json") and _allows(ws, ctx, "test_change_request.md")
 
 

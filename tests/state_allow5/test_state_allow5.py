@@ -28,6 +28,7 @@ def _build(tmp_path: Path, role: str):
     (ws / ".subagent" / "review").mkdir(parents=True)
     settings = make_settings(tmp_path, workspace=str(ws), supervisor="off")
     agent = Registry(settings, start_reaper=False).create_agent("se", ws, provider="glm")
+    agent.grant_report_files()  # TCR-SA-3: the delegate path grants its two report files explicitly
     if role == "reviewer":
         agent.guard_context.update({"protected": [], "state_allow": list(REVIEW_ALLOW)})
     return ws, agent.guard_context

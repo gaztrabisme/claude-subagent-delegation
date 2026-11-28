@@ -143,8 +143,9 @@ def test_state_dir_writes_are_denied_unless_allowlisted(ws, ctx):
 
 
 def test_allowlisted_state_files_are_writable(ws, ctx):
+    # TCR-SA-2: report files are written through Write/Edit only; bash is never ALLOW.
     assert classify("Bash", {"command": "echo x > .subagent/result.json"}, ws,
-                    context=ctx).action == ALLOW
+                    context=ctx).action != ALLOW
     assert classify("Write", {"file_path": ".subagent/test_change_request.md"}, ws,
                     context=ctx).action == ALLOW
 

@@ -49,7 +49,8 @@ def test_bad_json_or_not_object(env, body):
     ["abc1234", "A" * 39 + "1", "a" * 41, "a" * 39 + "G", "", "a" * 39, None, 123],
 )
 def test_bad_commit(env, commit):
-    data = pin_for(env.root, COMMIT, commit=commit)
+    data = pin_for(env.root, COMMIT)
+    data["commit"] = commit
     env.served.write_text(json.dumps(data))
     assert_refused(env, env.run())
 

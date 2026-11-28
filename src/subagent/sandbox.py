@@ -397,7 +397,9 @@ def agent_profile_kwargs(
     return {
         "write_allow": list(write_roots),
         "write_allow_devices": True,
-        "write_deny": [*write_deny, *common_deny, socket_deny],
+        # The per-run supervisor locks live here; no worker may touch them.
+        "write_deny": [*write_deny, *common_deny, socket_deny,
+                       str((Path(session_root) / "runs").resolve())],
         "read_allow": list(read_allow),
         # Path resolution through agents/ to this agent's own directory needs
         # the directory's metadata, not a listing of its siblings.

@@ -38,9 +38,15 @@ fi
 # otherwise prints the reason and exits 1.
 CHECK='
 import json, os, re, sys
-root = os.path.realpath(sys.argv[1])
 def bad(msg):
     print(msg); sys.exit(1)
+def nl(x):
+    return "\n" in x or "\r" in x
+if nl(sys.argv[1]):
+    bad("session root contains a newline or carriage return")
+root = os.path.realpath(sys.argv[1])
+if nl(root):
+    bad("session root contains a newline or carriage return")
 served = os.path.join(root, "served.json")
 try:
     with open(served, encoding="utf-8") as f:
@@ -58,6 +64,8 @@ if not isinstance(ip, str) or not ip:
     bad("install_path missing or not a string")
 if not isinstance(py, str) or not py:
     bad("python missing or not a string")
+if nl(ip) or nl(os.path.realpath(ip)):
+    bad("install_path contains a newline or carriage return")
 want = os.path.join(root, "installs", commit)
 if os.path.realpath(ip) != os.path.realpath(want) or os.path.realpath(want) != want:
     bad("install_path is not <root>/installs/<commit>")
@@ -66,12 +74,25 @@ if py != os.path.join(ip, "venv", "bin", "python"):
 ep = os.path.join(os.path.realpath(ip), "venv", "bin", "subagent-mcp")
 if not (os.path.isfile(ep) and os.access(ep, os.X_OK)):
     bad("entry point venv/bin/subagent-mcp missing or not executable")
+if nl(ep):
+    bad("entry point path contains a newline or carriage return")
 print("OK"); print(commit); print(ep)
 '
-OUT=$("$PY" -I -c "$CHECK" "$ROOT" 2>/dev/null) || refuse "$(printf '%s' "$OUT" | head -n 1)"
-[ "$(printf '%s\n' "$OUT" | sed -n 1p)" = "OK" ] || refuse "pin validation failed"
-COMMIT=$(printf '%s\n' "$OUT" | sed -n 2p)
-ENTRY=$(printf '%s\n' "$OUT" | sed -n 3p)
+OUT=$("$PY" -I -c "$CHECK" "$ROOT" 2>/dev/null) || {
+  # Shell builtins only below: nothing here is looked up on PATH.
+  R=""
+  IFS= read -r R <<EOF_OUT || :
+$OUT
+EOF_OUT
+  [ -n "$R" ] || R="pin validation failed"
+  refuse "$R"
+}
+L1=""; COMMIT=""; ENTRY=""
+{ IFS= read -r L1; IFS= read -r COMMIT; IFS= read -r ENTRY; } <<EOF_OUT || :
+$OUT
+EOF_OUT
+[ "$L1" = "OK" ] || refuse "pin validation failed"
+[ -n "$COMMIT" ] && [ -n "$ENTRY" ] || refuse "pin validation returned no entry point"
 
 # 4. Run the pin.
 SUBAGENT_SERVED_COMMIT="$COMMIT"

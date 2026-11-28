@@ -37,7 +37,7 @@ from ..config import APPROVAL_HOOK, Settings, log, prepare_private_directory
 from ..guard.classify import _git_metadata_roots
 from ..router import Refusal, codex_reset
 from ..sandbox import SANDBOX_EXEC, agent_profile_kwargs, check_platform, wrap_argv
-from .base import DRIVER_CODEX, Process, ProviderConfig, Session
+from .base import DRIVER_CODEX, Process, ProviderCapabilities, ProviderConfig, Session
 
 GUARD = "sandbox+hook"
 GUARD_NO_HOOK = "sandbox"
@@ -461,6 +461,7 @@ class CodexProvider:
     })
     needs_api_key = False  # the Codex CLI logs in with its own auth.json
     prompt_on_stdin = True
+    capabilities = ProviderCapabilities(unbracketed_tools=True)
 
     def guard(self, settings: Settings, cfg: ProviderConfig | None = None) -> str:
         return GUARD_NO_HOOK if settings.supervisor == "off" else GUARD

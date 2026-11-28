@@ -288,6 +288,10 @@ class ProviderCapabilities:
     transcript: transcript(session, *, run_id, limit, raw) fetches activity for
         a native run. Native run identities must remain in that run's extra.
     metadata: metadata(settings, cfg) returns read-only provider extras for list.
+    unbracketed_tools: the event stream does not show a tool call's start and
+        end (codex reports a command only when it completes), so silence inside
+        a tool cannot be told from a stall; the working-run idle watchdog skips
+        the driver and run_timeout bounds it.
     """
 
     run_context: bool = False
@@ -298,6 +302,7 @@ class ProviderCapabilities:
     poll: bool = False
     transcript: bool = False
     metadata: bool = False
+    unbracketed_tools: bool = False
     # MCP waits for admission or a pre-admission argument error, even with
     # wait_seconds=0. Cancellation must be confirmed before releasing guards.
     admission_barrier: bool = False

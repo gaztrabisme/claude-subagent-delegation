@@ -218,7 +218,7 @@ class AdapterProxy:
         model_revision = 0
         model_lock = threading.Lock()
         proxy = self
-        self.last_activity = time.time()
+        self.last_activity = time.monotonic()
 
         class Handler(BaseHTTPRequestHandler):
             # HTTP/1.0: one request per connection, so a streamed answer ends
@@ -285,7 +285,7 @@ class AdapterProxy:
 
             def _forward(self) -> None:
                 raw = self._body()
-                proxy.last_activity = time.time()
+                proxy.last_activity = time.monotonic()
                 has_body = self.command in ("POST", "PUT", "PATCH")
                 path = self.path.split("?", 1)[0]
                 if has_body:
@@ -317,7 +317,7 @@ class AdapterProxy:
                     conn.request(self.command, prefix + self.path,
                                  body=raw if raw or has_body else None, headers=headers)
                     resp = conn.getresponse()
-                    proxy.last_activity = time.time()
+                    proxy.last_activity = time.monotonic()
                 except OSError as exc:
                     conn.close()
                     self.send_error(502, f"upstream unreachable: {type(exc).__name__}")
@@ -333,7 +333,7 @@ class AdapterProxy:
                         chunk = resp.read1(65536)
                         if not chunk:
                             break
-                        proxy.last_activity = time.time()
+                        proxy.last_activity = time.monotonic()
                         self.wfile.write(chunk)
                         self.wfile.flush()
                 except OSError:
@@ -401,7 +401,7 @@ def child_base_url(cfg: Any, owner: Any = None) -> str | None:
 
 
 def activity(name: str, upstream: str) -> float | None:
-    """Wall-clock time a request or upstream byte last crossed the proxy for
+    """Monotonic time a request or upstream byte last crossed the proxy for
     (`name`, `upstream`); None when no such proxy is up. Never creates one."""
     with _lock:
         proxy = _proxies.get((name, upstream.rstrip("/")))

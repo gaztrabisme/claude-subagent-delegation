@@ -533,7 +533,9 @@ def _track_tools(run: Run, event: dict[str, Any]) -> None:
         if not isinstance(block, dict):
             continue
         if kind == "assistant" and block.get("type") == "tool_use":
-            run.tools_inflight.add(str(block.get("id") or f"anon-{len(run.tools_inflight)}"))
+            # A tool_use without an id can never be closed: it must not exempt the run.
+            if block.get("id"):
+                run.tools_inflight.add(str(block["id"]))
         elif kind == "user" and block.get("type") == "tool_result":
             run.tools_inflight.discard(str(block.get("tool_use_id")))
 
@@ -1477,6 +1479,18 @@ class Agent:
         if not run.done.wait(self.END_RUN_WAIT) and (service or finish_stuck):
             self._finish(run)
 
+    @property
+    def last_activity(self) -> float:
+        """Wall-clock time of the agent's last sign of life (idle-close, ordering)."""
+        return self._last_activity
+
+    @last_activity.setter
+    def last_activity(self, value: float) -> None:
+        self._last_activity = value
+        # The working-run watchdog measures silence on this clock: a host sleep
+        # moves the wall clock but not this one.
+        self.last_activity_mono = time.monotonic()
+
     def _boot(self) -> None:
         try:
             self._start_error = self._boot_driver(self.driver, self.cfg)
@@ -2350,6 +2364,9 @@ class Agent:
                     return []
                 proc = self._spawn(run, prompt, resume)
                 self._current = proc
+                # Silence is measured from this child's own start: the gap since
+                # the previous attempt (backoff, verification) is not its silence.
+                self.last_activity = _now()
             collected: list[dict[str, Any]] = []
             run.tools_inflight.clear()
             watch = _Watch(
@@ -3002,24 +3019,28 @@ class Registry:
 
     @staticmethod
     def _run_silence(agent: Agent, run: Run, now: float) -> float:
-        """Seconds a WORKING run has shown no sign of life, 0 when it is exempt.
+        """Seconds a WORKING run's child has shown no sign of life, 0 when exempt.
 
-        Life is a child stream event (thinking deltas and pings included), a
-        request or byte through this lane's adapter relay, or the run's start.
-        Exempt: an open tool call (the clock does not run from tool_use to its
-        tool_result), a human wait, and drivers that poll a service job."""
+        Measured on the monotonic clock (`now` is unused: wall time jumps when
+        the host sleeps). Life is a child stream event (thinking deltas and
+        pings included), a request or byte through this lane's adapter relay, or
+        the child's own spawn. Exempt: no live child (boot, backoff,
+        verification, goal evaluation, distilling), an open tool call, a human
+        wait, and drivers that poll a service job."""
         caps = capabilities(agent.driver)
-        if caps.native_outcome or caps.poll or caps.cancel:
+        if caps.native_outcome or caps.poll or caps.cancel or caps.unbracketed_tools:
+            return 0.0
+        if run.phase != PHASE_RUNNING or agent._current is None:
             return 0.0
         if run.tools_inflight or run._human_wait_started_at is not None:
             return 0.0
-        last = max(agent.last_activity, run.started_at or 0.0)
+        last = agent.last_activity_mono
         cfg = agent.cfg
         if cfg.adapter and cfg.base_url:
             seen = adapter.activity(cfg.adapter, cfg.base_url)
             if seen is not None:
                 last = max(last, seen)
-        return max(0.0, now - last)
+        return max(0.0, time.monotonic() - last)
 
     @staticmethod
     def _reap_action(

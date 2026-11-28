@@ -10,7 +10,12 @@ as it arrives. It never logs bodies or headers.
 
 The provider's own base_url stays the backend's, so the health gate and
 telemetry keep probing the real host. One proxy per (adapter, upstream) is
-started on first use and lives until shutdown().
+started on first use. It is owned: each holder (a Registry, or the anonymous
+module owner) is recorded, release(owner) drops that holder, and the proxy
+stops when its last holder is gone. A proxy keeps its port for as long as any
+holder remains. shutdown() stops every proxy regardless of holders (tests,
+process exit). Each proxy also records when a request or an upstream byte last
+crossed it (activity()), which the run watchdog reads.
 
 Adapters:
 
@@ -32,11 +37,14 @@ strip_sampling  Removes generation settings so the model server owns sampling,
 
 from __future__ import annotations
 
+import contextlib
+import contextvars
 import copy
 import http.client
 import json
 import logging
 import threading
+import time
 from collections.abc import Callable
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
@@ -209,6 +217,8 @@ class AdapterProxy:
         model_limits: dict[str, int | None] = {}
         model_revision = 0
         model_lock = threading.Lock()
+        proxy = self
+        self.last_activity = time.time()
 
         class Handler(BaseHTTPRequestHandler):
             # HTTP/1.0: one request per connection, so a streamed answer ends
@@ -275,6 +285,7 @@ class AdapterProxy:
 
             def _forward(self) -> None:
                 raw = self._body()
+                proxy.last_activity = time.time()
                 has_body = self.command in ("POST", "PUT", "PATCH")
                 path = self.path.split("?", 1)[0]
                 if has_body:
@@ -306,6 +317,7 @@ class AdapterProxy:
                     conn.request(self.command, prefix + self.path,
                                  body=raw if raw or has_body else None, headers=headers)
                     resp = conn.getresponse()
+                    proxy.last_activity = time.time()
                 except OSError as exc:
                     conn.close()
                     self.send_error(502, f"upstream unreachable: {type(exc).__name__}")
@@ -321,6 +333,7 @@ class AdapterProxy:
                         chunk = resp.read1(65536)
                         if not chunk:
                             break
+                        proxy.last_activity = time.time()
                         self.wfile.write(chunk)
                         self.wfile.flush()
                 except OSError:
@@ -344,37 +357,84 @@ class AdapterProxy:
 
 _lock = threading.Lock()
 _proxies: dict[tuple[str, str], AdapterProxy] = {}
+_holders: dict[tuple[str, str], set[Any]] = {}
+# Holder used when nothing names one (the CLI, tests): released only by shutdown().
+_ANON = object()
+_owner: contextvars.ContextVar[Any] = contextvars.ContextVar("adapter_owner", default=None)
 
 
-def proxy_url(name: str, upstream: str) -> str:
-    """The local URL that forwards to `upstream` through adapter `name`."""
+@contextlib.contextmanager
+def holding(owner: Any):
+    """Within this block, proxies taken without an explicit owner belong to `owner`."""
+    token = _owner.set(owner)
+    try:
+        yield
+    finally:
+        _owner.reset(token)
+
+
+def proxy_url(name: str, upstream: str, owner: Any = None) -> str:
+    """The local URL that forwards to `upstream` through adapter `name`.
+
+    The caller becomes a holder of the proxy: `owner`, else the owner set by
+    holding(), else the anonymous module owner."""
     key = (name, upstream.rstrip("/"))
+    who = owner if owner is not None else (_owner.get() or _ANON)
     with _lock:
         proxy = _proxies.get(key)
         if proxy is None:
             proxy = AdapterProxy(name, key[1])
             _proxies[key] = proxy
             log.info("adapter %s on %s -> %s", name, proxy.url, key[1])
+        _holders.setdefault(key, set()).add(who)
         return proxy.url
 
 
-def child_base_url(cfg: Any) -> str | None:
+def child_base_url(cfg: Any, owner: Any = None) -> str | None:
     """The base URL a child on `cfg` is given: the provider's own, or the local
     adapter proxy in front of it when the provider sets one."""
     base = getattr(cfg, "base_url", None)
     name = getattr(cfg, "adapter", None)
     if not base or not name:
         return base
-    return proxy_url(name, base)
+    return proxy_url(name, base, owner)
 
 
-def shutdown() -> None:
-    """Stop every adapter proxy."""
+def activity(name: str, upstream: str) -> float | None:
+    """Wall-clock time a request or upstream byte last crossed the proxy for
+    (`name`, `upstream`); None when no such proxy is up. Never creates one."""
     with _lock:
-        proxies = list(_proxies.values())
-        _proxies.clear()
+        proxy = _proxies.get((name, upstream.rstrip("/")))
+    return proxy.last_activity if proxy is not None else None
+
+
+def release(owner: Any) -> None:
+    """Drop `owner` as a holder; stop each proxy it was the last holder of."""
+    stopping: list[AdapterProxy] = []
+    with _lock:
+        for key in list(_holders):
+            holders = _holders[key]
+            holders.discard(owner)
+            if not holders:
+                del _holders[key]
+                proxy = _proxies.pop(key, None)
+                if proxy is not None:
+                    stopping.append(proxy)
+    _stop_all(stopping)
+
+
+def _stop_all(proxies: list[AdapterProxy]) -> None:
     for proxy in proxies:
         try:
             proxy.stop()
         except Exception:  # noqa: BLE001
             log.warning("adapter proxy stop failed", exc_info=True)
+
+
+def shutdown() -> None:
+    """Stop every adapter proxy, whoever holds it."""
+    with _lock:
+        proxies = list(_proxies.values())
+        _proxies.clear()
+        _holders.clear()
+    _stop_all(proxies)

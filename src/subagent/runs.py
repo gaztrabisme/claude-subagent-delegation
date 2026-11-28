@@ -115,8 +115,10 @@ KILL_STEPS = "steps"
 KILL_NO_PROGRESS = "no_progress"
 KILL_SHUTDOWN = "shutdown"
 KILL_IDLE = "idle"
+# A WORKING run silent past its lane's idle_timeout (PMD-54).
+KILL_RUN_IDLE = "run_idle"
 KILL_IS_FAILURE = frozenset({
-    KILL_TIMEOUT, KILL_LOOP, KILL_BUDGET, KILL_STEPS, KILL_NO_PROGRESS,
+    KILL_TIMEOUT, KILL_RUN_IDLE, KILL_LOOP, KILL_BUDGET, KILL_STEPS, KILL_NO_PROGRESS,
 })
 
 DISTIL_PROMPT = """\
@@ -517,6 +519,25 @@ def _tool_result_text_chars_unchecked(event: dict[str, Any]) -> tuple[int, bool]
     return chars, True
 
 
+def _track_tools(run: Run, event: dict[str, Any]) -> None:
+    """Keep `run.tools_inflight`: ids of tool_use blocks the child has issued
+    and not yet had answered. The PreToolUse/PostToolUse hooks run in a separate
+    process and the run loop never sees them; the stream carries the same
+    bracket (assistant tool_use, then the user turn's tool_result)."""
+    kind = event.get("type")
+    message = event.get("message")
+    content = message.get("content") if isinstance(message, dict) else None
+    if kind not in ("assistant", "user") or not isinstance(content, list):
+        return
+    for block in content:
+        if not isinstance(block, dict):
+            continue
+        if kind == "assistant" and block.get("type") == "tool_use":
+            run.tools_inflight.add(str(block.get("id") or f"anon-{len(run.tools_inflight)}"))
+        elif kind == "user" and block.get("type") == "tool_result":
+            run.tools_inflight.discard(str(block.get("tool_use_id")))
+
+
 class _Meter:
     """Token and timing accounting for one attempt, fed every event as it arrives.
 
@@ -777,6 +798,10 @@ class Run:
     # The reaper ended this run on its deadline. Its trip must not make a
     # later pass close the agent, and its deadline must not be re-end_run.
     ended_by_end_run: bool = False
+    # Tool calls the child has started and not yet seen answered (stream
+    # tool_use ids without a tool_result). Silence while any is open is a tool
+    # running, not a stalled model, so the working-run idle watchdog skips it.
+    tools_inflight: set[str] = field(default_factory=set, repr=False, compare=False)
     # The run record has been written (or could not be: no trace, or a failed
     # write). A later finish pass must not write a second one.
     trace_written: bool = False
@@ -971,7 +996,10 @@ class Agent:
         entry: str = "mcp",
         released_agents: list[str] | None = None,
         on_close: Callable[[str], None] | None = None,
+        adapter_owner: Any = None,
     ):
+        # Holder of the adapter relays this agent takes; released by its Registry.
+        self.adapter_owner = adapter_owner
         self.trace = trace
         # The route that started this agent's runs (MCP delegate, CLI loop,
         # exec wrapper); written on every run record.
@@ -1459,7 +1487,8 @@ class Agent:
         """Boot `driver` for this agent once; the reason it cannot run, or None."""
         if cfg.name not in self._booted:
             try:
-                error, session = driver.boot(self.settings, self.agent_id, cfg)
+                with adapter.holding(self.adapter_owner):
+                    error, session = driver.boot(self.settings, self.agent_id, cfg)
             except NotImplementedError as exc:
                 error, session = str(exc), Session(provider=cfg.name)
             self._booted[cfg.name] = (
@@ -1641,7 +1670,7 @@ class Agent:
         spawn_cfg = (dataclasses.replace(cfg, deny_read=paths)
                      if cfg.driver in (DRIVER_CODEX, DRIVER_DSH) else cfg)
         with child_egress_environment(self._egress_environment()), \
-                egress_port(self._egress_port):
+                egress_port(self._egress_port), adapter.holding(self.adapter_owner):
             process = self.driver.spawn(
                 spawn_cfg, self.settings, self.agent_id, prompt, self.workspace,
                 session, self.model, **kwargs,
@@ -1694,7 +1723,7 @@ class Agent:
                     # claude lane with an adapter that is the adapter proxy
                     # (child_env points ANTHROPIC_BASE_URL at it), not the
                     # upstream, which only the server-side adapter reaches.
-                    base_url=(adapter.child_base_url(self.cfg)
+                    base_url=(adapter.child_base_url(self.cfg, self.adapter_owner)
                               if self.cfg.driver == "claude" else self.cfg.base_url),
                     write_roots=driver_module.sandbox_write_roots(
                         self.settings, self.agent_id, self.cfg, self.workspace
@@ -2322,6 +2351,7 @@ class Agent:
                 proc = self._spawn(run, prompt, resume)
                 self._current = proc
             collected: list[dict[str, Any]] = []
+            run.tools_inflight.clear()
             watch = _Watch(
                 run,
                 self.settings,
@@ -2352,6 +2382,7 @@ class Agent:
                         run.observe_native_wait(event["outcome"], self.last_activity)
                         event["_native_wait_observed"] = True
                     meter.see(event, self.last_activity)
+                    _track_tools(run, event)
                     watcher = run.on_event if run.on_event is not None else self.on_event
                     if watcher is not None:
                         try:
@@ -2864,17 +2895,26 @@ class Registry:
         # claimed with an exclusive mkdir before the id is used.
         self._tag = secrets.token_hex(3)
         self._stop = threading.Event()
+        # Holder of the adapter relays this registry's agents take (ADP-1).
+        self._adapter_owner = object()
         self._reaper: threading.Thread | None = None
         if start_reaper:
             idle = min(
                 [p.idle_timeout for p in settings.providers.values()]
                 or [settings.idle_timeout]
             )
-            interval = max(1.0, min(30.0, idle / 4))
+            # Run deadlines and working-run silence are enforced by this loop
+            # too, so its cadence is capped at REAP_DEADLINE_STEP whatever the
+            # lanes' idle_timeout is (ADP-1b).
+            interval = min(self.REAP_DEADLINE_STEP, max(1.0, min(30.0, idle / 4)))
             self._reaper = threading.Thread(
                 target=self._reap_loop, args=(interval,), name="sam-reaper", daemon=True
             )
             self._reaper.start()
+
+    # Longest sleep of the reaper: a run past its run_timeout or idle_timeout is
+    # stopped within about this long, plus end_run's own kill window.
+    REAP_DEADLINE_STEP = 1.0
 
     def request_once(self, scope: tuple[str, ...], request_id: str | None,
                      arguments: dict[str, Any], submit: Callable[[], Run]) -> Run:
@@ -2961,6 +3001,27 @@ class Registry:
         return acted
 
     @staticmethod
+    def _run_silence(agent: Agent, run: Run, now: float) -> float:
+        """Seconds a WORKING run has shown no sign of life, 0 when it is exempt.
+
+        Life is a child stream event (thinking deltas and pings included), a
+        request or byte through this lane's adapter relay, or the run's start.
+        Exempt: an open tool call (the clock does not run from tool_use to its
+        tool_result), a human wait, and drivers that poll a service job."""
+        caps = capabilities(agent.driver)
+        if caps.native_outcome or caps.poll or caps.cancel:
+            return 0.0
+        if run.tools_inflight or run._human_wait_started_at is not None:
+            return 0.0
+        last = max(agent.last_activity, run.started_at or 0.0)
+        cfg = agent.cfg
+        if cfg.adapter and cfg.base_url:
+            seen = adapter.activity(cfg.adapter, cfg.base_url)
+            if seen is not None:
+                last = max(last, seen)
+        return max(0.0, now - last)
+
+    @staticmethod
     def _reap_action(
         agent: Agent, now: float
     ) -> tuple[str, Callable[[], None]] | None:
@@ -2991,6 +3052,15 @@ class Registry:
         abandoned = next((run for run in active if run.ended_by_end_run), None)
         if abandoned is not None:
             return KILL_TIMEOUT, lambda: agent._finish(abandoned)
+        silent = next((run for run in pending if Registry._run_silence(agent, run, now)
+                       > agent.cfg.idle_timeout > 0), None)
+        if silent is not None:
+            quiet = int(Registry._run_silence(agent, silent, now))
+            reason = (f"run idle: no child output or relay bytes for {quiet}s "
+                      f"(idle_timeout {agent.cfg.idle_timeout:g}s)")
+            return KILL_RUN_IDLE, lambda: agent.end_run(
+                silent, reason, KILL_RUN_IDLE, finish_stuck=False
+            )
         if (not active and not agent.busy
                 and now - agent.last_activity > agent.cfg.idle_timeout):
             return KILL_IDLE, lambda: agent.close("idle", kind=KILL_IDLE)
@@ -3139,6 +3209,7 @@ class Registry:
                         entry=self.entry,
                         released_agents=released,
                         on_close=self._agent_closed,
+                        adapter_owner=self._adapter_owner,
                     )
                     self._agents[claimed] = agent
                     return agent
@@ -3264,6 +3335,7 @@ class Registry:
                 on_event=on_event,
                 entry=self.entry,
                 on_close=self._agent_closed,
+                adapter_owner=self._adapter_owner,
             )
             session_id = record.get("session_id")
             if session_id:
@@ -3334,4 +3406,5 @@ class Registry:
             if not agent.closed:
                 agent.close("server shutting down", kind=KILL_SHUTDOWN)
         self.telemetry.shutdown()
-        adapter.shutdown()
+        # Only the relays this registry took, and only when it was their last holder.
+        adapter.release(self._adapter_owner)

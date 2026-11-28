@@ -1114,6 +1114,17 @@ class Agent:
     def busy(self) -> bool:
         return any(r.state == WORKING for r in self._runs.values())
 
+    def grant_report_files(self) -> None:
+        """Let a delegate worker (no goal, no loop role) write exactly its two report files.
+
+        Called only by the delegate entry points; every other agent starts with no grant.
+        """
+        state = Path(self.workspace).absolute() / ".subagent"
+        self.guard_context["state_allow"] = [
+            str(state / "result.json"),
+            str(state / "test_change_request.md"),
+        ]
+
     def wait_ready(self, timeout: float = 60.0) -> str | None:
         if not self._ready.wait(timeout):
             return f"runtime did not start within {timeout:g}s"

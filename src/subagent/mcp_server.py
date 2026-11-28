@@ -226,8 +226,6 @@ def _goal_guard_hooks(agent):
         guard.lock()
         active["guard"] = guard
         agent.guard_context["protected"] = list(guard.protected)
-        # A goal agent has no report file to write: drop the delegate default grant.
-        agent.guard_context["state_allow"] = []
 
     def release_goal():
         guard = active.pop("guard", None)
@@ -433,8 +431,6 @@ async def delegate(
             provider_explicit=wanted is not None,
             override_envelope=override_envelope,
         )
-        if parsed_goal is None:
-            agent.grant_report_files()
         pre_run = pre_verify = None
         try:
             pre_run, pre_verify = _goal_guard_hooks(agent)

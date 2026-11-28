@@ -1595,62 +1595,9 @@ def _context_state_write(
         if _unresolvable(word):
             continue
         path = _resolve(word, cwd)
-        # Bash never gets the state_allow exemption: report files are Write/Edit only.
-        if _under_folded(path, state_root):
+        if _under_folded(path, state_root) and not _under_folded(path, state_allow):
             return path
     return None
-
-
-def _report_name_escape(target: Path, workspace: Path, state_allow: frozenset[Path]) -> bool:
-    """A path named like a report file that is not the report file and leaves the workspace."""
-    if not state_allow or target.name.lower() not in {p.name.lower() for p in state_allow}:
-        return False
-    if Path(os.path.normpath(str(target))) in state_allow:
-        return False
-    try:
-        real = Path(os.path.realpath(target))
-        return not real.is_relative_to(Path(os.path.realpath(workspace)))
-    except (OSError, RuntimeError, ValueError):
-        return True
-
-
-def _is_state_allow_entry(target: Path, state_allow: frozenset[Path]) -> bool:
-    """True when `target` is exactly one allowlist entry, case-sensitively: no prefix match."""
-    parts = Path(os.path.normpath(str(target))).parts
-    return any(parts == Path(os.path.normpath(str(p))).parts for p in state_allow)
-
-
-def _state_allow_escapes(path: Path, state_root: frozenset[Path]) -> bool:
-    """True when an allowlisted state file is not a plain file in the real state tree.
-
-    No `..` component. The file may sit in a subdirectory of the state dir, but
-    every component from the workspace down to the file must be a real directory
-    (not a symlink), the file itself must not be a symlink, an existing file must
-    have st_nlink 1, and its real path must be exactly its workspace-relative path.
-    """
-    if ".." in path.parts:
-        return True
-    try:
-        for root in state_root:
-            workspace = root.parent
-            try:
-                rel = Path(os.path.normpath(str(path))).relative_to(root)
-            except ValueError:
-                continue
-            current = workspace
-            for part in (root.name, *rel.parts[:-1]):
-                current = current / part
-                if current.is_symlink() or (current.exists() and not current.is_dir()):
-                    return True
-            if path.is_symlink():
-                return True
-            expected = Path(os.path.realpath(workspace)) / root.name / rel
-            if Path(os.path.realpath(path)) != expected:
-                return True
-            return bool(path.exists() and path.stat().st_nlink > 1)
-    except (OSError, RuntimeError):
-        pass
-    return True
 
 
 def _context_denial(
@@ -2181,15 +2128,8 @@ def _classify(
                 return Verdict(DENY, f"refused: {why}", {"tool": name, "path": str(target)})
             if context and _under_folded(target, protected):
                 return Verdict(DENY, TEST_FILES_READ_ONLY, {"tool": name, "path": str(target)})
-            if context and _report_name_escape(target, workspace, state_allow):
-                return Verdict(
-                    DENY,
-                    "refused: a report file name reached through a link out of the workspace",
-                    {"tool": name, "path": str(target)},
-                )
-            if context and _under_folded(target, state_root) and (
-                not _is_state_allow_entry(target, state_allow)
-                or _state_allow_escapes(target, state_root)
+            if context and _under_folded(target, state_root) and not _under_folded(
+                target, state_allow
             ):
                 return Verdict(
                     DENY,

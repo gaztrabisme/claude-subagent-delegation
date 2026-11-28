@@ -80,7 +80,6 @@ class InProcessServer:
         agent = self.registry.create_agent(
             name, workspace.resolve(), provider=provider, fallback=fallback, deny_read=deny_read
         )
-        agent.grant_report_files()
         error = agent.wait_ready(60.0)
         if error is not None:
             agent.close("runtime failed to start")

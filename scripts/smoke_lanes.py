@@ -200,7 +200,7 @@ def _model_max_len(upstream: str, model: str | None) -> int | None:
         for entry in data.get("data") or []:
             if isinstance(entry, Mapping) and entry.get("id") == model:
                 value = entry.get("max_model_len")
-                if isinstance(value, int) and not isinstance(value, bool):
+                if isinstance(value, int) and not isinstance(value, bool) and value > 0:
                     return value
                 # llama.cpp: the served context is meta.n_ctx (never n_ctx_train).
                 meta = entry.get("meta")
@@ -423,14 +423,9 @@ def main(argv: list[str] | None = None) -> int:
               "a model to pin max_tokens to its max_model_len. Name one in a config "
               "(--config or the owner's providers.omlx.model).", file=sys.stderr)
         return EXIT_FAIL
-    # The pin is checked on every lane behind the strip_sampling adapter; oMLX keeps
-    # its fixed upstream, any other lane (gpubox llama.cpp) reads its own base_url.
-    max_model_len = None
-    if provider == "omlx":
-        max_model_len = _model_max_len(OMLX_UPSTREAM, cfg_for_proxy.model)
-    elif ("strip_sampling" in str(getattr(cfg_for_proxy, "adapter", None) or "")
-          and cfg_for_proxy.base_url):
-        max_model_len = _model_max_len(cfg_for_proxy.base_url, cfg_for_proxy.model)
+    # Only oMLX is read: its key (OMLX_API_KEY) must never go to another host.
+    max_model_len = (_model_max_len(OMLX_UPSTREAM, cfg_for_proxy.model)
+                     if provider == "omlx" else None)
     upstream = _sampling_upstream(provider, cfg_for_proxy)
     proxy = lane_harness.SamplingProxy(upstream, proxy_log_path).start() if upstream else None
     if proxy is not None:

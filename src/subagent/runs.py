@@ -2363,10 +2363,12 @@ class Agent:
                     self._sample_end(run)
                     return []
                 proc = self._spawn(run, prompt, resume)
-                self._current = proc
                 # Silence is measured from this child's own start: the gap since
                 # the previous attempt (backoff, verification) is not its silence.
+                # Stamped before _current is set, so the watchdog never sees a
+                # live child with the previous attempt's clock.
                 self.last_activity = _now()
+                self._current = proc
             collected: list[dict[str, Any]] = []
             run.tools_inflight.clear()
             watch = _Watch(

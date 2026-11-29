@@ -24,6 +24,11 @@ OS_SANDBOX_DRIVERS = frozenset({"claude", "codex", "dsh", "omp", "antigravity"})
 # A write-confined profile keeps exactly these writable, not the rest of /dev.
 STANDARD_DEVICE_LITERALS = ("/dev/null", "/dev/zero", "/dev/tty", "/dev/dtracehelper")
 STANDARD_DEVICE_SUBPATHS = ("/dev/fd",)
+# Pseudo-terminals, so a worker (the antigravity driver) can run shell commands
+# that need a pty. Known residual: Seatbelt cannot tell this process's ptys from
+# other ptys of the same user, so the sandbox cannot restrict to its own pty.
+PTY_DEVICE_LITERALS = ("/dev/ptmx",)
+PTY_DEVICE_REGEX = "^/dev/ttys[0-9]+$"
 
 # Ways out of a Seatbelt profile that `(allow default)` leaves open: another
 # process started on the child's behalf runs outside the profile (and outside
@@ -201,6 +206,12 @@ def build_profile(
             *(_filter(path, "subpath") for path in STANDARD_DEVICE_SUBPATHS),
         ]
         rules.append(f'(allow file-write* {" ".join(devices)})')
+        # Operations start with file-ioctl: the rule is a device grant, not a write root.
+        pty = [
+            *(_filter(path, "literal") for path in PTY_DEVICE_LITERALS),
+            f'(regex #"{PTY_DEVICE_REGEX}")',
+        ]
+        rules.append(f'(allow file-ioctl file-read* file-write* {" ".join(pty)})')
     # Later SBPL rules win: exclusions must override even allowed write roots.
     denied = normalize_paths(deny_paths)
     for path in denied:

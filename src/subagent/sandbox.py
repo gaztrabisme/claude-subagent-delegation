@@ -183,6 +183,7 @@ def build_profile(
     read_deny_after_allow: Sequence[str] = (),
     write_allow_devices: bool = False,
     deny_ipc_escapes: bool = False,
+    deny_pty: bool = False,
 ) -> str:
     """Restrict writes, deny excluded realpaths, and prevent ancestor renames.
 
@@ -288,6 +289,17 @@ def build_profile(
         rules.append(f"(deny mach-lookup {services})")
         programs = " ".join(_filter(path, "literal") for path in IPC_ESCAPE_EXECUTABLES)
         rules.append(f"(deny process-exec {programs})")
+    if write_allow is not None and write_allow_devices:
+        # TIOCSTI (0x80017472) would inject keystrokes into a terminal.
+        rules.append("(deny file-ioctl (ioctl-command #x80017472))")
+    if deny_pty:
+        # Emitted last, so it overrides the pty grant: only the antigravity
+        # driver needs ptys.
+        pty = [
+            *(_filter(path, "literal") for path in PTY_DEVICE_LITERALS),
+            f'(regex #"{PTY_DEVICE_REGEX}")',
+        ]
+        rules.append(f'(deny file-read* file-write* file-ioctl {" ".join(pty)})')
     return "\n".join(rules)
 
 
@@ -310,6 +322,7 @@ def wrap_argv(
     read_deny_after_allow: Sequence[str] = (),
     write_allow_devices: bool = False,
     deny_ipc_escapes: bool = False,
+    deny_pty: bool = False,
 ) -> list[str]:
     """Pass arguments directly to sandbox-exec; never fall back on sandbox failure."""
     network_policy = (
@@ -335,7 +348,8 @@ def wrap_argv(
                       read_deny_subpaths=read_deny_subpaths,
                       read_deny_after_allow=read_deny_after_allow,
                       write_allow_devices=write_allow_devices,
-                      deny_ipc_escapes=deny_ipc_escapes),
+                      deny_ipc_escapes=deny_ipc_escapes,
+                      deny_pty=deny_pty),
         *argv,
     ]
 
@@ -422,4 +436,5 @@ def agent_profile_kwargs(
         "network_loopback_ports": network_ports(base_url),
         "network_unix_sockets": [approval_socket],
         "deny_ipc_escapes": True,
+        "deny_pty": driver != "antigravity",
     }

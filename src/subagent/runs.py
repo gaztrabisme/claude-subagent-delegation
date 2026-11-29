@@ -2382,6 +2382,8 @@ class Agent:
         """
         attempt = 0
         cuts = 0
+        original_prompt = prompt
+        started_resumed = resume is not None
         while True:
             if self._closing:
                 return []
@@ -2519,7 +2521,13 @@ class Agent:
                     if not self._backoff_sleep(run, self.settings.stream_cut_backoff):
                         return collected
                     resume = session or resume
-                    if session:
+                    if session and started_resumed:
+                        # A follow-up's text is its own task: keep it.
+                        prompt = (
+                            "Your previous attempt was cut off by a network error; "
+                            f"continue where you stopped. Task: {original_prompt}"
+                        )
+                    elif session:
                         prompt = "Continue where you stopped."
                     continue
                 # Exhausted retries (or a non-retryable exit): hand the

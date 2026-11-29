@@ -631,6 +631,9 @@ class Settings:
     # backoff: backoff * 2**attempt, capped at 300s.
     rate_limit_retries: int = 3
     rate_limit_backoff: float = 5.0
+    # Antigravity streams cut mid-run (unexpected EOF) are resumed.
+    stream_cut_retries: int = 2
+    stream_cut_backoff: float = 5.0
     # A fair-use throttle clears in minutes: 60s, then doubled per attempt,
     # capped at 900s. Plan quota is never retried.
     throttle_backoff: float = 60.0
@@ -1014,6 +1017,8 @@ def load(project_root: Path | None = None, extra: Path | None = None) -> Setting
         child_env_passthrough=_strings(core, "child_env_passthrough"),
         rate_limit_retries=int(_int(core, "rate_limit_retries", 3, positive=False)),
         rate_limit_backoff=float(_num(core, "rate_limit_backoff", 5.0)),
+        stream_cut_retries=int(_int(core, "stream_cut_retries", 2, positive=False)),
+        stream_cut_backoff=float(_num(core, "stream_cut_backoff", 5.0, positive=False)),
         throttle_backoff=float(_num(core, "throttle_backoff", 60.0)),
         sample_seconds=float(_num(telemetry, "sample_seconds", 10.0)),
         default_provider=_str(core, "default_provider", None)

@@ -24,11 +24,6 @@ OS_SANDBOX_DRIVERS = frozenset({"claude", "codex", "dsh", "omp", "antigravity"})
 # A write-confined profile keeps exactly these writable, not the rest of /dev.
 STANDARD_DEVICE_LITERALS = ("/dev/null", "/dev/zero", "/dev/tty", "/dev/dtracehelper")
 STANDARD_DEVICE_SUBPATHS = ("/dev/fd",)
-# Pseudo-terminals, so a worker (the antigravity driver) can run shell commands
-# that need a pty. Known residual: Seatbelt cannot tell this process's ptys from
-# other ptys of the same user, so the sandbox cannot restrict to its own pty.
-PTY_DEVICE_LITERALS = ("/dev/ptmx",)
-PTY_DEVICE_REGEX = "^/dev/ttys[0-9]+$"
 
 # Ways out of a Seatbelt profile that `(allow default)` leaves open: another
 # process started on the child's behalf runs outside the profile (and outside
@@ -183,7 +178,6 @@ def build_profile(
     read_deny_after_allow: Sequence[str] = (),
     write_allow_devices: bool = False,
     deny_ipc_escapes: bool = False,
-    deny_pty: bool = False,
 ) -> str:
     """Restrict writes, deny excluded realpaths, and prevent ancestor renames.
 
@@ -207,12 +201,6 @@ def build_profile(
             *(_filter(path, "subpath") for path in STANDARD_DEVICE_SUBPATHS),
         ]
         rules.append(f'(allow file-write* {" ".join(devices)})')
-        # Operations start with file-ioctl: the rule is a device grant, not a write root.
-        pty = [
-            *(_filter(path, "literal") for path in PTY_DEVICE_LITERALS),
-            f'(regex #"{PTY_DEVICE_REGEX}")',
-        ]
-        rules.append(f'(allow file-ioctl file-read* file-write* {" ".join(pty)})')
     # Later SBPL rules win: exclusions must override even allowed write roots.
     denied = normalize_paths(deny_paths)
     for path in denied:
@@ -289,17 +277,6 @@ def build_profile(
         rules.append(f"(deny mach-lookup {services})")
         programs = " ".join(_filter(path, "literal") for path in IPC_ESCAPE_EXECUTABLES)
         rules.append(f"(deny process-exec {programs})")
-    if write_allow is not None and write_allow_devices:
-        # TIOCSTI (0x80017472) would inject keystrokes into a terminal.
-        rules.append("(deny file-ioctl (ioctl-command #x80017472))")
-    if deny_pty:
-        # Emitted last, so it overrides the pty grant: only the antigravity
-        # driver needs ptys.
-        pty = [
-            *(_filter(path, "literal") for path in PTY_DEVICE_LITERALS),
-            f'(regex #"{PTY_DEVICE_REGEX}")',
-        ]
-        rules.append(f'(deny file-read* file-write* file-ioctl {" ".join(pty)})')
     return "\n".join(rules)
 
 
@@ -322,7 +299,6 @@ def wrap_argv(
     read_deny_after_allow: Sequence[str] = (),
     write_allow_devices: bool = False,
     deny_ipc_escapes: bool = False,
-    deny_pty: bool = False,
 ) -> list[str]:
     """Pass arguments directly to sandbox-exec; never fall back on sandbox failure."""
     network_policy = (
@@ -348,8 +324,7 @@ def wrap_argv(
                       read_deny_subpaths=read_deny_subpaths,
                       read_deny_after_allow=read_deny_after_allow,
                       write_allow_devices=write_allow_devices,
-                      deny_ipc_escapes=deny_ipc_escapes,
-                      deny_pty=deny_pty),
+                      deny_ipc_escapes=deny_ipc_escapes),
         *argv,
     ]
 
@@ -436,5 +411,4 @@ def agent_profile_kwargs(
         "network_loopback_ports": network_ports(base_url),
         "network_unix_sockets": [approval_socket],
         "deny_ipc_escapes": True,
-        "deny_pty": driver != "antigravity",
     }

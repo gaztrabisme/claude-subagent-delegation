@@ -174,7 +174,6 @@ def run_verification(
                     network_loopback_any=True,
                     network_deny_ports=sorted(sandbox.live_egress_ports()),
                     deny_ipc_escapes=True,
-                    deny_pty=True,
                 )
             except (OSError, ValueError) as exc:
                 return VerificationResult(

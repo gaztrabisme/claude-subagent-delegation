@@ -2255,7 +2255,106 @@ def classify_verification(
     """
     if not command.strip():
         return Verdict(ESCALATE, "empty verification command", {"command": command})
+    remainder = command
+    while True:
+        m = _VERIF_ASSIGN_RE.match(remainder)
+        if not m:
+            break
+        name, value = m.group(1), m.group(2)
+        bad = _verification_assignment_problem(name, value, workspace)
+        if bad:
+            if "$(" in value or "`" in value:
+                bad = f"{bad}; {_SUBST_REFUSAL}"
+            return Verdict(ESCALATE, bad, {"command": command})
+        remainder = remainder[m.end():]
+    if "$(" in command or "`" in command:
+        return Verdict(ESCALATE, _SUBST_REFUSAL, {"command": command})
+    if remainder is not command or _VERIF_LEAD_ASSIGN_RE.match(remainder):
+        stripped = remainder.lstrip(" \t")
+        first = re.split(r"[ \t\n\r]", stripped, maxsplit=1)[0]
+        if (
+            not _VERIF_WORD_RE.fullmatch(first)
+            or first in _VERIF_DECL_WORDS
+            or _VERIF_LEAD_ASSIGN_RE.match(remainder)
+        ):
+            return Verdict(ESCALATE, _NO_COMMAND_REFUSAL, {"command": command})
+        return classify_bash(remainder, workspace, context=context)
     return classify_bash(command, workspace, context=context)
+
+
+_SUBST_REFUSAL = (
+    "command substitution ($(...) or backticks) is not allowed in verification "
+    "because the command runs server-side; put the check in a script file in "
+    "the workspace and run that script instead"
+)
+_VERIF_LEAD_ASSIGN_RE = re.compile(r"[ \t]*[A-Za-z_][A-Za-z0-9_]*=")
+_VERIF_ASSIGN_RE = re.compile(r"[ \t]*([A-Za-z_][A-Za-z0-9_]*)=([^ \t\n]*)(?:[ \t]+|$)")
+_VERIF_NAME_DENY = frozenset({
+    "PATH", "IFS", "ENV", "BASH_ENV", "SHELLOPTS", "BASHOPTS", "PS4", "PROMPT_COMMAND",
+    "CDPATH", "GLOBIGNORE", "HOME", "NODE_OPTIONS", "NODE_PATH", "PYTHONSTARTUP",
+    "PYTHONHOME", "PERL5OPT", "PERL5LIB", "RUBYOPT", "RUBYLIB", "JAVA_TOOL_OPTIONS",
+    "GOENV", "GOWORK", "GOPATH", "GOROOT", "RUSTC", "RUSTC_WORKSPACE_WRAPPER", "RUSTDOC",
+    "GNUMAKEFLAGS", "MAKESHELL", "CC", "CXX", "TOX_CONF", "TOX_OVERRIDE",
+    "OPENSSL_MODULES", "OPENSSL_ENGINES", "PYTHONPLATLIBDIR", "VIRTUAL_ENV", "MANPAGER",
+    "GCONV_PATH", "SHINIT", "ZDOTDIR", "PNPM_HOME", "BASH_XTRACEFD", "LOCPATH", "NLSPATH",
+    "MALLOC_CONF", "LESSOPEN", "LESSCLOSE", "SSH_AUTH_SOCK", "SSH_ASKPASS", "DISPLAY",
+    "_JAVA_OPTIONS", "GOFLAGS", "MAKEFLAGS", "MFLAGS", "RUSTC_WRAPPER", "RUSTFLAGS",
+    "PYTEST_ADDOPTS", "PYTEST_PLUGINS", "JDK_JAVA_OPTIONS", "PYTHONUSERBASE",
+    "PYTHONWARNINGS", "PYTHONPYCACHEPREFIX", "PYTHONBREAKPOINT", "RIPGREP_CONFIG_PATH",
+    "OPENSSL_CONF", "TMPDIR", "SHELL", "PAGER", "EDITOR", "VISUAL", "SSL_CERT_FILE",
+    "SSL_CERT_DIR", "REQUESTS_CA_BUNDLE", "CURL_CA_BUNDLE", "NODE_EXTRA_CA_CERTS",
+})
+_VERIF_NAME_DENY_PREFIX = (
+    "LD_", "DYLD_", "GIT_", "CARGO_", "GRADLE_", "UV_", "BASH_FUNC_", "XDG_",
+    "PIP_", "CONDA_", "JAVA_",
+)
+_VERIF_DECL_WORDS = frozenset({"export", "declare", "typeset", "readonly", "local", "unset"})
+_NO_COMMAND_REFUSAL = (
+    "a plain command word must follow the leading assignments in a verification command"
+)
+_VERIF_WORD_RE = re.compile(r"[A-Za-z0-9_./-]+")
+_VERIF_VALUE_RE = re.compile(r"[A-Za-z0-9_./:=+,@%-]*")
+
+
+def _verification_assignment_problem(name: str, value: str, workspace: Path) -> str | None:
+    """Why a leading NAME=value assignment is refused in a verification command."""
+    if (
+        name in _VERIF_NAME_DENY
+        or name.startswith(_VERIF_NAME_DENY_PREFIX)
+        or name.lower().startswith("npm_config_")
+        or re.match(r"GO[A-Z]", name)
+        or name.endswith(("_PROXY", "_proxy"))
+    ):
+        return (
+            f"verification assignment {name}= refused: {name} can change how the shell "
+            "or tools load code, find programs or reach the network "
+            "(rule: env-name deny list)"
+        )
+    if not _VERIF_VALUE_RE.fullmatch(value):
+        return (
+            f"verification assignment {name}= refused: its value may only contain "
+            "letters, digits and _ . / : = + , @ % - (rule: env-value allowlist)"
+        )
+    root = Path(os.path.realpath(workspace))
+    for seg in re.split(r"[:=,]", value):
+        if not seg:
+            continue
+        if "/" in seg:
+            seg = seg.lstrip("@+%")
+        if seg.startswith("-"):
+            return (
+                f"verification assignment {name}= refused: a value segment may not "
+                "start with - (rule: env-value option-like segment)"
+            )
+        try:
+            target = Path(os.path.realpath(seg if seg.startswith("/") else root / seg))
+            target.relative_to(root)
+        except (OSError, ValueError, RuntimeError):
+            return (
+                f"verification assignment {name}= refused: every path segment of the "
+                "value must resolve inside the workspace (rule: env-value workspace path)"
+            )
+    return None
 
 
 def _clip_command(text: str, limit: int = 60) -> str:

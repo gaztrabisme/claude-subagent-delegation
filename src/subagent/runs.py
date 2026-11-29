@@ -1730,6 +1730,10 @@ class Agent:
             )
             if isinstance(child_env, dict):
                 child_env["TMPDIR"] = str(agent_tmp)
+                if self.cfg.driver == "claude":
+                    # Claude Code 2.1.325 ignores TMPDIR for its Bash temp dir;
+                    # without this every worker Bash call fails with EPERM.
+                    child_env["CLAUDE_CODE_TMPDIR"] = str(agent_tmp)
             write_deny = [
                 str(APPROVAL_HOOK), str(self.workspace / ".git"),
                 *(str(root) for root in sorted(_git_metadata_roots(self.workspace))),

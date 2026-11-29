@@ -2270,11 +2270,10 @@ def classify_verification(
     if "$(" in command or "`" in command:
         return Verdict(ESCALATE, _SUBST_REFUSAL, {"command": command})
     if remainder is not command or _VERIF_LEAD_ASSIGN_RE.match(remainder):
-        first = remainder.split(None, 1)[0] if remainder.strip() else ""
+        stripped = remainder.lstrip(" \t")
+        first = re.split(r"[ \t\n\r]", stripped, maxsplit=1)[0]
         if (
-            not first
-            or remainder[:1] in "\n\r"
-            or first[0] in ";&|()<>{}!#"
+            not _VERIF_WORD_RE.fullmatch(first)
             or first in _VERIF_DECL_WORDS
             or _VERIF_LEAD_ASSIGN_RE.match(remainder)
         ):
@@ -2294,6 +2293,11 @@ _VERIF_NAME_DENY = frozenset({
     "PATH", "IFS", "ENV", "BASH_ENV", "SHELLOPTS", "BASHOPTS", "PS4", "PROMPT_COMMAND",
     "CDPATH", "GLOBIGNORE", "HOME", "NODE_OPTIONS", "NODE_PATH", "PYTHONSTARTUP",
     "PYTHONHOME", "PERL5OPT", "PERL5LIB", "RUBYOPT", "RUBYLIB", "JAVA_TOOL_OPTIONS",
+    "GOENV", "GOWORK", "GOPATH", "GOROOT", "RUSTC", "RUSTC_WORKSPACE_WRAPPER", "RUSTDOC",
+    "GNUMAKEFLAGS", "MAKESHELL", "CC", "CXX", "TOX_CONF", "TOX_OVERRIDE",
+    "OPENSSL_MODULES", "OPENSSL_ENGINES", "PYTHONPLATLIBDIR", "VIRTUAL_ENV", "MANPAGER",
+    "GCONV_PATH", "SHINIT", "ZDOTDIR", "PNPM_HOME", "BASH_XTRACEFD", "LOCPATH", "NLSPATH",
+    "MALLOC_CONF", "LESSOPEN", "LESSCLOSE", "SSH_AUTH_SOCK", "SSH_ASKPASS", "DISPLAY",
     "_JAVA_OPTIONS", "GOFLAGS", "MAKEFLAGS", "MFLAGS", "RUSTC_WRAPPER", "RUSTFLAGS",
     "PYTEST_ADDOPTS", "PYTEST_PLUGINS", "JDK_JAVA_OPTIONS", "PYTHONUSERBASE",
     "PYTHONWARNINGS", "PYTHONPYCACHEPREFIX", "PYTHONBREAKPOINT", "RIPGREP_CONFIG_PATH",
@@ -2302,9 +2306,13 @@ _VERIF_NAME_DENY = frozenset({
 })
 _VERIF_NAME_DENY_PREFIX = (
     "LD_", "DYLD_", "GIT_", "CARGO_", "GRADLE_", "UV_", "BASH_FUNC_", "XDG_",
+    "PIP_", "CONDA_", "JAVA_",
 )
 _VERIF_DECL_WORDS = frozenset({"export", "declare", "typeset", "readonly", "local", "unset"})
-_NO_COMMAND_REFUSAL = "a command must follow the leading assignments in a verification command"
+_NO_COMMAND_REFUSAL = (
+    "a plain command word must follow the leading assignments in a verification command"
+)
+_VERIF_WORD_RE = re.compile(r"[A-Za-z0-9_./-]+")
 _VERIF_VALUE_RE = re.compile(r"[A-Za-z0-9_./:=+,@%-]*")
 
 
@@ -2314,6 +2322,7 @@ def _verification_assignment_problem(name: str, value: str, workspace: Path) -> 
         name in _VERIF_NAME_DENY
         or name.startswith(_VERIF_NAME_DENY_PREFIX)
         or name.lower().startswith("npm_config_")
+        or re.match(r"GO[A-Z]", name)
         or name.endswith(("_PROXY", "_proxy"))
     ):
         return (
@@ -2330,6 +2339,8 @@ def _verification_assignment_problem(name: str, value: str, workspace: Path) -> 
     for seg in re.split(r"[:=,]", value):
         if not seg:
             continue
+        if "/" in seg:
+            seg = seg.lstrip("@+%")
         if seg.startswith("-"):
             return (
                 f"verification assignment {name}= refused: a value segment may not "

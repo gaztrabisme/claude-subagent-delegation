@@ -540,6 +540,31 @@ def _track_tools(run: Run, event: dict[str, Any]) -> None:
             run.tools_inflight.discard(str(block.get("tool_use_id")))
 
 
+def _live_note(run: Run, event: dict[str, Any]) -> None:
+    """Record one event's transcript lines live, marking it so _ingest skips them.
+
+    Same note text as _ingest ("system/init", "tool_use: <name>", "assistant:
+    <clipped text>"), so a working run shows activity while the child runs.
+    """
+    kind = event.get("type")
+    if kind == "system" and event.get("subtype") == "init":
+        run.note("system/init")
+        event["_noted"] = True
+        return
+    if kind != "assistant":
+        return
+    noted = False
+    for name, _args in _tool_uses(event):
+        run.note(f"tool_use: {name}")
+        noted = True
+    text = _assistant_text(event)
+    if text:
+        run.note(f"assistant: {_clip(text, 240)}")
+        noted = True
+    if noted:
+        event["_noted"] = True
+
+
 class _Meter:
     """Token and timing accounting for one attempt, fed every event as it arrives.
 
@@ -2428,6 +2453,9 @@ class Agent:
                         # and one per token would bloat the attempt's event list.
                         continue
                     collected.append(event)
+                    # Notes are recorded live, so a working run shows activity
+                    # while the child runs; _ingest skips them via the marker.
+                    _live_note(run, event)
                     # Trips are decided here, while the child still runs, so
                     # the kill below lands; deciding them after the stream
                     # ended could only relabel a run that had already finished.
@@ -2595,20 +2623,23 @@ class Agent:
             self.session_id = session
             self.session().session_id = session
         if kind == "system" and event.get("subtype") == "init":
-            run.note("system/init")
+            if not event.get("_noted"):
+                run.note("system/init")
             return
         if kind == "assistant":
             # Counting only. The loop and budget trips are decided by _Watch
             # while the stream is read; tool calls are not a step limit, since
             # [core].max_steps is Claude Code's --max-turns.
+            noted = event.get("_noted")
             for name, args in _tool_uses(event):
                 sig = _tool_signature(name, args)
                 run.signatures[sig] += 1
                 self.signatures[sig] += 1
                 run.usage.steps += 1
-                run.note(f"tool_use: {name}")
+                if not noted:
+                    run.note(f"tool_use: {name}")
             text = _assistant_text(event)
-            if text:
+            if text and not noted:
                 run.note(f"assistant: {_clip(text, 240)}")
             return
         if kind == "result":

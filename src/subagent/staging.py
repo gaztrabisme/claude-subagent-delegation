@@ -5,6 +5,7 @@ import hashlib
 import os
 import re
 import stat
+import unicodedata
 from collections.abc import Iterator, Mapping, Sequence
 from contextlib import suppress
 from dataclasses import dataclass, field
@@ -32,6 +33,9 @@ DEFAULT_EXCLUDES: tuple[str, ...] = (
 AGENT_INSTRUCTION_FILES: frozenset[str] = frozenset(
     {"CLAUDE.md", "AGENTS.md", "GEMINI.md", ".mcp.json"}
 )
+AGENT_INSTRUCTION_FOLDED: frozenset[str] = frozenset(
+    name.casefold() for name in AGENT_INSTRUCTION_FILES
+)
 REPORT_FILE_PATHS: frozenset[str] = frozenset(
     {".subagent/result.json", ".subagent/test_change_request.md"}
 )
@@ -39,9 +43,12 @@ REPORT_FILE_PATHS: frozenset[str] = frozenset(
 _SECRET_PATTERNS: tuple[re.Pattern[bytes], ...] = (
     re.compile(rb"AKIA[0-9A-Z]{16}"),
     re.compile(rb"-----BEGIN [A-Z ]*PRIVATE KEY-----"),
-    re.compile(rb"sk-[A-Za-z0-9]{20,}"),
-    re.compile(rb"ghp_[A-Za-z0-9]{36}"),
-    re.compile(rb"xox[bap]-"),
+    re.compile(rb"sk-[A-Za-z0-9_-]{20,}"),
+    re.compile(rb"gh[pousr]_[A-Za-z0-9]{20,}"),
+    re.compile(rb"github_pat_[A-Za-z0-9_]{20,}"),
+    re.compile(rb"AIza[0-9A-Za-z_-]{20,}"),
+    re.compile(rb"xox[baprs]-[A-Za-z0-9-]{10,}"),
+    re.compile(rb"npm_[A-Za-z0-9_-]{16,}"),
 )
 
 
@@ -103,19 +110,20 @@ class _Item:
     link: str | None = None
 
 
-def _excluded(rel: str, name: str, is_dir: bool, patterns: Sequence[str]) -> bool:
+def _excluded(rel: str, name: str, patterns: Sequence[str]) -> bool:
+    folded_rel = rel.casefold()
+    folded_name = name.casefold()
     for raw in patterns:
         pattern = raw.strip()
         if not pattern:
             continue
+        pattern = pattern.casefold()
         if pattern.endswith("/"):
-            if not is_dir:
-                continue
             pattern = pattern[:-1]
         if "/" in pattern:
-            if fnmatch.fnmatchcase(rel, pattern):
+            if fnmatch.fnmatchcase(folded_rel, pattern):
                 return True
-        elif fnmatch.fnmatchcase(name, pattern):
+        elif fnmatch.fnmatchcase(folded_name, pattern):
             return True
     return False
 
@@ -127,7 +135,7 @@ def _inside(root: str, target: str) -> bool:
         return False
 
 
-def _scan_file(path: str, rel: str) -> tuple[str, int]:
+def _scan_file(path: str, rel: str, max_bytes: int | None = None) -> tuple[str, int]:
     digest = hashlib.sha256()
     total = 0
     tail = b""
@@ -139,6 +147,8 @@ def _scan_file(path: str, rel: str) -> tuple[str, int]:
             if not chunk:
                 break
             total += len(chunk)
+            if max_bytes is not None and total > max_bytes:
+                raise QuotaExceeded(f"staging quota exceeded at {rel}")
             digest.update(chunk)
             probe = tail + chunk
             if any(pattern.search(probe) for pattern in _SECRET_PATTERNS):
@@ -149,10 +159,32 @@ def _scan_file(path: str, rel: str) -> tuple[str, int]:
     return digest.hexdigest(), total
 
 
+def _excluded_inodes(src: Path, patterns: Sequence[str]) -> set[tuple[int, int]]:
+    inodes: set[tuple[int, int]] = set()
+
+    def visit(directory: str, prefix: str) -> None:
+        with os.scandir(directory) as scanned:
+            ordered = sorted(scanned, key=lambda entry: entry.name)
+        for entry in ordered:
+            rel = f"{prefix}/{entry.name}" if prefix else entry.name
+            try:
+                info = entry.stat(follow_symlinks=False)
+            except OSError:
+                continue
+            if _excluded(rel, entry.name, patterns):
+                inodes.add((info.st_dev, info.st_ino))
+            if stat.S_ISDIR(info.st_mode):
+                visit(entry.path, rel)
+
+    visit(str(src), "")
+    return inodes
+
+
 def _collect(src: Path, patterns: Sequence[str], quota: int) -> list[_Item]:
     root = os.path.realpath(src)
     items: list[_Item] = []
     total = 0
+    excluded_inodes = _excluded_inodes(src, patterns)
 
     def visit(directory: str, prefix: str) -> None:
         nonlocal total
@@ -165,7 +197,9 @@ def _collect(src: Path, patterns: Sequence[str], quota: int) -> list[_Item]:
             except OSError as exc:
                 raise StagingError(f"cannot inspect {rel}") from exc
             is_dir = stat.S_ISDIR(info.st_mode)
-            if _excluded(rel, entry.name, is_dir, patterns):
+            if _excluded(rel, entry.name, patterns):
+                continue
+            if (info.st_dev, info.st_ino) in excluded_inodes:
                 continue
             if entry.is_symlink():
                 target = os.readlink(entry.path)
@@ -183,7 +217,10 @@ def _collect(src: Path, patterns: Sequence[str], quota: int) -> list[_Item]:
                 continue
             if not stat.S_ISREG(info.st_mode):
                 continue
-            digest, size = _scan_file(entry.path, rel)
+            remaining = quota - total
+            if info.st_size > remaining:
+                raise QuotaExceeded(f"staging quota exceeded at {rel}")
+            digest, size = _scan_file(entry.path, rel, remaining)
             total += size
             if total > quota:
                 raise QuotaExceeded(f"staging quota exceeded at {rel}")
@@ -268,6 +305,10 @@ def copy_in(
         for item in items
     }
     return Manifest(entries)
+
+
+def _casefolded_name(name: str) -> str:
+    return unicodedata.normalize("NFC", name).casefold()
 
 
 def _glob_match(path: str, pattern: str) -> bool:
@@ -480,10 +521,12 @@ def copy_out(
         if not _valid_rel(rel):
             report.refused[rel] = "path is absolute or contains '..'"
             continue
-        if rel == ".git" or rel.startswith(".git/"):
+        parts = rel.split("/")
+        folded_parts = [_casefolded_name(part) for part in parts]
+        if any(part == ".git" for part in folded_parts):
             report.refused[rel] = "changes under .git are always refused"
             continue
-        if rel == ".subagent" or rel.startswith(".subagent/"):
+        if any(part == ".subagent" for part in folded_parts):
             report.refused[rel] = "changes under .subagent are always refused"
             continue
         if item is not None and item.kind == "symlink":
@@ -492,7 +535,7 @@ def copy_out(
         if item is not None and item.size > max_file_bytes:
             report.refused[rel] = "file exceeds the size cap"
             continue
-        if Path(rel).name in AGENT_INSTRUCTION_FILES and not allow_agent_files:
+        if _casefolded_name(parts[-1]) in AGENT_INSTRUCTION_FOLDED and not allow_agent_files:
             report.refused[rel] = "agent instruction files are refused"
             continue
         if not any(_glob_match(rel, pattern) for pattern in allowed_write_paths):

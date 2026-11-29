@@ -2269,10 +2269,16 @@ def classify_verification(
         remainder = remainder[m.end():]
     if "$(" in command or "`" in command:
         return Verdict(ESCALATE, _SUBST_REFUSAL, {"command": command})
-    if remainder is not command:
-        if not remainder.strip():
-            return Verdict(ESCALATE, "verification has assignments but no command",
-                           {"command": command})
+    if remainder is not command or _VERIF_LEAD_ASSIGN_RE.match(remainder):
+        first = remainder.split(None, 1)[0] if remainder.strip() else ""
+        if (
+            not first
+            or remainder[:1] in "\n\r"
+            or first[0] in ";&|()<>{}!#"
+            or first in _VERIF_DECL_WORDS
+            or _VERIF_LEAD_ASSIGN_RE.match(remainder)
+        ):
+            return Verdict(ESCALATE, _NO_COMMAND_REFUSAL, {"command": command})
         return classify_bash(remainder, workspace, context=context)
     return classify_bash(command, workspace, context=context)
 
@@ -2282,13 +2288,23 @@ _SUBST_REFUSAL = (
     "because the command runs server-side; put the check in a script file in "
     "the workspace and run that script instead"
 )
+_VERIF_LEAD_ASSIGN_RE = re.compile(r"[ \t]*[A-Za-z_][A-Za-z0-9_]*=")
 _VERIF_ASSIGN_RE = re.compile(r"[ \t]*([A-Za-z_][A-Za-z0-9_]*)=([^ \t\n]*)(?:[ \t]+|$)")
 _VERIF_NAME_DENY = frozenset({
     "PATH", "IFS", "ENV", "BASH_ENV", "SHELLOPTS", "BASHOPTS", "PS4", "PROMPT_COMMAND",
     "CDPATH", "GLOBIGNORE", "HOME", "NODE_OPTIONS", "NODE_PATH", "PYTHONSTARTUP",
     "PYTHONHOME", "PERL5OPT", "PERL5LIB", "RUBYOPT", "RUBYLIB", "JAVA_TOOL_OPTIONS",
-    "_JAVA_OPTIONS",
+    "_JAVA_OPTIONS", "GOFLAGS", "MAKEFLAGS", "MFLAGS", "RUSTC_WRAPPER", "RUSTFLAGS",
+    "PYTEST_ADDOPTS", "PYTEST_PLUGINS", "JDK_JAVA_OPTIONS", "PYTHONUSERBASE",
+    "PYTHONWARNINGS", "PYTHONPYCACHEPREFIX", "PYTHONBREAKPOINT", "RIPGREP_CONFIG_PATH",
+    "OPENSSL_CONF", "TMPDIR", "SHELL", "PAGER", "EDITOR", "VISUAL", "SSL_CERT_FILE",
+    "SSL_CERT_DIR", "REQUESTS_CA_BUNDLE", "CURL_CA_BUNDLE", "NODE_EXTRA_CA_CERTS",
 })
+_VERIF_NAME_DENY_PREFIX = (
+    "LD_", "DYLD_", "GIT_", "CARGO_", "GRADLE_", "UV_", "BASH_FUNC_", "XDG_",
+)
+_VERIF_DECL_WORDS = frozenset({"export", "declare", "typeset", "readonly", "local", "unset"})
+_NO_COMMAND_REFUSAL = "a command must follow the leading assignments in a verification command"
 _VERIF_VALUE_RE = re.compile(r"[A-Za-z0-9_./:=+,@%-]*")
 
 
@@ -2296,7 +2312,8 @@ def _verification_assignment_problem(name: str, value: str, workspace: Path) -> 
     """Why a leading NAME=value assignment is refused in a verification command."""
     if (
         name in _VERIF_NAME_DENY
-        or name.startswith(("LD_", "DYLD_", "GIT_"))
+        or name.startswith(_VERIF_NAME_DENY_PREFIX)
+        or name.lower().startswith("npm_config_")
         or name.endswith(("_PROXY", "_proxy"))
     ):
         return (
@@ -2309,16 +2326,22 @@ def _verification_assignment_problem(name: str, value: str, workspace: Path) -> 
             f"verification assignment {name}= refused: its value may only contain "
             "letters, digits and _ . / : = + , @ % - (rule: env-value allowlist)"
         )
-    if "/" in value:
-        root = Path(workspace).resolve()
+    root = Path(os.path.realpath(workspace))
+    for seg in re.split(r"[:=,]", value):
+        if not seg:
+            continue
+        if seg.startswith("-"):
+            return (
+                f"verification assignment {name}= refused: a value segment may not "
+                "start with - (rule: env-value option-like segment)"
+            )
         try:
-            target = Path(value) if value.startswith("/") else root / value
-            target = Path(os.path.normpath(target.resolve()))
+            target = Path(os.path.realpath(seg if seg.startswith("/") else root / seg))
             target.relative_to(root)
         except (OSError, ValueError, RuntimeError):
             return (
-                f"verification assignment {name}= refused: a value containing / must "
-                "resolve inside the workspace (rule: env-value workspace path)"
+                f"verification assignment {name}= refused: every path segment of the "
+                "value must resolve inside the workspace (rule: env-value workspace path)"
             )
     return None
 

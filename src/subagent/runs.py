@@ -249,6 +249,14 @@ class Usage:
     native: dict[str, Any] | None = None
 
     @property
+    def input_tokens(self) -> int:
+        return self.input
+
+    @property
+    def output_tokens(self) -> int:
+        return self.output
+
+    @property
     def total(self) -> int:
         if self.native is not None:
             return self.native.get("total", 0)
@@ -357,6 +365,11 @@ def _hit_max_turns(event: dict[str, Any]) -> bool:
     return event.get("type") == "result" and (
         event.get("subtype") == "error_max_turns" or event.get("terminal_reason") == "max_turns"
     )
+
+
+_STREAM_CUT_MARKERS = (
+    "unexpected eof", "stream reading error", "network issue connecting to the server",
+)
 
 
 class _Watch:
@@ -2393,6 +2406,9 @@ class Agent:
         final and never retried.
         """
         attempt = 0
+        cuts = 0
+        original_prompt = prompt
+        started_resumed = resume is not None
         while True:
             if self._closing:
                 return []
@@ -2505,6 +2521,43 @@ class Agent:
                 and attempt < self.settings.rate_limit_retries
             )
             if not retryable:
+                tdict = terminal or {}
+                text = str(tdict.get("error") or tdict.get("result") or "").lower()
+                cut = (
+                    self.driver.name == "antigravity"
+                    and isinstance(terminal, dict)
+                    and terminal.get("is_error", True)
+                    and terminal.get("error_kind") != "sandbox_bypass"
+                    and any(m in text for m in _STREAM_CUT_MARKERS)
+                    and not succeeded
+                    and run.trip is None
+                    and not self._closing
+                    and cuts < self.settings.stream_cut_retries
+                )
+                if cut:
+                    session = next(
+                        (
+                            e.get("session_id")
+                            for e in reversed(collected)
+                            if isinstance(e.get("session_id"), str) and e.get("session_id")
+                        ),
+                        None,
+                    )
+                    cuts += 1
+                    attempt += 1
+                    run.note(f"stream cut: resuming (attempt {cuts})")
+                    if not self._backoff_sleep(run, self.settings.stream_cut_backoff):
+                        return collected
+                    resume = session or resume
+                    if session and started_resumed:
+                        # A follow-up's text is its own task: keep it.
+                        prompt = (
+                            "Your previous attempt was cut off by a network error; "
+                            f"continue where you stopped. Task: {original_prompt}"
+                        )
+                    elif session:
+                        prompt = "Continue where you stopped."
+                    continue
                 # Exhausted retries (or a non-retryable exit): hand the
                 # honest terminal event to _ingest, which fails the run.
                 return collected

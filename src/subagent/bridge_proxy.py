@@ -28,6 +28,32 @@ _STAT_KEYS = (
 
 _TRAVERSAL_TOKENS = ("..", "%2e", "%2f", "%5c", "\\", "//")
 _HOST_SKIP = {"content-length", "connection", "transfer-encoding", "keep-alive"}
+_MAX_USAGE_TOKENS = 10**9
+
+
+def _usage_tokens(usage: Any) -> int | None:
+    if not isinstance(usage, dict):
+        return None
+    total = usage.get("total_tokens")
+    if (
+        isinstance(total, int)
+        and not isinstance(total, bool)
+        and 0 <= total <= _MAX_USAGE_TOKENS
+    ):
+        return total
+    inp = usage.get("input_tokens", usage.get("prompt_tokens", 0))
+    out = usage.get("output_tokens", usage.get("completion_tokens", 0))
+    if (
+        isinstance(inp, int)
+        and not isinstance(inp, bool)
+        and isinstance(out, int)
+        and not isinstance(out, bool)
+        and inp >= 0
+        and out >= 0
+        and inp + out <= _MAX_USAGE_TOKENS
+    ):
+        return inp + out
+    return None
 
 
 def _default_resolver(hostname: str) -> list[str]:
@@ -235,9 +261,13 @@ class _BridgeHandler(http.server.BaseHTTPRequestHandler):
             return
 
         with proxy._lock:
-            forwarded = proxy._counts["requests_forwarded"]
-            tokens = proxy._counts["tokens_used"]
-        if forwarded >= proxy.max_requests or tokens >= proxy.max_tokens:
+            over_cap = (
+                proxy._counts["requests_forwarded"] >= proxy.max_requests
+                or proxy._counts["tokens_used"] >= proxy.max_tokens
+            )
+            if not over_cap:
+                proxy._counts["requests_forwarded"] += 1
+        if over_cap:
             proxy._bump("requests_rate_limited")
             self.send_error(429)
             return
@@ -341,7 +371,6 @@ class _BridgeHandler(http.server.BaseHTTPRequestHandler):
             status = response.status
             streaming = self._is_sse(response)
             if streaming:
-                proxy._bump("requests_forwarded")
                 with proxy._lock:
                     proxy._counts["request_bytes"] += len(body)
                 self._stream_sse(proxy, response, resp_headers, status)
@@ -350,7 +379,6 @@ class _BridgeHandler(http.server.BaseHTTPRequestHandler):
         finally:
             conn.close()
 
-        proxy._bump("requests_forwarded")
         with proxy._lock:
             proxy._counts["request_bytes"] += len(body)
 
@@ -406,6 +434,7 @@ class _BridgeHandler(http.server.BaseHTTPRequestHandler):
             line = response.readline()
             if not line:
                 break
+            self._account_sse_usage(proxy, line)
             redacted = self._redact_bytes(line, proxy)
             budget = proxy.max_response_bytes - sent
             if budget <= 0:
@@ -433,6 +462,28 @@ class _BridgeHandler(http.server.BaseHTTPRequestHandler):
         with proxy._lock:
             proxy._counts["response_bytes"] += amount
 
+    def _account_sse_usage(self, proxy: BridgeProxy, raw_line: bytes) -> None:
+        text = raw_line.decode("utf-8", "ignore").strip()
+        if not text.lower().startswith("data:"):
+            return
+        text = text[len("data:"):].strip()
+        try:
+            payload = json.loads(text)
+        except ValueError:
+            return
+        if not isinstance(payload, dict):
+            return
+        usage = payload.get("usage")
+        if usage is None:
+            message = payload.get("message")
+            if isinstance(message, dict):
+                usage = message.get("usage")
+        tokens = _usage_tokens(usage)
+        if not tokens:
+            return
+        with proxy._lock:
+            proxy._counts["tokens_used"] += tokens
+
     def _apply_usage(self, proxy: BridgeProxy, raw_body: bytes) -> None:
         try:
             payload = json.loads(raw_body)
@@ -440,24 +491,9 @@ class _BridgeHandler(http.server.BaseHTTPRequestHandler):
             return
         if not isinstance(payload, dict):
             return
-        usage = payload.get("usage")
-        if not isinstance(usage, dict):
+        tokens = _usage_tokens(payload.get("usage"))
+        if not tokens:
             return
-        total = usage.get("total_tokens")
-        if isinstance(total, int) and not isinstance(total, bool):
-            tokens = total
-        else:
-            inp = usage.get("input_tokens", 0)
-            out = usage.get("output_tokens", 0)
-            if (
-                isinstance(inp, int)
-                and not isinstance(inp, bool)
-                and isinstance(out, int)
-                and not isinstance(out, bool)
-            ):
-                tokens = inp + out
-            else:
-                return
         with proxy._lock:
             proxy._counts["tokens_used"] += tokens
 

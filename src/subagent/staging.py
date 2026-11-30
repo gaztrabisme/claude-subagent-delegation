@@ -360,24 +360,6 @@ def _hash_file(path: str) -> tuple[str, int]:
     return digest.hexdigest(), total
 
 
-def _read_report(path: str, cap: int) -> bytes | None:
-    fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
-    chunks: list[bytes] = []
-    total = 0
-    try:
-        while True:
-            chunk = os.read(fd, 1 << 20)
-            if not chunk:
-                break
-            total += len(chunk)
-            if total > cap:
-                return None
-            chunks.append(chunk)
-    finally:
-        os.close(fd)
-    return b"".join(chunks)
-
-
 def _scan_staged(staged: Path) -> dict[str, _Item]:
     found: dict[str, _Item] = {}
 
@@ -432,31 +414,40 @@ def _open_parent(root_fd: int, parts: Sequence[str], create: bool) -> int:
 
 def _apply_write(root_fd: int, item: _Item, parts: Sequence[str], create: bool) -> None:
     parent_fd = _open_parent(root_fd, parts, create=True)
+    temp_fd = -1
+    temp_name = ""
     try:
+        temp_name = f".{parts[-1]}.{os.getpid()}.{os.urandom(8).hex()}.tmp"
         source_fd = os.open(item.source, os.O_RDONLY | _NOFOLLOW)
         try:
-            if create:
-                flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | _NOFOLLOW
-            else:
-                flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | _NOFOLLOW
-            dest_fd = os.open(
-                parts[-1], flags, stat.S_IMODE(item.mode), dir_fd=parent_fd
-            )
             try:
+                temp_fd = os.open(
+                    temp_name,
+                    os.O_WRONLY | os.O_CREAT | os.O_EXCL | _NOFOLLOW,
+                    stat.S_IMODE(item.mode) & 0o777,
+                    dir_fd=parent_fd,
+                )
                 while True:
                     chunk = os.read(source_fd, 1 << 20)
                     if not chunk:
                         break
-                    _write_all(dest_fd, chunk)
-                os.fchmod(dest_fd, stat.S_IMODE(item.mode))
+                    _write_all(temp_fd, chunk)
+                os.fchmod(temp_fd, stat.S_IMODE(item.mode) & 0o777)
+                os.close(temp_fd)
+                temp_fd = -1
+                os.replace(
+                    temp_name,
+                    parts[-1],
+                    src_dir_fd=parent_fd,
+                    dst_dir_fd=parent_fd,
+                )
             except BaseException:
-                os.close(dest_fd)
-                if create:
+                if temp_fd >= 0:
                     with suppress(OSError):
-                        os.unlink(parts[-1], dir_fd=parent_fd)
+                        os.close(temp_fd)
+                with suppress(OSError):
+                    os.unlink(temp_name, dir_fd=parent_fd)
                 raise
-            else:
-                os.close(dest_fd)
         finally:
             os.close(source_fd)
     finally:

@@ -488,21 +488,54 @@ def copy_out(
     known = baseline.entries
 
     for rel in sorted(REPORT_FILE_PATHS):
-        item = current.get(rel)
-        if item is None:
+        raw = staged / rel
+        try:
+            info = os.lstat(raw)
+        except OSError:
             continue
-        if item.kind != "file":
-            report.refused[rel] = "report path is not a regular file"
-        elif item.size > REPORT_FILE_CAP_BYTES:
-            report.refused[rel] = "report file exceeds its size cap"
+        refused: str | None = None
+        if not (
+            stat.S_ISREG(info.st_mode)
+            and info.st_nlink == 1
+            and info.st_size <= REPORT_FILE_CAP_BYTES
+        ):
+            refused = "report path is not a regular file"
         else:
-            data = _read_report(item.source, REPORT_FILE_CAP_BYTES)
-            if data is None:
-                report.refused[rel] = "report file exceeds its size cap"
-            elif rel == ".subagent/result.json":
-                report.result_json = data
+            try:
+                fd = os.open(raw, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+            except OSError:
+                refused = "report path is not readable"
             else:
-                report.test_change_request = data
+                try:
+                    data: bytes | None = None
+                    if not stat.S_ISREG(os.fstat(fd).st_mode):
+                        refused = "report path is not a regular file"
+                    else:
+                        chunks: list[bytes] = []
+                        total = 0
+                        over_cap = False
+                        while True:
+                            chunk = os.read(fd, 1 << 20)
+                            if not chunk:
+                                break
+                            total += len(chunk)
+                            if total > REPORT_FILE_CAP_BYTES:
+                                over_cap = True
+                                break
+                            chunks.append(chunk)
+                        if over_cap:
+                            refused = "report file exceeds its size cap"
+                        else:
+                            data = b"".join(chunks)
+                    if data is not None:
+                        if rel == ".subagent/result.json":
+                            report.result_json = data
+                        else:
+                            report.test_change_request = data
+                finally:
+                    os.close(fd)
+        if refused:
+            report.refused[rel] = refused
 
     changes: set[str] = set()
     for rel, base in known.items():

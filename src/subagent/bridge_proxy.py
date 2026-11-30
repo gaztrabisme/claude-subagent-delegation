@@ -133,7 +133,7 @@ class BridgeProxy:
                         f"route {route.name!r}: could not resolve {host!r}"
                     ) from None
                 ip = ipaddress.ip_address(resolved[0])
-            if not ip.is_global and not route.local:
+            if (not ip.is_global or ip.is_multicast) and not route.local:
                 raise ValueError(f"route {route.name!r}: non-global upstream {ip}")
             port = parts.port
             if port is None:
@@ -339,6 +339,13 @@ class _BridgeHandler(http.server.BaseHTTPRequestHandler):
             response = conn.getresponse()
             resp_headers = list(response.headers.items())
             status = response.status
+            streaming = self._is_sse(response)
+            if streaming:
+                proxy._bump("requests_forwarded")
+                with proxy._lock:
+                    proxy._counts["request_bytes"] += len(body)
+                self._stream_sse(proxy, response, resp_headers, status)
+                return
             resp_body_raw = response.read()
         finally:
             conn.close()
@@ -372,6 +379,59 @@ class _BridgeHandler(http.server.BaseHTTPRequestHandler):
         self.end_headers()
         if self.command.upper() != "HEAD":
             self.wfile.write(resp_body)
+
+    def _is_sse(self, response: http.client.HTTPResponse) -> bool:
+        content_type = response.headers.get("Content-Type", "") or ""
+        return content_type.strip().lower().startswith("text/event-stream")
+
+    def _stream_sse(
+        self,
+        proxy: BridgeProxy,
+        response: http.client.HTTPResponse,
+        resp_headers: list[tuple[str, str]],
+        status: int,
+    ) -> None:
+        headers_out = [
+            (self._redact_text(name, proxy), self._redact_text(value, proxy))
+            for name, value in resp_headers
+            if name.lower() not in _HOST_SKIP
+        ]
+        self.send_response(status)
+        for name, value in headers_out:
+            self.send_header(name, value)
+        self.end_headers()
+
+        sent = 0
+        while True:
+            line = response.readline()
+            if not line:
+                break
+            redacted = self._redact_bytes(line, proxy)
+            budget = proxy.max_response_bytes - sent
+            if budget <= 0:
+                proxy._bump("responses_cut")
+                self.close_connection = True
+                self._count_streamed_bytes(proxy, sent)
+                return
+            if len(redacted) > budget:
+                self.wfile.write(redacted[:budget])
+                self.wfile.flush()
+                sent += budget
+                proxy._bump("responses_cut")
+                self.close_connection = True
+                self._count_streamed_bytes(proxy, sent)
+                return
+            self.wfile.write(redacted)
+            self.wfile.flush()
+            sent += len(redacted)
+        # Stream completed; count whatever was forwarded.
+        self._count_streamed_bytes(proxy, sent)
+
+    def _count_streamed_bytes(self, proxy: BridgeProxy, amount: int) -> None:
+        if amount <= 0:
+            return
+        with proxy._lock:
+            proxy._counts["response_bytes"] += amount
 
     def _apply_usage(self, proxy: BridgeProxy, raw_body: bytes) -> None:
         try:

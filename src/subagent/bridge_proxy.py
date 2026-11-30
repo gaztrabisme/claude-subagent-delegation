@@ -6,13 +6,14 @@ import http.client
 import http.server
 import ipaddress
 import json
+import posixpath
 import re
 import socket
 import threading
 from collections.abc import Callable, Collection, Sequence
 from dataclasses import dataclass
 from typing import Any
-from urllib.parse import parse_qsl, urlsplit
+from urllib.parse import parse_qsl, unquote, urlsplit
 
 _STAT_KEYS = (
     "requests_total",
@@ -95,6 +96,43 @@ class _BridgeHTTPServer(http.server.ThreadingHTTPServer):
     request_queue_size = 128
     daemon_threads = True
 
+    def process_request(self, request: Any, client_address: Any) -> None:
+        proxy: BridgeProxy = self.proxy  # type: ignore[attr-defined]
+        sem = proxy._conn_sem
+        if sem is not None and not sem.acquire(blocking=False):
+            try:
+                request.settimeout(0.5)
+                request.sendall(
+                    b"HTTP/1.1 503 Service Unavailable\r\n"
+                    b"Content-Length: 0\r\n"
+                    b"Connection: close\r\n\r\n"
+                )
+            except OSError:
+                pass
+            finally:
+                self.shutdown_request(request)
+            return
+        try:
+            super().process_request(request, client_address)
+        except Exception:
+            if sem is not None:
+                sem.release()
+            raise
+
+    def process_request_thread(self, request: Any, client_address: Any) -> None:
+        proxy: BridgeProxy = self.proxy  # type: ignore[attr-defined]
+        try:
+            if proxy.client_timeout is not None:
+                request.settimeout(proxy.client_timeout)
+            self.finish_request(request, client_address)
+        except Exception:
+            self.handle_error(request, client_address)
+        finally:
+            sem = proxy._conn_sem
+            if sem is not None:
+                sem.release()
+            self.shutdown_request(request)
+
 
 class BridgeProxy:
     """Host-side reverse proxy bound to a slot bridge."""
@@ -113,6 +151,8 @@ class BridgeProxy:
         max_tokens: int,
         resolver: Callable[[str], Sequence[str]] | None = None,
         upstream_opener: Callable[..., Any] | None = None,
+        client_timeout: float | None = 30.0,
+        max_connections: int | None = 64,
     ) -> None:
         self.routes = list(routes)
         self.bind_host = bind_host
@@ -125,6 +165,13 @@ class BridgeProxy:
         self.max_tokens = max_tokens
         self.resolver = resolver
         self.upstream_opener = upstream_opener
+        self.client_timeout = client_timeout
+        self.max_connections = max_connections
+        self._conn_sem = (
+            threading.BoundedSemaphore(max_connections)
+            if max_connections is not None
+            else None
+        )
         self._counts = dict.fromkeys(_STAT_KEYS, 0)
         self._lock = threading.Lock()
         self._resolver = resolver or _default_resolver
@@ -241,8 +288,21 @@ class _BridgeHandler(http.server.BaseHTTPRequestHandler):
         if any(t in raw_path.lower() for t in _TRAVERSAL_TOKENS):
             self._deny(proxy, 403)
             return
+        decoded_path = unquote(raw_path)
+        if (
+            "%" in decoded_path
+            or "\\" in decoded_path
+            or "//" in decoded_path
+            or "\x00" in decoded_path
+            or posixpath.normpath(decoded_path) != decoded_path
+        ):
+            self._deny(proxy, 403)
+            return
+        if ";" in parts.query:
+            self._deny(proxy, 403)
+            return
 
-        segments = raw_path.split("/", 2)
+        segments = decoded_path.split("/", 2)
         if len(segments) < 2 or not segments[1]:
             self._deny(proxy, 404)
             return
@@ -372,7 +432,8 @@ class _BridgeHandler(http.server.BaseHTTPRequestHandler):
         host = proxy._pinned_host[route.name]
         port = proxy._pinned_port[route.name]
         parts = urlsplit(route.upstream_base)
-        path = rel_path + ("?" + query if query else "")
+        base_prefix = parts.path.rstrip("/")
+        path = base_prefix + rel_path + ("?" + query if query else "")
 
         conn: Any = None
         headers_sent = False
@@ -407,7 +468,17 @@ class _BridgeHandler(http.server.BaseHTTPRequestHandler):
                 headers_sent = True
                 self._stream_sse(proxy, response, resp_headers, status)
                 return
-            resp_body_raw = response.read()
+            chunks = bytearray()
+            limit = proxy.max_response_bytes
+            while True:
+                remaining = limit - len(chunks) + 1
+                chunk = response.read(min(_READ_CHUNK_BYTES, remaining))
+                if not chunk:
+                    break
+                chunks.extend(chunk)
+                if len(chunks) > limit:
+                    break
+            resp_body_raw = bytes(chunks)
         except Exception:
             if not headers_sent:
                 try:
@@ -492,12 +563,17 @@ class _BridgeHandler(http.server.BaseHTTPRequestHandler):
         buf = b""
         sent = 0
         while True:
-            line = response.readline()
+            remaining = proxy.max_response_bytes - sent + 1
+            read_limit = min(_READ_CHUNK_BYTES, max(1, remaining))
+            line = response.readline(read_limit)
             if not line:
                 break
             self._account_sse_usage(proxy, line)
+            is_event_end = line in (b"\n", b"\r\n") and (
+                not buf or buf.endswith(b"\n")
+            )
             buf = self._redact_bytes(buf + line, proxy)
-            split_at = self._carry_split(buf, carry_len)
+            split_at = len(buf) if is_event_end else self._carry_split(buf, carry_len)
             to_write, buf = buf[:split_at], buf[split_at:]
             if to_write:
                 budget = proxy.max_response_bytes - sent

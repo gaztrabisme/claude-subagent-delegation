@@ -455,6 +455,12 @@ def _apply_write(root_fd: int, item: _Item, parts: Sequence[str], create: bool) 
     temp_fd = -1
     temp_name = ""
     try:
+        try:
+            dst_info = os.stat(parts[-1], dir_fd=parent_fd, follow_symlinks=False)
+        except FileNotFoundError:
+            dst_info = None
+        if dst_info is not None and stat.S_ISLNK(dst_info.st_mode):
+            raise OSError("dst entry is a symlink")
         temp_name = f".{parts[-1]}.{os.getpid()}.{os.urandom(8).hex()}.tmp"
         source_fd = os.open(item.source, os.O_RDONLY | _NOFOLLOW)
         try:
@@ -495,6 +501,12 @@ def _apply_write(root_fd: int, item: _Item, parts: Sequence[str], create: bool) 
 def _apply_delete(root_fd: int, parts: Sequence[str]) -> bool:
     parent_fd = _open_parent(root_fd, parts, create=False)
     try:
+        try:
+            dst_info = os.stat(parts[-1], dir_fd=parent_fd, follow_symlinks=False)
+        except FileNotFoundError:
+            return False
+        if stat.S_ISLNK(dst_info.st_mode):
+            raise OSError("dst entry is a symlink")
         os.unlink(parts[-1], dir_fd=parent_fd)
         return True
     except FileNotFoundError:
@@ -597,6 +609,10 @@ def copy_out(
     changes: set[str] = set()
     for rel, base in known.items():
         if rel in REPORT_FILE_PATHS:
+            continue
+        if any(
+            rel == r or rel.startswith(r + "/") for r in scan_refused
+        ):
             continue
         item = current.get(rel)
         if item is None or item.kind != base.kind or item.sha256 != base.sha256:

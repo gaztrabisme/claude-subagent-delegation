@@ -5,6 +5,7 @@ import hmac
 import http.client
 import http.server
 import ipaddress
+import json
 import re
 import socket
 import threading
@@ -187,52 +188,71 @@ class _BridgeHandler(http.server.BaseHTTPRequestHandler):
     def _handle(self) -> None:
         proxy = self.server.proxy
         proxy._bump("requests_total")
-        body = self._read_body()
 
         token = self.headers.get("X-Slot-Token")
         if token is None or not hmac.compare_digest(
             str(token).encode(), proxy.slot_token.encode()
         ):
-            proxy._bump("requests_denied")
-            self.send_error(403)
+            self._deny(proxy, 403)
             return
 
         if not _source_allowed(proxy, self.client_address[0]):
-            proxy._bump("requests_denied")
-            self.send_error(403)
+            self._deny(proxy, 403)
             return
 
         if self.command.upper() == "CONNECT":
-            proxy._bump("requests_denied")
-            self.send_error(403)
+            self._deny(proxy, 403)
             return
 
         parts = urlsplit(self.path)
         raw_path = parts.path
         if any(t in raw_path.lower() for t in _TRAVERSAL_TOKENS):
-            proxy._bump("requests_denied")
-            self.send_error(403)
+            self._deny(proxy, 403)
             return
 
         segments = raw_path.split("/", 2)
         if len(segments) < 2 or not segments[1]:
-            proxy._bump("requests_denied")
-            self.send_error(404)
+            self._deny(proxy, 404)
             return
         route = proxy._route_by_name.get(segments[1])
         if route is None:
-            proxy._bump("requests_denied")
-            self.send_error(404)
+            self._deny(proxy, 404)
             return
 
         rel_path = "/" + segments[2] if len(segments) == 3 else "/"
         query_keys = {key for key, _ in parse_qsl(parts.query, keep_blank_values=True)}
         if not self._allowed(route, self.command, rel_path, query_keys):
-            proxy._bump("requests_denied")
-            self.send_error(403)
+            self._deny(proxy, 403)
+            return
+
+        length = self._content_length()
+        if length > proxy.max_request_bytes:
+            self._oversized(proxy)
+            return
+        body = self.rfile.read(length) if length > 0 else b""
+        if len(body) > proxy.max_request_bytes:
+            self._oversized(proxy)
+            return
+
+        with proxy._lock:
+            forwarded = proxy._counts["requests_forwarded"]
+            tokens = proxy._counts["tokens_used"]
+        if forwarded >= proxy.max_requests or tokens >= proxy.max_tokens:
+            proxy._bump("requests_rate_limited")
+            self.send_error(429)
             return
 
         self._forward(proxy, route, rel_path, parts.query, body)
+
+    def _deny(self, proxy: BridgeProxy, status: int) -> None:
+        proxy._bump("requests_denied")
+        self.close_connection = True
+        self.send_error(status)
+
+    def _oversized(self, proxy: BridgeProxy) -> None:
+        proxy._bump("requests_oversized")
+        self.close_connection = True
+        self.send_error(413)
 
     def _allowed(
         self,
@@ -253,12 +273,11 @@ class _BridgeHandler(http.server.BaseHTTPRequestHandler):
                 return True
         return False
 
-    def _read_body(self) -> bytes:
+    def _content_length(self) -> int:
         try:
-            length = int(self.headers.get("Content-Length") or 0)
+            return max(0, int(self.headers.get("Content-Length") or 0))
         except ValueError:
-            return b""
-        return self.rfile.read(length) if length > 0 else b""
+            return 0
 
     def _filtered_request_headers(self, route: Route, authority: str) -> dict[str, str]:
         inject = route.inject_headers
@@ -319,23 +338,32 @@ class _BridgeHandler(http.server.BaseHTTPRequestHandler):
             conn.request(self.command, path, body=body, headers=headers)
             response = conn.getresponse()
             resp_headers = list(response.headers.items())
-            resp_body = self._redact_bytes(response.read(), proxy)
             status = response.status
-            headers_out = [
-                (
-                    self._redact_text(name, proxy),
-                    self._redact_text(value, proxy),
-                )
-                for name, value in resp_headers
-                if name.lower() not in _HOST_SKIP
-            ]
+            resp_body_raw = response.read()
         finally:
             conn.close()
 
         proxy._bump("requests_forwarded")
         with proxy._lock:
             proxy._counts["request_bytes"] += len(body)
+
+        if len(resp_body_raw) > proxy.max_response_bytes:
+            proxy._bump("responses_cut")
+            self.send_error(502)
+            return
+
+        resp_body = self._redact_bytes(resp_body_raw, proxy)
+        self._apply_usage(proxy, resp_body_raw)
+        with proxy._lock:
             proxy._counts["response_bytes"] += len(resp_body)
+        headers_out = [
+            (
+                self._redact_text(name, proxy),
+                self._redact_text(value, proxy),
+            )
+            for name, value in resp_headers
+            if name.lower() not in _HOST_SKIP
+        ]
 
         self.send_response(status)
         for name, value in headers_out:
@@ -344,6 +372,34 @@ class _BridgeHandler(http.server.BaseHTTPRequestHandler):
         self.end_headers()
         if self.command.upper() != "HEAD":
             self.wfile.write(resp_body)
+
+    def _apply_usage(self, proxy: BridgeProxy, raw_body: bytes) -> None:
+        try:
+            payload = json.loads(raw_body)
+        except ValueError:
+            return
+        if not isinstance(payload, dict):
+            return
+        usage = payload.get("usage")
+        if not isinstance(usage, dict):
+            return
+        total = usage.get("total_tokens")
+        if isinstance(total, int) and not isinstance(total, bool):
+            tokens = total
+        else:
+            inp = usage.get("input_tokens", 0)
+            out = usage.get("output_tokens", 0)
+            if (
+                isinstance(inp, int)
+                and not isinstance(inp, bool)
+                and isinstance(out, int)
+                and not isinstance(out, bool)
+            ):
+                tokens = inp + out
+            else:
+                return
+        with proxy._lock:
+            proxy._counts["tokens_used"] += tokens
 
     def _secret_values(self, proxy: BridgeProxy) -> list[str]:
         values: list[str] = []

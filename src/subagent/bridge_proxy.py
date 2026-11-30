@@ -1,0 +1,310 @@
+"""Host-side HTTP reverse proxy for containerised workers (P1b BridgeProxy)."""
+from __future__ import annotations
+
+import hmac
+import http.client
+import http.server
+import ipaddress
+import re
+import socket
+import threading
+from collections.abc import Callable, Collection, Sequence
+from dataclasses import dataclass
+from typing import Any
+from urllib.parse import parse_qsl, urlsplit
+
+_STAT_KEYS = (
+    "requests_total",
+    "requests_forwarded",
+    "requests_denied",
+    "requests_rate_limited",
+    "requests_oversized",
+    "responses_cut",
+    "request_bytes",
+    "response_bytes",
+    "tokens_used",
+)
+
+_TRAVERSAL_TOKENS = ("..", "%2e", "%2f", "%5c", "\\", "//")
+_HOST_SKIP = {"content-length", "connection", "transfer-encoding", "keep-alive"}
+
+
+def _default_resolver(hostname: str) -> list[str]:
+    return [info[4][0] for info in socket.getaddrinfo(hostname, None)]
+
+
+def _normalize_peer(peer: str) -> str:
+    if peer.lower().startswith("::ffff:"):
+        return peer[len("::ffff:"):]
+    return peer
+
+
+def _source_allowed(proxy: BridgeProxy, peer: str) -> bool:
+    try:
+        src = ipaddress.ip_address(_normalize_peer(peer))
+    except ValueError:
+        return False
+    for cidr in proxy.allowed_sources:
+        try:
+            net = ipaddress.ip_network(cidr)
+        except ValueError:
+            continue
+        if src.version == net.version and src in net:
+            return True
+    return False
+
+
+@dataclass(frozen=True)
+class Route:
+    name: str
+    upstream_base: str
+    allow: list[tuple[str, str, Collection[str]]]
+    inject_headers: dict[str, str]
+    local: bool = False
+
+
+class BridgeProxy:
+    """Host-side reverse proxy bound to a slot bridge."""
+
+    def __init__(
+        self,
+        routes: Sequence[Route],
+        *,
+        bind_host: str = "127.0.0.1",
+        bind_port: int = 0,
+        slot_token: str,
+        allowed_sources: Sequence[str],
+        max_request_bytes: int,
+        max_response_bytes: int,
+        max_requests: int,
+        max_tokens: int,
+        resolver: Callable[[str], Sequence[str]] | None = None,
+        upstream_opener: Callable[..., Any] | None = None,
+    ) -> None:
+        self.routes = list(routes)
+        self.bind_host = bind_host
+        self.bind_port = bind_port
+        self.slot_token = slot_token
+        self.allowed_sources = list(allowed_sources)
+        self.max_request_bytes = max_request_bytes
+        self.max_response_bytes = max_response_bytes
+        self.max_requests = max_requests
+        self.max_tokens = max_tokens
+        self.resolver = resolver
+        self.upstream_opener = upstream_opener
+        self._counts = dict.fromkeys(_STAT_KEYS, 0)
+        self._lock = threading.Lock()
+        self._resolver = resolver or _default_resolver
+        self._route_by_name = {route.name: route for route in self.routes}
+        self._pinned_host: dict[str, str] = {}
+        self._pinned_port: dict[str, int] = {}
+        self._server: http.server.ThreadingHTTPServer | None = None
+        self._thread: threading.Thread | None = None
+
+    def _bump(self, key: str, n: int = 1) -> None:
+        with self._lock:
+            self._counts[key] += n
+
+    def start(self) -> None:
+        self._pin_routes()
+        server = http.server.ThreadingHTTPServer(
+            (self.bind_host, self.bind_port), _BridgeHandler
+        )
+        server.proxy = self  # type: ignore[attr-defined]
+        self._server = server
+        self._thread = threading.Thread(target=server.serve_forever, daemon=True)
+        self._thread.start()
+
+    def _pin_routes(self) -> None:
+        pinned_host: dict[str, str] = {}
+        pinned_port: dict[str, int] = {}
+        for route in self.routes:
+            parts = urlsplit(route.upstream_base)
+            host = parts.hostname
+            if not host:
+                raise ValueError(f"route {route.name!r}: upstream_base has no host")
+            try:
+                ip = ipaddress.ip_address(host)
+            except ValueError:
+                resolved = [a for a in (self._resolver(host) or []) if a]
+                if not resolved:
+                    raise ValueError(
+                        f"route {route.name!r}: could not resolve {host!r}"
+                    ) from None
+                ip = ipaddress.ip_address(resolved[0])
+            if not ip.is_global and not route.local:
+                raise ValueError(f"route {route.name!r}: non-global upstream {ip}")
+            port = parts.port
+            if port is None:
+                port = 443 if parts.scheme == "https" else 80
+            pinned_host[route.name] = str(ip)
+            pinned_port[route.name] = port
+        self._pinned_host = pinned_host
+        self._pinned_port = pinned_port
+
+    def stop(self) -> None:
+        server, self._server = self._server, None
+        if server is None:
+            return
+        server.shutdown()
+        server.server_close()
+        thread, self._thread = self._thread, None
+        if thread is not None:
+            thread.join(timeout=2)
+
+    @property
+    def port(self) -> int:
+        if self._server is None:
+            raise RuntimeError("bridge proxy not started")
+        return int(self._server.server_address[1])
+
+    def stats(self) -> dict[str, int]:
+        with self._lock:
+            return dict(self._counts)
+
+
+class _BridgeHandler(http.server.BaseHTTPRequestHandler):
+    def log_message(self, *args: object) -> None:
+        return
+
+    def do_GET(self) -> None:
+        self._handle()
+
+    def do_POST(self) -> None:
+        self._handle()
+
+    def do_DELETE(self) -> None:
+        self._handle()
+
+    def do_CONNECT(self) -> None:
+        self._handle()
+
+    def __getattr__(self, name: str) -> Any:
+        if name.startswith("do_"):
+            return lambda: self._handle()
+        raise AttributeError(name)
+
+    def _handle(self) -> None:
+        proxy = self.server.proxy
+        proxy._bump("requests_total")
+        body = self._read_body()
+
+        token = self.headers.get("X-Slot-Token")
+        if token is None or not hmac.compare_digest(
+            str(token).encode(), proxy.slot_token.encode()
+        ):
+            proxy._bump("requests_denied")
+            self.send_error(403)
+            return
+
+        if not _source_allowed(proxy, self.client_address[0]):
+            proxy._bump("requests_denied")
+            self.send_error(403)
+            return
+
+        if self.command.upper() == "CONNECT":
+            proxy._bump("requests_denied")
+            self.send_error(403)
+            return
+
+        parts = urlsplit(self.path)
+        raw_path = parts.path
+        if any(t in raw_path.lower() for t in _TRAVERSAL_TOKENS):
+            proxy._bump("requests_denied")
+            self.send_error(403)
+            return
+
+        segments = raw_path.split("/", 2)
+        if len(segments) < 2 or not segments[1]:
+            proxy._bump("requests_denied")
+            self.send_error(404)
+            return
+        route = proxy._route_by_name.get(segments[1])
+        if route is None:
+            proxy._bump("requests_denied")
+            self.send_error(404)
+            return
+
+        rel_path = "/" + segments[2] if len(segments) == 3 else "/"
+        query_keys = {key for key, _ in parse_qsl(parts.query, keep_blank_values=True)}
+        if not self._allowed(route, self.command, rel_path, query_keys):
+            proxy._bump("requests_denied")
+            self.send_error(403)
+            return
+
+        self._forward(proxy, route, rel_path, parts.query, body)
+
+    def _allowed(
+        self,
+        route: Route,
+        command: str,
+        rel_path: str,
+        query_keys: set[str],
+    ) -> bool:
+        method = command.upper()
+        for match_method, path_regex, allowed_query_keys in route.allow:
+            if match_method.upper() != method:
+                continue
+            try:
+                path_match = re.fullmatch(path_regex, rel_path)
+            except re.error:
+                continue
+            if path_match and query_keys.issubset(set(allowed_query_keys)):
+                return True
+        return False
+
+    def _read_body(self) -> bytes:
+        try:
+            length = int(self.headers.get("Content-Length") or 0)
+        except ValueError:
+            return b""
+        return self.rfile.read(length) if length > 0 else b""
+
+    def _forward(
+        self,
+        proxy: BridgeProxy,
+        route: Route,
+        rel_path: str,
+        query: str,
+        body: bytes,
+    ) -> None:
+        host = proxy._pinned_host[route.name]
+        port = proxy._pinned_port[route.name]
+        parts = urlsplit(route.upstream_base)
+        path = rel_path + ("?" + query if query else "")
+
+        if proxy.upstream_opener is not None:
+            conn = proxy.upstream_opener(host, port)
+        elif parts.scheme == "https":
+            conn = http.client.HTTPSConnection(host, port, timeout=30)
+        else:
+            conn = http.client.HTTPConnection(host, port, timeout=30)
+
+        try:
+            headers = {
+                k: v
+                for k, v in self.headers.items()
+                if k.lower() not in {"host", "content-length"}
+            }
+            conn.request(self.command, path, body=body, headers=headers)
+            response = conn.getresponse()
+            resp_body = response.read()
+            status = response.status
+            resp_headers = list(response.headers.items())
+        finally:
+            conn.close()
+
+        proxy._bump("requests_forwarded")
+        with proxy._lock:
+            proxy._counts["request_bytes"] += len(body)
+            proxy._counts["response_bytes"] += len(resp_body)
+
+        self.send_response(status)
+        for name, value in resp_headers:
+            if name.lower() in _HOST_SKIP:
+                continue
+            self.send_header(name, value)
+        self.send_header("Content-Length", str(len(resp_body)))
+        self.end_headers()
+        if self.command.upper() != "HEAD":
+            self.wfile.write(resp_body)

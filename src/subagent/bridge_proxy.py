@@ -29,6 +29,7 @@ _STAT_KEYS = (
 _TRAVERSAL_TOKENS = ("..", "%2e", "%2f", "%5c", "\\", "//")
 _HOST_SKIP = {"content-length", "connection", "transfer-encoding", "keep-alive"}
 _MAX_USAGE_TOKENS = 10**9
+_READ_CHUNK_BYTES = 64 * 1024
 
 
 def _usage_tokens(usage: Any) -> int | None:
@@ -90,6 +91,11 @@ class Route:
     local: bool = False
 
 
+class _BridgeHTTPServer(http.server.ThreadingHTTPServer):
+    request_queue_size = 128
+    daemon_threads = True
+
+
 class BridgeProxy:
     """Host-side reverse proxy bound to a slot bridge."""
 
@@ -134,7 +140,7 @@ class BridgeProxy:
 
     def start(self) -> None:
         self._pin_routes()
-        server = http.server.ThreadingHTTPServer(
+        server = _BridgeHTTPServer(
             (self.bind_host, self.bind_port), _BridgeHandler
         )
         server.proxy = self  # type: ignore[attr-defined]
@@ -322,6 +328,7 @@ class _BridgeHandler(http.server.BaseHTTPRequestHandler):
             "trailer",
             "transfer-encoding",
             "upgrade",
+            "accept-encoding",
             "x-slot-token",
             "authorization",
             "x-api-key",
@@ -340,8 +347,19 @@ class _BridgeHandler(http.server.BaseHTTPRequestHandler):
             headers[name] = value
         for name, value in inject.items():
             headers[name] = value
+        headers["Accept-Encoding"] = "identity"
         headers["Host"] = authority
         return headers
+
+    def _send_502(self) -> None:
+        payload = b"Bad Gateway\n"
+        self.close_connection = True
+        self.send_response(502, "Bad Gateway")
+        self.send_header("Content-Type", "text/plain; charset=utf-8")
+        self.send_header("Content-Length", str(len(payload)))
+        self.end_headers()
+        if self.command.upper() != "HEAD":
+            self.wfile.write(payload)
 
     def _forward(
         self,
@@ -356,28 +374,55 @@ class _BridgeHandler(http.server.BaseHTTPRequestHandler):
         parts = urlsplit(route.upstream_base)
         path = rel_path + ("?" + query if query else "")
 
-        if proxy.upstream_opener is not None:
-            conn = proxy.upstream_opener(host, port)
-        elif parts.scheme == "https":
-            conn = http.client.HTTPSConnection(host, port, timeout=30)
-        else:
-            conn = http.client.HTTPConnection(host, port, timeout=30)
-
+        conn: Any = None
+        headers_sent = False
         try:
+            if proxy.upstream_opener is not None:
+                conn = proxy.upstream_opener(host, port)
+            elif parts.scheme == "https":
+                conn = http.client.HTTPSConnection(host, port, timeout=30)
+            else:
+                conn = http.client.HTTPConnection(host, port, timeout=30)
             headers = self._filtered_request_headers(route, parts.netloc)
             conn.request(self.command, path, body=body, headers=headers)
             response = conn.getresponse()
             resp_headers = list(response.headers.items())
             status = response.status
+            encodings = [
+                part.strip().lower()
+                for name, value in resp_headers
+                if name.lower() == "content-encoding"
+                for part in value.split(",")
+                if part.strip()
+            ]
+            if any(enc != "identity" for enc in encodings):
+                with proxy._lock:
+                    proxy._counts["request_bytes"] += len(body)
+                self._send_502()
+                return
             streaming = self._is_sse(response)
             if streaming:
                 with proxy._lock:
                     proxy._counts["request_bytes"] += len(body)
+                headers_sent = True
                 self._stream_sse(proxy, response, resp_headers, status)
                 return
             resp_body_raw = response.read()
+        except Exception:
+            if not headers_sent:
+                try:
+                    self._send_502()
+                except OSError:
+                    pass
+            else:
+                self.close_connection = True
+            return
         finally:
-            conn.close()
+            if conn is not None:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
 
         with proxy._lock:
             proxy._counts["request_bytes"] += len(body)
@@ -412,6 +457,18 @@ class _BridgeHandler(http.server.BaseHTTPRequestHandler):
         content_type = response.headers.get("Content-Type", "") or ""
         return content_type.strip().lower().startswith("text/event-stream")
 
+    def _carry_split(self, buf: bytes, carry_len: int) -> int:
+        if carry_len <= 0 or not buf:
+            return len(buf)
+        non_nl = 0
+        idx = len(buf)
+        max_keep = carry_len * 3
+        while idx > 0 and non_nl < carry_len and (len(buf) - idx) < max_keep:
+            idx -= 1
+            if buf[idx] not in (10, 13):
+                non_nl += 1
+        return idx
+
     def _stream_sse(
         self,
         proxy: BridgeProxy,
@@ -429,30 +486,52 @@ class _BridgeHandler(http.server.BaseHTTPRequestHandler):
             self.send_header(name, value)
         self.end_headers()
 
+        secrets = self._secret_values(proxy)
+        max_secret = max((len(s.encode("utf-8", "ignore")) for s in secrets), default=0)
+        carry_len = max(0, max_secret - 1)
+        buf = b""
         sent = 0
         while True:
             line = response.readline()
             if not line:
                 break
             self._account_sse_usage(proxy, line)
-            redacted = self._redact_bytes(line, proxy)
-            budget = proxy.max_response_bytes - sent
-            if budget <= 0:
-                proxy._bump("responses_cut")
-                self.close_connection = True
-                self._count_streamed_bytes(proxy, sent)
-                return
-            if len(redacted) > budget:
-                self.wfile.write(redacted[:budget])
+            buf = self._redact_bytes(buf + line, proxy)
+            split_at = self._carry_split(buf, carry_len)
+            to_write, buf = buf[:split_at], buf[split_at:]
+            if to_write:
+                budget = proxy.max_response_bytes - sent
+                if budget <= 0 or len(to_write) > budget:
+                    if budget > 0:
+                        self.wfile.write(to_write[:budget])
+                        self.wfile.flush()
+                        sent += budget
+                    proxy._bump("responses_cut")
+                    self.close_connection = True
+                    self._count_streamed_bytes(proxy, sent)
+                    return
+                self.wfile.write(to_write)
                 self.wfile.flush()
-                sent += budget
+                sent += len(to_write)
+            if sent >= proxy.max_response_bytes and buf:
                 proxy._bump("responses_cut")
                 self.close_connection = True
                 self._count_streamed_bytes(proxy, sent)
                 return
-            self.wfile.write(redacted)
-            self.wfile.flush()
-            sent += len(redacted)
+        if buf:
+            buf = self._redact_bytes(buf, proxy)
+            budget = proxy.max_response_bytes - sent
+            if len(buf) > budget:
+                if budget > 0:
+                    self.wfile.write(buf[:budget])
+                    self.wfile.flush()
+                    sent += budget
+                proxy._bump("responses_cut")
+                self.close_connection = True
+            else:
+                self.wfile.write(buf)
+                self.wfile.flush()
+                sent += len(buf)
         # Stream completed; count whatever was forwarded.
         self._count_streamed_bytes(proxy, sent)
 
@@ -500,18 +579,30 @@ class _BridgeHandler(http.server.BaseHTTPRequestHandler):
     def _secret_values(self, proxy: BridgeProxy) -> list[str]:
         values: list[str] = []
         seen: set[str] = set()
+
+        def _add(val: str) -> None:
+            if val and val not in seen:
+                seen.add(val)
+                values.append(val)
+
         for route in proxy.routes:
             for secret in route.inject_headers.values():
-                if secret and secret not in seen:
-                    seen.add(secret)
-                    values.append(secret)
-        if proxy.slot_token and proxy.slot_token not in seen:
-            values.append(proxy.slot_token)
+                _add(secret)
+                parts = secret.strip().split(None, 1)
+                if len(parts) == 2:
+                    _add(parts[1].strip())
+        _add(proxy.slot_token)
         return sorted(values, key=len, reverse=True)
 
     def _redact_bytes(self, data: bytes, proxy: BridgeProxy) -> bytes:
         for secret in self._secret_values(proxy):
-            data = data.replace(secret.encode("utf-8", "ignore"), b"[REDACTED]")
+            raw = secret.encode("utf-8", "ignore")
+            if not raw:
+                continue
+            data = data.replace(raw, b"[REDACTED]")
+            if b"\n" in data or b"\r" in data:
+                pat = b"[\r\n]*".join(re.escape(bytes([b])) for b in raw)
+                data = re.sub(pat, b"[REDACTED]", data)
         return data
 
     def _redact_text(self, value: str, proxy: BridgeProxy) -> str:

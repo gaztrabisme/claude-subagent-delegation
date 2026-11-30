@@ -518,55 +518,81 @@ def copy_out(
         report.refused[rel] = reason
     known = baseline.entries
 
-    for rel in sorted(REPORT_FILE_PATHS):
-        raw = staged / rel
+    staged_fd: int | None = None
+    try:
+        staged_fd = os.open(staged, os.O_RDONLY | os.O_DIRECTORY | _NOFOLLOW)
+    except OSError:
+        staged_fd = None
+    if staged_fd is not None:
+        sub_fd: int | None = None
         try:
-            info = os.lstat(raw)
-        except OSError:
-            continue
-        refused: str | None = None
-        if not (
-            stat.S_ISREG(info.st_mode)
-            and info.st_nlink == 1
-            and info.st_size <= REPORT_FILE_CAP_BYTES
-        ):
-            refused = "report path is not a regular file"
-        else:
             try:
-                fd = os.open(raw, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+                sub_fd = os.open(
+                    ".subagent",
+                    os.O_RDONLY | os.O_DIRECTORY | _NOFOLLOW,
+                    dir_fd=staged_fd,
+                )
+            except FileNotFoundError:
+                pass
             except OSError:
-                refused = "report path is not readable"
-            else:
+                report.refused[".subagent"] = "report path is not a regular directory"
+            if sub_fd is not None:
                 try:
-                    data: bytes | None = None
-                    if not stat.S_ISREG(os.fstat(fd).st_mode):
-                        refused = "report path is not a regular file"
-                    else:
-                        chunks: list[bytes] = []
-                        total = 0
-                        over_cap = False
-                        while True:
-                            chunk = os.read(fd, 1 << 20)
-                            if not chunk:
-                                break
-                            total += len(chunk)
-                            if total > REPORT_FILE_CAP_BYTES:
-                                over_cap = True
-                                break
-                            chunks.append(chunk)
-                        if over_cap:
-                            refused = "report file exceeds its size cap"
-                        else:
-                            data = b"".join(chunks)
-                    if data is not None:
-                        if rel == ".subagent/result.json":
-                            report.result_json = data
-                        else:
-                            report.test_change_request = data
+                    for rel, name in (
+                        (".subagent/result.json", "result.json"),
+                        (".subagent/test_change_request.md", "test_change_request.md"),
+                    ):
+                        try:
+                            fd = os.open(
+                                name,
+                                os.O_RDONLY | _NOFOLLOW | os.O_NONBLOCK,
+                                dir_fd=sub_fd,
+                            )
+                        except FileNotFoundError:
+                            continue
+                        except OSError:
+                            report.refused[rel] = "report path is not readable"
+                            continue
+                        try:
+                            fi = os.fstat(fd)
+                            refused: str | None = None
+                            data: bytes | None = None
+                            if not (
+                                stat.S_ISREG(fi.st_mode)
+                                and fi.st_nlink == 1
+                                and fi.st_size <= REPORT_FILE_CAP_BYTES
+                            ):
+                                refused = "report path is not a regular file"
+                            else:
+                                chunks: list[bytes] = []
+                                total = 0
+                                over_cap = False
+                                while True:
+                                    chunk = os.read(fd, 1 << 20)
+                                    if not chunk:
+                                        break
+                                    total += len(chunk)
+                                    if total > REPORT_FILE_CAP_BYTES:
+                                        over_cap = True
+                                        break
+                                    chunks.append(chunk)
+                                if over_cap:
+                                    refused = "report file exceeds its size cap"
+                                else:
+                                    data = b"".join(chunks)
+                            if refused is not None:
+                                report.refused[rel] = refused
+                            elif data is not None:
+                                if rel == ".subagent/result.json":
+                                    report.result_json = data
+                                else:
+                                    report.test_change_request = data
+                        finally:
+                            os.close(fd)
                 finally:
-                    os.close(fd)
-        if refused:
-            report.refused[rel] = refused
+                    os.close(sub_fd)
+        finally:
+            os.close(staged_fd)
 
     changes: set[str] = set()
     for rel, base in known.items():

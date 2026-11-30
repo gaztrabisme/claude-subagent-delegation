@@ -344,52 +344,90 @@ def _valid_rel(path: str) -> bool:
     return all(part not in ("", ".", "..") for part in path.split("/"))
 
 
-def _hash_file(path: str) -> tuple[str, int]:
+def _is_valid_utf8_str(text: str) -> bool:
+    try:
+        text.encode("utf-8")
+    except UnicodeEncodeError:
+        return False
+    return True
+
+
+def _hash_fd(fd: int) -> tuple[str, int]:
     digest = hashlib.sha256()
     total = 0
-    fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
-    try:
-        while True:
-            chunk = os.read(fd, 1 << 20)
-            if not chunk:
-                break
-            total += len(chunk)
-            digest.update(chunk)
-    finally:
-        os.close(fd)
+    while True:
+        chunk = os.read(fd, 1 << 20)
+        if not chunk:
+            break
+        total += len(chunk)
+        digest.update(chunk)
     return digest.hexdigest(), total
 
 
-def _scan_staged(staged: Path) -> dict[str, _Item]:
+def _scan_staged(staged: Path, max_file_bytes: int) -> tuple[dict[str, _Item], dict[str, str]]:
     found: dict[str, _Item] = {}
-
-    def visit(directory: str, prefix: str) -> None:
-        with os.scandir(directory) as scanned:
-            ordered = sorted(scanned, key=lambda entry: entry.name)
+    refused: dict[str, str] = {}
+    pending: list[tuple[str, str]] = [(str(staged), "")]
+    while pending:
+        directory, prefix = pending.pop()
+        try:
+            with os.scandir(directory) as scanned:
+                ordered = sorted(scanned, key=lambda entry: entry.name)
+        except OSError as exc:
+            if prefix:
+                refused[prefix] = f"cannot scan directory: {exc.strerror or exc}"
+            continue
         for entry in ordered:
             rel = f"{prefix}/{entry.name}" if prefix else entry.name
             try:
                 info = entry.stat(follow_symlinks=False)
-            except OSError as exc:
-                raise StagingError(f"cannot inspect {rel}") from exc
-            if entry.is_symlink():
-                target = os.readlink(entry.path)
+            except OSError:
+                refused[rel] = "cannot inspect entry"
+                continue
+            if not _is_valid_utf8_str(entry.name):
+                refused[rel] = "name is not valid UTF-8"
+                continue
+            if stat.S_ISDIR(info.st_mode):
+                pending.append((entry.path, rel))
+                continue
+            if stat.S_ISLNK(info.st_mode):
+                try:
+                    target = os.readlink(entry.path)
+                except OSError:
+                    refused[rel] = "cannot read symlink target"
+                    continue
+                if not _is_valid_utf8_str(target):
+                    refused[rel] = "symlink target is not valid UTF-8"
+                    continue
                 encoded = target.encode("utf-8")
                 digest = hashlib.sha256(encoded).hexdigest()
                 found[rel] = _Item(
                     rel, entry.path, "symlink", info.st_mode,
                     digest, len(encoded), target,
                 )
-            elif stat.S_ISDIR(info.st_mode):
-                visit(entry.path, rel)
-            elif stat.S_ISREG(info.st_mode):
-                digest, size = _hash_file(entry.path)
+                continue
+            if stat.S_ISREG(info.st_mode):
+                if info.st_size > max_file_bytes:
+                    refused[rel] = "file exceeds the size cap"
+                    continue
+                try:
+                    fd = os.open(entry.path, os.O_RDONLY | _NOFOLLOW | os.O_NONBLOCK)
+                except OSError:
+                    refused[rel] = "cannot open file"
+                    continue
+                try:
+                    if not stat.S_ISREG(os.fstat(fd).st_mode):
+                        refused[rel] = "entry is not a regular file"
+                        continue
+                    digest, size = _hash_fd(fd)
+                finally:
+                    os.close(fd)
                 found[rel] = _Item(
                     rel, entry.path, "file", info.st_mode, digest, size
                 )
-
-    visit(str(staged), "")
-    return found
+                continue
+            refused[rel] = "entry is not a regular file"
+    return found, refused
 
 
 def _open_parent(root_fd: int, parts: Sequence[str], create: bool) -> int:
@@ -475,7 +513,9 @@ def copy_out(
     max_file_bytes: int = DEFAULT_MAX_FILE_BYTES,
 ) -> CopyOutReport:
     report = CopyOutReport()
-    current = _scan_staged(staged)
+    current, scan_refused = _scan_staged(staged, max_file_bytes)
+    for rel, reason in scan_refused.items():
+        report.refused[rel] = reason
     known = baseline.entries
 
     for rel in sorted(REPORT_FILE_PATHS):

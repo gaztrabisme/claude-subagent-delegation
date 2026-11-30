@@ -260,6 +260,40 @@ class _BridgeHandler(http.server.BaseHTTPRequestHandler):
             return b""
         return self.rfile.read(length) if length > 0 else b""
 
+    def _filtered_request_headers(self, route: Route, authority: str) -> dict[str, str]:
+        inject = route.inject_headers
+        strip = {
+            "host",
+            "content-length",
+            "connection",
+            "keep-alive",
+            "proxy-authenticate",
+            "proxy-authorization",
+            "te",
+            "trailer",
+            "transfer-encoding",
+            "upgrade",
+            "x-slot-token",
+            "authorization",
+            "x-api-key",
+            "cookie",
+        }
+        strip.update(key.lower() for key in inject)
+        connection = self.headers.get("Connection")
+        if connection:
+            strip.update(
+                name.strip().lower() for name in connection.split(",") if name.strip()
+            )
+        headers: dict[str, str] = {}
+        for name, value in self.headers.items():
+            if name.lower() in strip:
+                continue
+            headers[name] = value
+        for name, value in inject.items():
+            headers[name] = value
+        headers["Host"] = authority
+        return headers
+
     def _forward(
         self,
         proxy: BridgeProxy,
@@ -281,16 +315,20 @@ class _BridgeHandler(http.server.BaseHTTPRequestHandler):
             conn = http.client.HTTPConnection(host, port, timeout=30)
 
         try:
-            headers = {
-                k: v
-                for k, v in self.headers.items()
-                if k.lower() not in {"host", "content-length"}
-            }
+            headers = self._filtered_request_headers(route, parts.netloc)
             conn.request(self.command, path, body=body, headers=headers)
             response = conn.getresponse()
-            resp_body = response.read()
-            status = response.status
             resp_headers = list(response.headers.items())
+            resp_body = self._redact_bytes(response.read(), proxy)
+            status = response.status
+            headers_out = [
+                (
+                    self._redact_text(name, proxy),
+                    self._redact_text(value, proxy),
+                )
+                for name, value in resp_headers
+                if name.lower() not in _HOST_SKIP
+            ]
         finally:
             conn.close()
 
@@ -300,11 +338,31 @@ class _BridgeHandler(http.server.BaseHTTPRequestHandler):
             proxy._counts["response_bytes"] += len(resp_body)
 
         self.send_response(status)
-        for name, value in resp_headers:
-            if name.lower() in _HOST_SKIP:
-                continue
+        for name, value in headers_out:
             self.send_header(name, value)
         self.send_header("Content-Length", str(len(resp_body)))
         self.end_headers()
         if self.command.upper() != "HEAD":
             self.wfile.write(resp_body)
+
+    def _secret_values(self, proxy: BridgeProxy) -> list[str]:
+        values: list[str] = []
+        seen: set[str] = set()
+        for route in proxy.routes:
+            for secret in route.inject_headers.values():
+                if secret and secret not in seen:
+                    seen.add(secret)
+                    values.append(secret)
+        if proxy.slot_token and proxy.slot_token not in seen:
+            values.append(proxy.slot_token)
+        return sorted(values, key=len, reverse=True)
+
+    def _redact_bytes(self, data: bytes, proxy: BridgeProxy) -> bytes:
+        for secret in self._secret_values(proxy):
+            data = data.replace(secret.encode("utf-8", "ignore"), b"[REDACTED]")
+        return data
+
+    def _redact_text(self, value: str, proxy: BridgeProxy) -> str:
+        for secret in self._secret_values(proxy):
+            value = value.replace(secret, "[REDACTED]")
+        return value

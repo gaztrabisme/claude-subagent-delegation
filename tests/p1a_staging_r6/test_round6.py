@@ -164,7 +164,9 @@ _CONFIG_FILES = {
 }
 
 
-def _assert_config_intact(dst: Path, before: dict[str, str], report) -> None:
+def _assert_config_intact(
+    dst: Path, before: dict[str, str], report, dirs_before: set[str]
+) -> None:
     after = _files(dst)
     for rel, text in before.items():
         assert after.get(rel) == text, (rel, after, report)
@@ -172,7 +174,9 @@ def _assert_config_intact(dst: Path, before: dict[str, str], report) -> None:
     assert report is not None, "copy_out should refuse, not raise"
     assert "config" in report.refused, report
     assert "config" not in report.applied
-    assert _hidden_leftovers(dst, set()) == []
+    assert _files(dst) == before  # TCR-P1a-r6 v2
+    assert _dirs(dst) == dirs_before
+    assert not any(q.is_symlink() for q in dst.rglob("*"))
 
 
 def test_dir_to_file_keeps_excluded_and_tracked_files(tmp_path: Path) -> None:
@@ -180,8 +184,9 @@ def test_dir_to_file_keeps_excluded_and_tracked_files(tmp_path: Path) -> None:
     assert not (staged / "config" / ".env").exists()  # excluded from staging
     _turn_dir_into_file(staged, "config")
     before = _files(dst)
+    dirs_before = _dirs(dst)
     report = _run(staged, dst, base, allowed_write_paths=["**"])
-    _assert_config_intact(dst, before, report)
+    _assert_config_intact(dst, before, report, dirs_before)
     _assert_no_unapplied_loss(before, dst, report)
 
 
@@ -190,8 +195,9 @@ def test_dir_to_file_keeps_host_added_file(tmp_path: Path) -> None:
     (dst / "config" / "host_added.txt").write_text("added after copy_in\n")
     _turn_dir_into_file(staged, "config")
     before = _files(dst)
+    dirs_before = _dirs(dst)
     report = _run(staged, dst, base, allowed_write_paths=["**"])
-    _assert_config_intact(dst, before, report)
+    _assert_config_intact(dst, before, report, dirs_before)
     assert (dst / "config" / "host_added.txt").read_text() == "added after copy_in\n"
     _assert_no_unapplied_loss(before, dst, report)
 
@@ -201,6 +207,7 @@ def test_dir_to_file_when_deletes_are_refused_by_allowlist(tmp_path: Path) -> No
     staged, dst, base = _make(tmp_path, files)
     _turn_dir_into_file(staged, "src/config")
     before = _files(dst)
+    dirs_before = _dirs(dst)
     # "src/*" allows the write of src/config but not the deletes beneath it.
     report = _run(staged, dst, base, allowed_write_paths=["src/*"])
     after = _files(dst)
@@ -210,7 +217,9 @@ def test_dir_to_file_when_deletes_are_refused_by_allowlist(tmp_path: Path) -> No
     assert report is not None
     assert "src/config" in report.refused, report
     assert "src/config" not in report.applied
-    assert _hidden_leftovers(dst, set()) == []
+    assert after == before  # TCR-P1a-r6 v2
+    assert _dirs(dst) == dirs_before
+    assert not any(q.is_symlink() for q in dst.rglob("*"))
     _assert_no_unapplied_loss(before, dst, report)
 
 

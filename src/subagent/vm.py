@@ -21,9 +21,10 @@ import subprocess
 import tarfile
 import tempfile
 import time
+import unicodedata
 from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass, field, fields
-from pathlib import Path, PurePosixPath
+from pathlib import Path
 from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
 
 from . import staging
@@ -389,15 +390,32 @@ def _tar_dir(root: Path) -> bytes:
     return buffer.getvalue()
 
 
-def _member_parts(name: str) -> tuple[str, ...] | None:
+def _split_member_name(name: str) -> tuple[str | None, tuple[str, ...]]:
+    """Return ``(normalised, parts)`` for a tar member name.
+
+    Real ``tar -cf - -C dir .`` writes ``./src/a.py`` and a ``./`` root entry,
+    while staging's baseline keys are bare relative paths. ``"".join`` above
+    strips any leading ``./`` and trailing ``/`` so a refused member can match
+    its baseline path. An unsafe name (absolute or containing ``..``) returns
+    ``(None, ())``; the caller keeps its raw form as the refusal key. The root
+    entry returns ``("", ())`` and is skipped.
+    """
     if not name or name.startswith("/"):
-        return None
-    parts = PurePosixPath(name).parts
-    if not parts or any(part in ("..", "") for part in parts):
-        return None
-    if parts == (".",):
-        return None
-    return parts
+        return None, ()
+    raw_parts = name.split("/")
+    if any(part == ".." for part in raw_parts):
+        return None, ()
+    parts = tuple(part for part in raw_parts if part not in ("", "."))
+    if not parts:
+        return "", ()
+    return "/".join(parts), parts
+
+
+def _folded_member_path(name: str) -> str:
+    """The host fold key: NFC then casefold, per path component."""
+    return "/".join(
+        unicodedata.normalize("NFC", part).casefold() for part in name.split("/")
+    )
 
 
 def _special_member_reason(member: tarfile.TarInfo) -> str:
@@ -414,26 +432,48 @@ def _special_member_reason(member: tarfile.TarInfo) -> str:
     return f"unsupported tar member type {member.type!r} is not extracted"
 
 
+def _member_refusal(member: tarfile.TarInfo, max_member_bytes: int) -> str:
+    if not (member.isreg() or member.isdir()):
+        return _special_member_reason(member)
+    if member.isreg() and member.size > max_member_bytes:
+        return "file exceeds the size cap"
+    return ""
+
+
+_COLLISION_REASON = "path collides after casefold/NFC normalization"
+_BELOW_REFUSED_REASON = "member is below a refused path"
+
+
 def _extract_host_tar(
     archive_path: Path,
     root: Path,
     *,
     max_member_bytes: int,
     max_total_bytes: int,
+    baseline: Mapping[str, object] | None = None,
 ) -> dict[str, str]:
     """Extract safe regular files/directories, listing every refused member by name.
 
     The tar is read from a file, never from memory. The sum of the members'
     apparent sizes is bounded by ``max_total_bytes``; crossing it aborts the
     whole transfer before staging applies anything.
+
+    Names are normalised before they are used as refusal keys, and the whole
+    archive is inspected before anything is written. Members that fold to the
+    same host path (NFC then casefold, per component), including a new member
+    that is a case twin of a baseline path, are refused as a group so the
+    first-seen spelling cannot overwrite the other on a case-insensitive host.
     """
     root.mkdir(parents=True, exist_ok=True)
     base = root.resolve()
     refused: dict[str, str] = {}
     total = 0
+    entries: list[tuple[tarfile.TarInfo, str, tuple[str, ...], str]] = []
+
+    # First pass: read only. Nothing is created under ``root`` until every
+    # collision group and every unsafe member is known.
     with tarfile.open(archive_path, mode="r:*") as archive:
         for member in archive:
-            name = member.name
             if member.isreg():
                 total += member.size
                 if total > max_total_bytes:
@@ -441,43 +481,122 @@ def _extract_host_tar(
                         "copy_out_too_large",
                         f"copy_out tar exceeds {max_total_bytes} bytes at apparent size",
                     )
-            if not (member.isreg() or member.isdir()):
-                refused[name] = _special_member_reason(member)
+            normalised, parts = _split_member_name(member.name)
+            if normalised is None:
+                if member.isreg() or member.isdir():
+                    refused[member.name] = "member name is absolute or contains '..'"
+                else:
+                    refused[member.name] = _special_member_reason(member)
                 continue
-            parts = _member_parts(name)
-            if parts is None:
-                refused[name] = "member name is absolute or contains '..'"
+            if not parts:
+                continue  # the archive's "." / "./" root entry
+            entries.append(
+                (member, normalised, parts,
+                 _member_refusal(member, max_member_bytes))
+            )
+
+    baseline_by_fold: dict[str, set[str]] = {}
+    for rel in baseline or ():
+        baseline_by_fold.setdefault(_folded_member_path(rel), set()).add(rel)
+
+    groups: dict[str, list[int]] = {}
+    for index, (_, normalised, _, _) in enumerate(entries):
+        groups.setdefault(_folded_member_path(normalised), []).append(index)
+
+    collided: set[int] = set()
+    for fold, indices in groups.items():
+        names = {entries[index][1] for index in indices}
+        baselines = baseline_by_fold.get(fold, set())
+        twin = bool(baselines) and any(name not in baselines for name in names)
+        if len(indices) > 1 or twin:
+            collided.update(indices)
+            for index in indices:
+                refused[entries[index][1]] = _COLLISION_REASON
+            for rel in baselines:
+                refused.setdefault(rel, _COLLISION_REASON)
+
+    for index, (_, normalised, _, reason) in enumerate(entries):
+        if index in collided or not reason:
+            continue
+        refused.setdefault(normalised, reason)
+
+    # Members below a refused path (notably below a colliding directory) are
+    # refused too, before any of them is written.
+    protected = {normalised for _, normalised, _, _ in entries
+                 if normalised in refused}
+    protected_folds = {_folded_member_path(name) for name in protected}
+    for _, normalised, parts, _ in entries:
+        if normalised in refused:
+            continue
+        if any(
+            _folded_member_path("/".join(parts[:index])) in protected_folds
+            for index in range(1, len(parts))
+        ):
+            refused[normalised] = _BELOW_REFUSED_REASON
+
+    # Second pass: write only the members that survived the first pass. Every
+    # file is created exclusively and is never unlinked by name afterwards.
+    with tarfile.open(archive_path, mode="r:*") as archive:
+        for member in archive:
+            normalised, parts = _split_member_name(member.name)
+            if normalised is None or not parts or normalised in refused:
                 continue
             try:
                 target = base.joinpath(*parts).resolve()
             except OSError as exc:
-                refused[name] = f"cannot resolve member name: {exc.strerror or exc}"
+                refused[normalised] = (
+                    f"cannot resolve member name: {exc.strerror or exc}"
+                )
                 continue
             if target != base and base not in target.parents:
-                refused[name] = "member escapes the staging directory"
+                refused[normalised] = "member escapes the staging directory"
                 continue
             if member.isdir():
                 try:
                     target.mkdir(parents=True, exist_ok=True)
                 except OSError as exc:
-                    refused[name] = f"cannot create directory: {exc.strerror or exc}"
+                    refused[normalised] = (
+                        f"cannot create directory: {exc.strerror or exc}"
+                    )
+                continue
+            if not member.isreg():
+                refused[normalised] = _special_member_reason(member)
                 continue
             if member.size > max_member_bytes:
-                refused[name] = "file exceeds the size cap"
+                refused[normalised] = "file exceeds the size cap"
                 continue
+            mode = member.mode & 0o777
             try:
                 source = archive.extractfile(member)
                 if source is None:
-                    refused[name] = "cannot read member contents"
+                    refused[normalised] = "cannot read member contents"
                     continue
                 target.parent.mkdir(parents=True, exist_ok=True)
-                with open(target, "wb") as handle:
-                    shutil.copyfileobj(source, handle, 1 << 16)
-                os.chmod(target, member.mode & 0o777)
-            except OSError as exc:
-                with contextlib.suppress(OSError):
-                    target.unlink()
-                refused[name] = f"cannot write member on host: {exc.strerror or exc}"
+                fd = os.open(
+                    target,
+                    os.O_WRONLY | os.O_CREAT | os.O_EXCL
+                    | getattr(os, "O_NOFOLLOW", 0),
+                    mode,
+                )
+            except (OSError, tarfile.TarError) as exc:
+                refused[normalised] = (
+                    f"cannot write member on host: "
+                    f"{getattr(exc, 'strerror', None) or exc}"
+                )
+                continue
+            try:
+                with os.fdopen(fd, "wb") as handle:
+                    with source:
+                        shutil.copyfileobj(source, handle, 1 << 16)
+                    os.fchmod(handle.fileno(), mode)
+            except (OSError, tarfile.TarError) as exc:
+                # The partial file stays under its refused key; never unlink a
+                # name after a failed write (on a folding host it could be a
+                # different spelling's file).
+                refused[normalised] = (
+                    f"cannot write member on host: "
+                    f"{getattr(exc, 'strerror', None) or exc}"
+                )
     return refused
 
 
@@ -1388,6 +1507,7 @@ class AppleContainerBackend:
                     stage,
                     max_member_bytes=staging.DEFAULT_MAX_FILE_BYTES,
                     max_total_bytes=self.config.copy_out_max_bytes,
+                    baseline=vm.baseline,
                 )
             finally:
                 self._remove_container(helper)

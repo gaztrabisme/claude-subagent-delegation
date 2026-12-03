@@ -1066,6 +1066,16 @@ def copy_out(
     for rel, reason in scan_refused.items():
         report.refused[rel] = reason
     refused_prefixes = set(scan_refused) | set(provided_refused)
+    refused_folded = {_casefolded_name(name) for name in refused_prefixes}
+
+    def is_refused(rel: str) -> bool:
+        """Whether *rel* is, or is below, a refused path on the host's fold model."""
+        folded = _casefolded_name(rel)
+        return any(
+            folded == prefix or folded.startswith(prefix + "/")
+            for prefix in refused_folded
+        )
+
     known = baseline.entries
 
     staged_fd: int | None = None
@@ -1148,9 +1158,10 @@ def copy_out(
     for rel, base in known.items():
         if rel in REPORT_FILE_PATHS:
             continue
-        if any(
-            rel == r or rel.startswith(r + "/") for r in refused_prefixes
-        ):
+        if is_refused(rel):
+            report.refused.setdefault(
+                rel, "path was refused during extraction"
+            )
             continue
         item = current.get(rel)
         if item is None or item.kind != base.kind or item.sha256 != base.sha256:
@@ -1158,7 +1169,7 @@ def copy_out(
     for rel in current:
         if rel in known or rel in REPORT_FILE_PATHS:
             continue
-        if any(rel == r or rel.startswith(r + "/") for r in refused_prefixes):
+        if is_refused(rel):
             report.refused.setdefault(rel, "path was refused during extraction")
             continue
         changes.add(rel)
@@ -1223,7 +1234,8 @@ def copy_out(
         progress = False
 
         refused_writes = {
-            rel for rel in report.refused if rel in current or rel in scan_refused
+            rel for rel in report.refused
+            if rel in current or rel in scan_refused or rel in provided_refused
         }
         kept = []
         for rel, is_delete in pending:

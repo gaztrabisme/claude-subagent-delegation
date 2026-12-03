@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import errno
 import fnmatch
 import hashlib
 import os
@@ -451,12 +452,37 @@ def _open_parent(root_fd: int, parts: Sequence[str], create: bool) -> int:
         raise
 
 
+def _stat_target(root_fd: int, parts: Sequence[str]) -> os.stat_result | None:
+    """lstat *parts* below *root_fd*, creating nothing; None when it is absent."""
+    try:
+        parent_fd = _open_parent(root_fd, parts, create=False)
+    except FileNotFoundError:
+        return None
+    try:
+        try:
+            return os.stat(parts[-1], dir_fd=parent_fd, follow_symlinks=False)
+        except FileNotFoundError:
+            return None
+    finally:
+        os.close(parent_fd)
+
+
+def _refusal_reason(exc: OSError) -> str:
+    return exc.strerror or str(exc) or "cannot apply change"
+
+
 def _stage_write(root_fd: int, item: _Item, parts: Sequence[str]) -> tuple[int, str]:
     """Write ``item`` to a temp name beside its target; return (parent_fd, name)."""
-    parent_fd = _open_parent(root_fd, parts, create=True)
-    temp_name = f".{os.getpid()}.{os.urandom(8).hex()}.tmp"
+    # Open the source first: if it fails, _open_parent(create=True) has not yet
+    # created any new directories in dst.
+    source_fd = os.open(item.source, os.O_RDONLY | _NOFOLLOW)
     try:
-        source_fd = os.open(item.source, os.O_RDONLY | _NOFOLLOW)
+        parent_fd = _open_parent(root_fd, parts, create=True)
+    except BaseException:
+        os.close(source_fd)
+        raise
+    try:
+        temp_name = f".{os.getpid()}.{os.urandom(8).hex()}.tmp"
         try:
             temp_fd = os.open(
                 temp_name,
@@ -473,14 +499,14 @@ def _stage_write(root_fd: int, item: _Item, parts: Sequence[str]) -> tuple[int, 
                 os.fchmod(temp_fd, stat.S_IMODE(item.mode) & 0o777)
             finally:
                 os.close(temp_fd)
-        finally:
-            os.close(source_fd)
-        return parent_fd, temp_name
-    except BaseException:
-        with suppress(OSError):
-            os.unlink(temp_name, dir_fd=parent_fd)
-        os.close(parent_fd)
-        raise
+            return parent_fd, temp_name
+        except BaseException:
+            with suppress(OSError):
+                os.unlink(temp_name, dir_fd=parent_fd)
+            os.close(parent_fd)
+            raise
+    finally:
+        os.close(source_fd)
 
 
 def _refuse_unsafe_target(root_fd: int, parts: Sequence[str]) -> None:
@@ -501,29 +527,48 @@ def _refuse_unsafe_target(root_fd: int, parts: Sequence[str]) -> None:
         raise OSError("dst entry is a symlink")
 
 
-def _rename_fold(root_fd: int, old_parts: Sequence[str], new_parts: Sequence[str]) -> None:
-    """Rename the old spelling to the exact new one; content is replaced later."""
+def _rename_fold(root_fd: int, old_parts: Sequence[str], new_parts: Sequence[str]) -> bool:
+    """Rename the old spelling to the exact new one; content is replaced later.
+
+    Only a case/normalisation alias of the same inode may be renamed over: a
+    distinct file that happens to hold the new spelling would be destroyed.
+    Returns whether a rename happened.
+    """
     try:
         old_parent = _open_parent(root_fd, old_parts, create=False)
     except FileNotFoundError:
-        return
+        return False
     try:
         try:
             info = os.stat(old_parts[-1], dir_fd=old_parent, follow_symlinks=False)
         except FileNotFoundError:
-            return
+            return False
         if stat.S_ISDIR(info.st_mode):
             raise OSError("destination target is an existing directory")
         if stat.S_ISLNK(info.st_mode):
             raise OSError("dst entry is a symlink")
         new_parent = _open_parent(root_fd, new_parts, create=False)
         try:
+            try:
+                existing = os.stat(
+                    new_parts[-1], dir_fd=new_parent, follow_symlinks=False
+                )
+            except FileNotFoundError:
+                existing = None
+            if existing is not None and (
+                (existing.st_dev, existing.st_ino) != (info.st_dev, info.st_ino)
+            ):
+                raise OSError(
+                    errno.EEXIST,
+                    "fold rename would replace a different existing file",
+                )
             os.rename(
                 old_parts[-1],
                 new_parts[-1],
                 src_dir_fd=old_parent,
                 dst_dir_fd=new_parent,
             )
+            return True
         finally:
             os.close(new_parent)
     finally:
@@ -780,20 +825,6 @@ def copy_out(
         return report
     writes = [rel for rel, is_delete in pending if not is_delete]
     deletes = [rel for rel, is_delete in pending if is_delete]
-    refused_probe: set[str] = set()
-    for rel in writes:
-        try:
-            _refuse_unsafe_target(root_fd, rel.split("/"))
-        except OSError as exc:
-            report.refused[rel] = exc.strerror or "cannot apply change"
-            refused_probe.add(rel)
-    if refused_probe:
-        writes = [write for write in writes if write not in refused_probe]
-        held = {delete for delete in deletes
-                if any(_folded_related(delete, write) for write in refused_probe)}
-        for delete in held:
-            report.refused[delete] = "underlying write was refused"
-        deletes = [delete for delete in deletes if delete not in held]
     write_by_fold = {_casefolded_name(rel): rel for rel in writes}
     paired_old: dict[str, str] = {}
     for rel in deletes:
@@ -802,18 +833,55 @@ def copy_out(
             paired_old[write_by_fold[fold]] = rel
     early = [rel for rel in deletes if rel not in paired_old.values()]
 
+    # A paired delete and write that already name two distinct dst entries must
+    # not be folded together: the rename would destroy the new spelling.
+    refused_probe: set[str] = set()
+    for rel in writes:
+        try:
+            _refuse_unsafe_target(root_fd, rel.split("/"))
+            old_rel = paired_old.get(rel)
+            if old_rel is not None:
+                old_info = _stat_target(root_fd, old_rel.split("/"))
+                new_info = _stat_target(root_fd, rel.split("/"))
+                if (
+                    old_info is not None
+                    and new_info is not None
+                    and (old_info.st_dev, old_info.st_ino)
+                    != (new_info.st_dev, new_info.st_ino)
+                ):
+                    raise OSError(
+                        errno.EEXIST,
+                        "fold group would replace a different existing file",
+                    )
+        except OSError as exc:
+            report.refused[rel] = _refusal_reason(exc)
+            refused_probe.add(rel)
+    if refused_probe:
+        writes = [write for write in writes if write not in refused_probe]
+        held = {delete for delete in deletes
+                if any(_folded_related(delete, write) for write in refused_probe)}
+        for delete in held:
+            report.refused[delete] = "underlying write was refused"
+        deletes = [delete for delete in deletes if delete not in held]
+
     def run_delete(rel: str) -> None:
         try:
             if _apply_delete(root_fd, rel.split("/")):
                 report.applied.append(rel)
         except OSError as exc:
-            report.refused[rel] = exc.strerror or "cannot apply change"
+            report.refused[rel] = _refusal_reason(exc)
 
     def refuse_write(rel: str, exc: OSError) -> None:
-        report.refused[rel] = exc.strerror or "cannot apply change"
+        report.refused[rel] = _refusal_reason(exc)
         for old_rel in paired_old.values():
             if _folded_related(rel, old_rel):
                 report.refused[old_rel] = "underlying write was refused"
+
+    def undo_rename(old_rel: str, new_parts: Sequence[str]) -> bool:
+        try:
+            return _rename_fold(root_fd, new_parts, old_rel.split("/"))
+        except OSError:
+            return False
 
     try:
         for rel in early:
@@ -827,10 +895,11 @@ def copy_out(
                 refuse_write(rel, exc)
                 continue
             committed = False
+            renamed = False
             try:
                 _refuse_unsafe_target(root_fd, parts)
                 if old_rel is not None:
-                    _rename_fold(root_fd, old_rel.split("/"), parts)
+                    renamed = _rename_fold(root_fd, old_rel.split("/"), parts)
                 os.replace(
                     temp_name,
                     parts[-1],
@@ -840,17 +909,33 @@ def copy_out(
                 committed = True
             except OSError as exc:
                 if not committed:
+                    restored = (
+                        renamed
+                        and old_rel is not None
+                        and undo_rename(old_rel, parts)
+                    )
+                    if renamed and not restored and old_rel is not None:
+                        report.applied.append(old_rel)
                     with suppress(OSError):
                         os.unlink(temp_name, dir_fd=parent_fd)
                 refuse_write(rel, exc)
                 continue
             except BaseException:
                 if not committed:
+                    restored = (
+                        renamed
+                        and old_rel is not None
+                        and undo_rename(old_rel, parts)
+                    )
+                    if renamed and not restored and old_rel is not None:
+                        report.applied.append(old_rel)
                     with suppress(OSError):
                         os.unlink(temp_name, dir_fd=parent_fd)
                 raise
             finally:
                 os.close(parent_fd)
+            if old_rel is not None:
+                report.applied.append(old_rel)
             report.applied.append(rel)
     finally:
         os.close(root_fd)

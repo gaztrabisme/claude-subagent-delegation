@@ -34,7 +34,9 @@ _HOST_SKIP = {"content-length", "connection", "transfer-encoding", "keep-alive"}
 _MAX_USAGE_TOKENS = 10**9
 _MAX_JSON_INT = 1 << 64
 _MAX_JSON_INT_CHARS = len(str(_MAX_JSON_INT)) + 1
-_CAP_FIELDS = ("max_tokens", "max_completion_tokens", "max_output_tokens")
+_CAP_FIELDS = {"maxtokens", "maxcompletiontokens", "maxoutputtokens", "maxnewtokens"}
+_MULTIPLIER_FIELDS = {"n", "candidatecount", "bestof"}
+_GEN_CONFIG_KEY = "generationconfig"
 _READ_CHUNK_BYTES = 64 * 1024
 
 
@@ -110,38 +112,54 @@ def _valid_token_int(value: Any) -> int | None:
     return None
 
 
+def _norm_key(key: str) -> str:
+    return key.lower().replace("_", "").replace("-", "")
+
+
+def _scan_token_object(
+    obj: dict[str, Any],
+    caps: list[int],
+    mult: int,
+    *,
+    allow_gen_config: bool = False,
+) -> tuple[int, dict[str, Any] | None] | None:
+    seen: set[str] = set()
+    gen_cfg: dict[str, Any] | None = None
+    for key, raw_val in obj.items():
+        norm = _norm_key(key)
+        if norm in seen:
+            return None
+        seen.add(norm)
+        if norm in _CAP_FIELDS:
+            val = _valid_token_int(raw_val)
+            if val is None:
+                return None
+            caps.append(val)
+        elif norm in _MULTIPLIER_FIELDS:
+            val = _valid_token_int(raw_val)
+            if val is None:
+                return None
+            mult = max(mult, val)
+        elif allow_gen_config and norm == _GEN_CONFIG_KEY:
+            if not isinstance(raw_val, dict):
+                return None
+            gen_cfg = raw_val
+    return mult, gen_cfg
+
+
 def _declared_tokens(payload: dict[str, Any] | None, route: Route) -> int | None:
     if payload is None:
         return _valid_token_int(route.default_max_tokens)
     caps: list[int] = []
-    for key in _CAP_FIELDS:
-        if key in payload:
-            val = _valid_token_int(payload[key])
-            if val is None:
-                return None
-            caps.append(val)
-    mult = 1
-    if "n" in payload:
-        n_val = _valid_token_int(payload["n"])
-        if n_val is None:
+    scanned = _scan_token_object(payload, caps, 1, allow_gen_config=True)
+    if scanned is None:
+        return None
+    mult, gen_cfg = scanned
+    if gen_cfg is not None:
+        nested = _scan_token_object(gen_cfg, caps, mult)
+        if nested is None:
             return None
-        if n_val > mult:
-            mult = n_val
-    if "generationConfig" in payload:
-        gen_cfg = payload["generationConfig"]
-        if not isinstance(gen_cfg, dict):
-            return None
-        if "maxOutputTokens" in gen_cfg:
-            val = _valid_token_int(gen_cfg["maxOutputTokens"])
-            if val is None:
-                return None
-            caps.append(val)
-        if "candidateCount" in gen_cfg:
-            c_val = _valid_token_int(gen_cfg["candidateCount"])
-            if c_val is None:
-                return None
-            if c_val > mult:
-                mult = c_val
+        mult, _ = nested
     base = max(caps) if caps else _valid_token_int(route.default_max_tokens)
     if base is None:
         return None

@@ -342,4 +342,17 @@ def test_edit_delete_and_new_file_work_without_hard_links(
         _files(dst), report)
     assert report is not None and report.refused == {}, report
     assert sorted(report.applied) == ["a.py", "gone.py", "new.py"]
-    assert _hidden_leftovers(dst, set()) == []
+    # TCR-P1a-r10: macOS writes AppleDouble ._X sidecars on FAT; ignore exactly those.
+    leftovers = _hidden_leftovers(dst, set())
+    apple_double = {
+        n for n in leftovers
+        if Path(n).name.startswith("._")
+        and len(Path(n).name) > 2
+        and (dst / Path(n).parent / Path(n).name[2:]).is_file()
+    }
+    assert sorted(set(leftovers) - apple_double) == []
+    assert apple_double == {
+        str(Path(rel).parent / ("._" + Path(rel).name)) for rel in _files(dst)
+    }
+    for n in apple_double:
+        assert (dst / n).read_bytes()[:4] == b"\x00\x05\x16\x07", n

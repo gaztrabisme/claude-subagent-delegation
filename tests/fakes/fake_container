@@ -413,6 +413,21 @@ def cmd_exec(args: list[str], argv: list[str]) -> None:
                 else:
                     entry.unlink()
         return
+    if prog == "rm":
+        # P3 r3: `rm [-rf] [--] <path>...`, paths under a mounted volume only.
+        for arg in command[1:]:
+            if arg.startswith("-") and arg != "--" and not arg.startswith("/"):
+                continue
+            if arg == "--":
+                continue
+            target = resolve_path(state, cname, arg)
+            if ".." in Path(arg).parts or not str(target).startswith(str(STATE / "volumes")):
+                fail(f"fake: refusing rm of {arg}", 1)
+            if target.is_dir() and not target.is_symlink():
+                shutil.rmtree(target)
+            elif target.exists() or target.is_symlink():
+                target.unlink()
+        return
     if prog == "chown":
         state["chown"].append({"container": cname, "args": command[1:]})
         save(state)

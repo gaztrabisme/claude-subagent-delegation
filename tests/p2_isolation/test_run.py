@@ -7,6 +7,7 @@ import re
 import time
 
 import pytest
+
 from subagent.vm import RunResult, SpawnRefused
 
 from .conftest import HOST_SECRETS, TAG, TOKEN, new_slot

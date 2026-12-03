@@ -5,8 +5,8 @@ import subprocess
 import sys
 import unicodedata
 from collections.abc import Iterator
-from types import SimpleNamespace
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 

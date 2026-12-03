@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 
 import pytest
+
 from subagent.vm import REFUSAL_REASONS, SpawnRefused
 
 from .conftest import GOOD, OTHER, TAG, new_slot

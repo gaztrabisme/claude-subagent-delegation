@@ -5,9 +5,9 @@ from __future__ import annotations
 from pathlib import Path
 
 import pytest
-from subagent.vm import VmConfig, VmConfigError
 
 from subagent import config
+from subagent.vm import VmConfig, VmConfigError
 
 from ..conftest import make_settings
 

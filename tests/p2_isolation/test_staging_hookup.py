@@ -12,10 +12,10 @@ import inspect
 import re
 
 import pytest
-from subagent.vm import AppleContainerBackend, IsolationError
 
 from subagent.bridge_proxy import BridgeProxy, Route, _source_allowed
 from subagent.staging import CopyOutReport, Manifest, SecretFound, StagingError
+from subagent.vm import AppleContainerBackend, IsolationError
 
 from .conftest import TOKEN, new_slot
 

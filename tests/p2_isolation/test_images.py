@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 
 import pytest
+
 from subagent.vm import ImageLockError, load_image_lock
 
 from .conftest import GOOD, TAG, new_slot

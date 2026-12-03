@@ -23,11 +23,12 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-from . import health
+from . import envelope, health
 from .config import log
 from .lane_state import LaneState
 from .router import clip
 from .secrets import redact_secrets
+from .telemetry.trace import Trace, open_trace
 
 FILENAME = "lane_status.json"
 DETAIL_LIMIT = 300
@@ -681,14 +682,24 @@ def probe_stale_lanes(
     *,
     live_by_lane: Mapping[str, int] | None = None,
     stop: threading.Event | None = None,
+    trace: Trace | None = None,
 ) -> dict[str, dict[str, Any]]:
     """Refresh stale idle lanes, prompting remote providers and health-checking local ones."""
     store.redact_keys = tuple(dict.fromkeys((
         *store.redact_keys, *getattr(settings, "leaked_keys", ()),
     )))
+    # The probe's own child runs with trace off; its record belongs to the
+    # server's trace, so resolve that here rather than from probe_settings.
+    probe_trace = trace if trace is not None else open_trace(
+        getattr(settings, "trace", None), settings.session_root,
+    )
     # Envelope run counts are only consumed by the pre-dispatch check. Keep
     # plain lane probing from scanning the trace when the check is off.
-    count_runs = getattr(settings, "envelope_lane_plan", None) is not None
+    plan = getattr(settings, "envelope_lane_plan", None)
+    count_runs = plan is not None
+    envelope_rows = envelope.load_plan(plan) if plan is not None else None
+    if not envelope_rows:
+        envelope_rows = None
     before = store.snapshot(settings, live_by_lane=live_by_lane, count_runs=count_runs)
     remote = set(lanes_to_probe(before))
     local = {
@@ -708,17 +719,36 @@ def probe_stale_lanes(
         with store.probe_lease(name) as leased:
             if not leased or (stop is not None and stop.is_set()):
                 continue
-            latest = store.snapshot(
+            started = time.monotonic()
+            latest_snapshot = store.snapshot(
                 settings, live_by_lane=live_by_lane, count_runs=count_runs,
-            ).get(name, {})
+            )
+            latest = latest_snapshot.get(name, {})
             slots = latest.get("slots", {})
             if (latest.get("stale") is not True or latest.get("source") == "closure"
                     or latest.get("closed_until") is not None
                     or int(slots.get("live", 0)) > 0):
                 continue
             if name in local:
-                _probe_local(cfg, store, name)
+                _probe_local(cfg, store, name, trace=probe_trace)
                 continue
+            # A prompt probe is a run against the same envelope as dispatch.
+            # Evaluate it against this lane's latest snapshot, which includes
+            # probe records written earlier in this pass, so a shared row
+            # spends one budget. A refusal is traced but never observed.
+            if envelope_rows is not None:
+                row = envelope.row_for(envelope_rows, name)
+                if row is not None:
+                    reading = envelope.reading_for(row, latest_snapshot)
+                    decision = envelope.evaluate(row.rules, reading, lane=name)
+                    if decision.level == "refuse":
+                        _trace_probe(
+                            probe_trace, lane=name, mode="prompt", outcome="refused",
+                            tokens=0, cost=None, reason=decision.reason,
+                            elapsed=time.monotonic() - started,
+                            redact_keys=store.redact_keys,
+                        )
+                        continue
             timeout = min(float(cfg.run_timeout), store.probe_timeout)
             probe_cfg = dataclasses.replace(cfg, run_timeout=timeout)
             probe_providers = dict(settings.providers)
@@ -726,22 +756,32 @@ def probe_stale_lanes(
             probe_settings = dataclasses.replace(
                 settings, trace="off", providers=probe_providers,
             )
+            outcome: Mapping[str, Any] = {}
             try:
                 params = inspect.signature(prompt_turn).parameters
                 if stop is not None and "stop" in params:
-                    outcome = prompt_turn(probe_settings, probe_cfg, stop=stop)
+                    outcome = prompt_turn(probe_settings, probe_cfg, stop=stop) or {}
                 else:
-                    outcome = prompt_turn(probe_settings, probe_cfg)
+                    outcome = prompt_turn(probe_settings, probe_cfg) or {}
                 if stop is not None and stop.is_set():
                     continue
                 ok = bool(outcome.get("ok"))
                 detail = outcome.get("error") or outcome.get("state")
+                outcome_kind = "ok" if ok else "failed"
             except Exception as exc:  # noqa: BLE001 - a probe failure is a lane observation
                 if stop is not None and stop.is_set():
                     continue
                 ok, detail = False, str(exc)
                 outcome = {}
+                outcome_kind = "error"
+            tokens, cost = _probe_usage(outcome)
             store.record_probe(name, ok, detail=str(detail) if detail else None)
+            _trace_probe(
+                probe_trace, lane=name, mode="prompt", outcome=outcome_kind,
+                tokens=tokens, cost=cost, reason=None if ok else detail,
+                elapsed=time.monotonic() - started,
+                redact_keys=store.redact_keys,
+            )
             usage = outcome.get("usage") if isinstance(outcome, Mapping) else None
             if cfg.driver == "codex" and not isinstance(usage, dict):
                 from .providers.codex import source_codex_home
@@ -767,8 +807,56 @@ def _probe_allowed(cfg: Any) -> bool:
     return True
 
 
-def _probe_local(cfg: Any, store: LaneStatusStore, name: str) -> tuple[bool, str | None]:
+def _probe_usage(outcome: Mapping[str, Any]) -> tuple[int, dict[str, float] | None]:
+    """The probe record's token total and provider cost, from one turn's outcome."""
+    total = 0
+    for key in ("input_tokens", "output_tokens"):
+        value = outcome.get(key)
+        if (isinstance(value, (int, float)) and not isinstance(value, bool)
+                and value > 0 and value != float("inf")):
+            total += int(value)
+    cost = None
+    raw = outcome.get("cost")
+    if isinstance(raw, Mapping):
+        amount = raw.get("provider_usd")
+        if (isinstance(amount, (int, float)) and not isinstance(amount, bool)
+                and amount == amount and amount not in (float("inf"), float("-inf"))):
+            cost = {"provider_usd": float(amount)}
+    return total, cost
+
+
+def _trace_probe(
+    trace: Trace | None,
+    *,
+    lane: str,
+    mode: str,
+    outcome: str,
+    tokens: int,
+    cost: dict[str, float] | None,
+    reason: Any,
+    elapsed: float,
+    redact_keys: tuple[str, ...] = (),
+) -> None:
+    """Append one additive probe record; never let a trace problem stop a probe."""
+    if trace is None:
+        return
+    trace.write(
+        "probe",
+        lane=lane,
+        mode=mode,
+        outcome=outcome,
+        tokens=max(0, int(tokens)),
+        cost=cost,
+        reason=_safe_detail(reason, redact_keys) if reason else None,
+        elapsed_seconds=round(max(0.0, float(elapsed)), 3),
+    )
+
+
+def _probe_local(
+    cfg: Any, store: LaneStatusStore, name: str, *, trace: Trace | None = None,
+) -> tuple[bool, str | None]:
     """Check a local endpoint without ever starting a model prompt."""
+    started = time.monotonic()
     detail = None
     try:
         if cfg.health.kind == "omlx" and cfg.health.url:
@@ -797,6 +885,11 @@ def _probe_local(cfg: Any, store: LaneStatusStore, name: str) -> tuple[bool, str
     except Exception as exc:  # noqa: BLE001 - record a health failure, do not stop other lanes
         ok, detail = False, str(exc)
     store.record_probe(name, ok, detail=detail)
+    _trace_probe(
+        trace, lane=name, mode="health", outcome="ok" if ok else "failed",
+        tokens=0, cost=None, reason=None if ok else detail,
+        elapsed=time.monotonic() - started, redact_keys=store.redact_keys,
+    )
     return ok, detail
 
 
@@ -806,13 +899,15 @@ _SPEND_CACHE: dict[str, dict[str, Any]] = {}
 
 def _spend_record(line: bytes, providers: Mapping[str, Any], now: datetime,
                   totals: dict[str, float]) -> None:
-    if b'"kind"' not in line or b'"run"' not in line:
+    if b'"kind"' not in line or (b'"run"' not in line and b'"probe"' not in line):
         return
     try:
         record = json.loads(line)
     except (TypeError, ValueError):
         return
-    if not isinstance(record, dict) or record.get("kind") != "run":
+    if not isinstance(record, dict) or record.get("kind") not in ("run", "probe"):
+        return
+    if record.get("kind") == "probe" and record.get("mode") != "prompt":
         return
     lane = record.get("lane")
     if lane not in providers:
@@ -839,25 +934,35 @@ _RUN_WEEK_SECONDS = 7 * 86400.0
 
 
 def _run_event(line: bytes) -> tuple[float, str] | None:
-    """(timestamp, lane) for one run record, or None for anything else."""
-    if b'"kind"' not in line or b'"run"' not in line:
+    """(timestamp, lane) for one run-counting record, or None for anything else."""
+    if b'"kind"' not in line or (b'"run"' not in line and b'"probe"' not in line):
         return None
     try:
         record = json.loads(line)
     except (TypeError, ValueError):
         return None
-    if not isinstance(record, dict) or record.get("kind") != "run":
+    if not isinstance(record, dict):
         return None
-    codes = record.get("refused_codes")
-    if (
-        record.get("refusal_code") == "envelope"
-        and record.get("finish_reason") == "no_lane"
-        and ("refused_codes" not in record
-             or (isinstance(codes, list) and all(c == "envelope" for c in codes)))
-    ):
-        # Refused at admission by the envelope and no lane took the run: it
-        # never ran, so it does not use up any lane's run caps. A fallback
-        # lane that ran after an envelope refusal still counts.
+    kind = record.get("kind")
+    if kind == "probe":
+        # A prompt probe that was actually attempted is one run against the
+        # lane. A refused probe, a health probe, or an unobserved lease is not.
+        if (record.get("mode") != "prompt"
+                or record.get("outcome") not in ("ok", "failed", "error")):
+            return None
+    elif kind == "run":
+        codes = record.get("refused_codes")
+        if (
+            record.get("refusal_code") == "envelope"
+            and record.get("finish_reason") == "no_lane"
+            and ("refused_codes" not in record
+                 or (isinstance(codes, list) and all(c == "envelope" for c in codes)))
+        ):
+            # Refused at admission by the envelope and no lane took the run: it
+            # never ran, so it does not use up any lane's run caps. A fallback
+            # lane that ran after an envelope refusal still counts.
+            return None
+    else:
         return None
     lane = record.get("lane")
     if not isinstance(lane, str):
@@ -878,9 +983,14 @@ def _run_age(ts: float, now: datetime) -> float | None:
 
 
 def _run_is_recent(ts: float, now: datetime) -> bool:
-    """Whether a run event belongs in the seven-day cache window."""
+    """Whether a run event belongs in the seven-day cache window.
+
+    A record written moments ago can carry a timestamp a fraction of a second
+    ahead of ``now`` (its ``ts`` is rounded), so allow the same clock skew the
+    status store tolerates instead of dropping it from the cache forever.
+    """
     age = _run_age(ts, now)
-    return age is not None and 0 <= age <= _RUN_WEEK_SECONDS
+    return age is not None and -FUTURE_SKEW_SECONDS <= age <= _RUN_WEEK_SECONDS
 
 
 def _run_counts(settings: Any, now: datetime) -> dict[str, dict[str, int]] | None:
@@ -959,7 +1069,7 @@ def _run_counts(settings: Any, now: datetime) -> dict[str, dict[str, int]] | Non
     counts: dict[str, dict[str, int]] = {}
     for ts, lane in events:
         age = _run_age(ts, now)
-        if age is None or age < 0 or age > _RUN_WEEK_SECONDS:
+        if age is None or age < -FUTURE_SKEW_SECONDS or age > _RUN_WEEK_SECONDS:
             continue
         entry = counts.setdefault(lane, {"day": 0, "week": 0})
         if age <= _RUN_DAY_SECONDS:

@@ -128,7 +128,7 @@ def _lane_probe_loop(stop: threading.Event) -> None:
                     live_by_lane[agent.cfg.name] = live_by_lane.get(agent.cfg.name, 0) + 1
             probe_stale_lanes(
                 settings, registry.lane_status, _prompt_turn,
-                live_by_lane=live_by_lane, stop=stop,
+                live_by_lane=live_by_lane, stop=stop, trace=registry.trace,
             )
         except Exception:  # noqa: BLE001 - an observation must not stop the server
             log.warning("background lane probe failed", exc_info=True)

@@ -1804,9 +1804,10 @@ class AppleContainerBackend:
         volume. Verification must still read the locked files as they are on the
         host, but the worker's other files (including symlinks and files over
         the staging cap) must survive untouched for verification and copy_out.
-        So this removes only the protected paths in place, then extracts a tar
-        of the host's protected files. It never rebuilds the volume from a
-        filtered copy (REVIEW-P3-claude-r2 BLOCKING 1).
+        So this removes the protected paths in place, plus any non-directory
+        ancestor that would divert the extraction, then extracts a tar of the
+        host's protected files. It never rebuilds the volume from a filtered
+        copy (REVIEW-P3-claude-r2 BLOCKING 1).
 
         A baseline protected path that the host deleted since copy_in is
         skipped. One that still exists but cannot be copied safely (a symlink,
@@ -1837,7 +1838,9 @@ class AppleContainerBackend:
                     raise IsolationError(
                         "copy_out_failed", _decode(err).strip() or f"exit {code}"
                     )
-                removals = self._protected_volume_paths(archive, protected)
+                removals = self._protected_volume_paths(
+                    archive, vm.baseline, protected
+                )
                 self._check_cancelled()
                 if removals:
                     self._checked(
@@ -1912,9 +1915,29 @@ class AppleContainerBackend:
 
     @staticmethod
     def _protected_volume_paths(
-        archive_path: Path, protected: Sequence[str]
+        archive_path: Path,
+        baseline: staging.Manifest | None,
+        protected: Sequence[str],
     ) -> list[str]:
-        """The in-volume paths matching a protected pattern, for `rm -rf`."""
+        """The in-volume paths to remove before restoring the protected files.
+
+        A path matching a protected pattern is removed in place, as before.
+        So is any ancestor of a protected baseline file that is not a real
+        directory in the volume: if the worker replaced it with a symlink or a
+        file, extracting the host tar would write through the link or crash
+        (REVIEW-P3-claude-r3 NOTE 1). An ancestor that is absent from the
+        archive is fine; extraction creates it as a real directory.
+        """
+        ancestors: set[str] = set()
+        if baseline is not None:
+            for rel in baseline:
+                if not any(
+                    staging._glob_match(rel, pattern) for pattern in protected
+                ):
+                    continue
+                _, parts = _split_member_name(rel)
+                for index in range(1, len(parts)):
+                    ancestors.add("/".join(parts[:index]))
         paths: set[str] = set()
         with tarfile.open(archive_path, mode="r:*") as archive:
             for member in archive:
@@ -1923,7 +1946,7 @@ class AppleContainerBackend:
                     continue
                 if any(
                     staging._glob_match(normalised, pattern) for pattern in protected
-                ):
+                ) or (normalised in ancestors and not member.isdir()):
                     paths.add("/workspace/" + normalised)
         return sorted(paths)
 

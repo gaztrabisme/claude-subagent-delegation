@@ -5,9 +5,9 @@ from __future__ import annotations
 import json
 
 import pytest
-from subagent.vm import SpawnRefused
 
 from subagent.telemetry.trace import KINDS, Trace
+from subagent.vm import SpawnRefused
 
 from ..test_trace_schema import REQUIRED, problems
 from .conftest import GOOD, HOST_SECRETS, OTHER, TAG, TOKEN

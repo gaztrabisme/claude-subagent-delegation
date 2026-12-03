@@ -1,0 +1,19 @@
+# Security Re-Review (Round 4): P1a Staging (`src/subagent/staging.py`)
+
+Scope: `git diff 977642d HEAD -- src/subagent/staging.py` (L652-678: C1 collision check + deletes-before-writes) against `REVIEW-P1a-claude.md` (C1) and `tests/p1a_staging_r4/CONTRACT.md`.
+
+## Verdict: REVISE (2 blocking)
+
+Core C1 scenarios are fixed: case-only and NFC/NFD renames keep the file via deletes-before-writes, simple two-create / unchanged-baseline collisions are refused, collision buckets group only matching `_casefolded_name(rel)` (no unrelated paths swept in), and deletes-before-writes does not newly break dir->file swaps (same pre-existing C10 behaviour; improves case-changed file->dir). However, two blocking bugs in the new C1 block (`staging.py:652-678`) cause host-side file overwrite or file loss.
+
+## Findings
+
+| ID | Sev | Where | What | Repro | Fix |
+|---|---|---|---|---|---|
+| N4-1 | blocking | `src/subagent/staging.py:654-657` | `baseline_unchanged_folds` checks `if rel not in changes:`, omitting baseline files whose change was **refused** at L627-649 (still present on `dst`, not in `pending`). A write to a case/NFC-colliding name bypasses C1 and overwrites the refused/protected baseline file on APFS (allowlist bypass and symlink-refusal bypass). | (a) Baseline `dst` (APFS) has `src/secret.py`; `allowed_write_paths=["src/Secret.py"]` (or `["Src/**"]`). In Linux `staged`, unlink or edit `src/secret.py` and create `src/Secret.py`. `src/secret.py` enters `changes`, is refused at L648, omitted from `baseline_unchanged_folds`, and `src/Secret.py` overwrites `dst/src/secret.py`. (b) With `["**"]`, replace `staged/foo.py` with symlink and create `staged/Foo.py`: `foo.py` is refused at L639, `Foo.py` overwrites `dst/foo.py`. | Track `pending_rels = {rel for rel, _ in pending}` and populate `baseline_unchanged_folds` for `rel in known if rel not in pending_rels` (every baseline entry neither deleted nor written in `pending`). |
+| N4-2 | blocking | `src/subagent/staging.py:661-677` | `fold_refused` collects only `written_rels` and L671 drops exact `rel in fold_refused`, leaving any matching case/NFC **delete** in `pending`. When a rename's replacement writes collide and are refused by C1, L693 still unlinks the baseline file in `dst`, permanently losing it (half-applied refusal). | Baseline `dst` has `foo.py` (`"orig\n"`). In Linux `staged`, unlink `foo.py` and create both `Foo.py` (`"1\n"`) and `FOO.py` (`"2\n"`) (or NFC + NFD `é.py` replacing `É.py`) with `allowed_write_paths=["**"]`. C1 refuses `Foo.py` and `FOO.py`, keeps `("foo.py", True)`, and deletes `dst/foo.py` (`applied=['foo.py']`, `dst` empty). | Compute `refused_folds = {_casefolded_name(r) for r in fold_refused}` and refuse every `pending` item (delete or write) with `_casefolded_name(rel) in refused_folds`. |
+| N4-3 | non-blocking | `src/subagent/staging.py:625-678` | Same lost-file shape when the write side of a case/NFC rename is refused *before* C1 (symlink L638, oversized `scan_refused`/L641, or out-of-glob L647) while the delete passes L647: `dst/foo.py` is unlinked while `Foo.py` is refused (pre-existing at 977642d, unlike in-place symlink/oversized replacements which preserve `dst`). | Baseline `foo.py`; `allowed_write_paths=["foo.py"]` (or `["**"]` with `Foo.py` symlink/oversized); rename `foo.py` -> `Foo.py`. `Foo.py` is refused, `foo.py` is deleted from `dst`. | Extend `refused_folds` to also include `_casefolded_name(r)` for refused non-delete paths `r` in `report.refused` (`r in current or r in scan_refused`), holding back any pending delete with the same fold. |
+
+## Verification note
+
+Check both N4-1 and N4-2 with locked tests on a case-sensitive staged tree (Linux `gpubox` / macOS `cs_volume`) against APFS `dst`: (1) refused baseline delete/edit + colliding allowed create leaves baseline untouched and refuses the create; (2) baseline delete + two colliding creates refuses all three and leaves baseline untouched.

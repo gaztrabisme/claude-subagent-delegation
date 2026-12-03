@@ -649,6 +649,34 @@ def copy_out(
             continue
         pending.append((rel, item is None))
 
+    # C1: refuse written paths that collide after casefold/NFC normalization.
+    written_rels = [rel for rel, is_delete in pending if not is_delete]
+    baseline_unchanged_folds: set[str] = set()
+    for rel in known:
+        if rel not in changes:
+            baseline_unchanged_folds.add(_casefolded_name(rel))
+    by_fold: dict[str, list[str]] = {}
+    for rel in written_rels:
+        by_fold.setdefault(_casefolded_name(rel), []).append(rel)
+    fold_refused: set[str] = set()
+    for rels in by_fold.values():
+        if len(rels) > 1:
+            fold_refused.update(rels)
+    for rel in written_rels:
+        if _casefolded_name(rel) in baseline_unchanged_folds:
+            fold_refused.add(rel)
+    if fold_refused:
+        kept: list[tuple[str, bool]] = []
+        for rel, is_delete in pending:
+            if rel in fold_refused:
+                report.refused[rel] = (
+                    "path collides after casefold/NFC normalization"
+                )
+            else:
+                kept.append((rel, is_delete))
+        pending = kept
+    pending.sort(key=lambda item: (0 if item[1] else 1, item[0]))
+
     if not pending:
         return report
     try:

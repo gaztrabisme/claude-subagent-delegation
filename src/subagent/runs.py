@@ -1918,6 +1918,11 @@ class Agent:
             return
         if run.pre_run is not None:
             run.pre_run()
+        from .container_driver import is_container_lane
+
+        if is_container_lane(self.cfg):
+            self._execute_container(run)
+            return
         if run.route:
             if not self._route(run):
                 self._run_pre_verify(run)
@@ -2019,6 +2024,192 @@ class Agent:
         else:
             run.state = COMPLETED_UNVERIFIED
         self._finish(run)
+
+    def _container_worktree_refusal(self) -> tuple[str, str] | None:
+        """Why this workspace is not a package worktree copy_out may write into."""
+        path = Path(self.workspace)
+        if (path / ".git").is_dir():
+            return ("worktree_is_main_checkout",
+                    f"{path} is a main checkout, not a dedicated worktree")
+        if not (path / ".git").is_file():
+            return ("worktree_not_registered", f"{path} is not a linked git worktree")
+        if path.resolve() == Path(self.settings.workspace).resolve():
+            return ("worktree_not_registered",
+                    f"{path} is the configured workspace, not a package worktree")
+        return None
+
+    @staticmethod
+    def _remaining_seconds(run: Run) -> float | None:
+        return None if run.deadline is None else max(0.0, run.deadline - _now())
+
+    def _execute_container(self, run: Run) -> None:
+        """One container-lane run: gate, worker, offline verify, registered copy_out.
+
+        Failure anywhere is a failed run. There is no host fallback: a container
+        lane whose backend or spawn gate refuses is never run on the host.
+        """
+        from . import container_driver
+        from .loop.detect import detect as detect_tests
+        from .vm import AppleContainerBackend, IsolationError, WorktreeRegistry
+
+        cfg = self.cfg
+        run.lane = cfg.name
+        # The trace's provider is the lane's provider name (CONTRACT section 7).
+        run.provider = cfg.name
+        run.driver = self.driver.name
+        run.guard = "container"
+        run.attempted_lane = cfg.name
+        self._set_active_lane(cfg.name)
+
+        def fail(reason: str, detail: str = "") -> None:
+            if run.done.is_set():
+                return
+            run.state = FAILED
+            run.error = f"{reason}: {detail}" if detail else reason
+            run.finish_reason = "refused"
+            self._run_pre_verify(run)
+            self._finish(run)
+
+        refused = self._container_worktree_refusal()
+        if refused is not None:
+            fail(*refused)
+            return
+        if not cfg.base_url:
+            fail("no_base_url", "container lanes need a provider base URL")
+            return
+        if not cfg.api_key():
+            if run.done.is_set():
+                return
+            run.state = FAILED
+            run.error = self._missing_key(cfg)
+            run.finish_reason = "auth"
+            self._run_pre_verify(run)
+            self._finish(run)
+            return
+
+        registry = getattr(self, "_worktree_registry", None)
+        if registry is None:
+            registry = self._worktree_registry = WorktreeRegistry()
+        registry.register(self.workspace)
+        backend = AppleContainerBackend(
+            self.settings.vm, trace=self.trace, worktrees=registry
+        )
+        token = secrets.token_hex(16)
+        vm = None
+        proxy = None
+        try:
+            verify_tag = container_driver.verify_image_tag(cfg, self.settings.vm)
+            backend.check_image_tag(self.workspace, self.settings.vm.image_tag)
+            if verify_tag != self.settings.vm.image_tag:
+                backend.check_image_tag(self.workspace, verify_tag)
+            for slot in range(1, self.settings.vm.slots + 1):
+                try:
+                    vm = backend.create(slot, self.workspace, slot_token=token)
+                    break
+                except IsolationError as exc:
+                    if exc.reason == "slot_in_use":
+                        continue
+                    raise
+            if vm is None:
+                raise IsolationError("slot_in_use", "every slot is in use")
+            backend.check_spawn(vm)
+            backend.copy_in(vm)
+            route = container_driver.worker_route(cfg)
+            proxy = backend.bridge_proxy(
+                vm, [route], **container_driver.PROXY_CAPS
+            )
+            proxy.start()
+            argv = container_driver.worker_argv(
+                cfg, self.settings, run.prompt, self.model,
+                resume=self.session_id,
+                max_steps=self._step_limit_for(run, cfg),
+            )
+            env = container_driver.worker_env(cfg, self.settings)
+            with self._dispatch_lock:
+                if self._closing:
+                    return
+                self._current = container_driver.ContainerRun(backend)
+            try:
+                result = backend.run(
+                    vm, argv, env=env, timeout=self._remaining_seconds(run)
+                )
+            finally:
+                self._current = None
+            meter = _Meter(0, _now())
+            for event in container_driver.parse_events(result):
+                meter.see(event, _now())
+                self._ingest(run, event)
+            self._account(run, meter)
+            run.result_text = run.final_response
+            if self._closing or run.trip or run.state in TERMINAL_STATES:
+                return
+
+            run.phase = PHASE_VERIFYING
+            command = run.verification or self.delegate_verification or ""
+            if command:
+                started = time.time()
+                checked = backend.verify(
+                    dataclasses.replace(vm, image_tag=verify_tag),
+                    ["sh", "-c", command],
+                    timeout=self._remaining_seconds(run),
+                )
+                output = (checked.stdout + checked.stderr).strip()
+                passed = checked.exit_code == 0
+                from .loop.detect import parse_test_counts
+
+                run.verification_result = VerificationResult(
+                    command,
+                    passed,
+                    "exit 0" if passed else f"exited {checked.exit_code}",
+                    checked.exit_code,
+                    output,
+                    parse_test_counts(output) if output else None,
+                    time.time() - started,
+                )
+            else:
+                run.verification_result = VerificationResult(
+                    "", False, "no verification command was given"
+                )
+
+            protected: list[str] = []
+            try:
+                profile = detect_tests(self.workspace, self.settings.loop)
+                protected = list(dict.fromkeys(profile.get("test_globs") or ()))
+            except Exception:  # noqa: BLE001 - protection falls back to config
+                protected = list(self.settings.loop.extra_protected)
+            backend.copy_out(vm, allowed_write_paths=["**"], protected=protected)
+            if run.state == WORKING:
+                run.state = (
+                    COMPLETED if run.verification_result.passed
+                    else COMPLETED_UNVERIFIED
+                )
+        except IsolationError as exc:
+            if not run.done.is_set():
+                run.state = FAILED
+                run.error = str(exc)
+                run.finish_reason = "error"
+        except Exception as exc:  # noqa: BLE001 - a run never crashes the agent
+            log.warning("container run %s failed", run.run_id, exc_info=True)
+            if not run.done.is_set():
+                run.state = FAILED
+                run.error = redact_secrets(
+                    f"{type(exc).__name__}: {exc}", self.settings.leaked_keys
+                )
+                run.finish_reason = "error"
+        finally:
+            if vm is not None:
+                try:
+                    backend.destroy(vm)
+                except Exception:  # noqa: BLE001 - destruction never masks the outcome
+                    log.warning("container destroy failed for %s", run.run_id, exc_info=True)
+            if proxy is not None:
+                with contextlib.suppress(Exception):
+                    proxy.stop()
+            self._current = None
+            self._set_active_lane(None)
+            self._run_pre_verify(run)
+            if not run.done.is_set():
+                self._finish(run)
 
     def _run_pre_verify(self, run: Run) -> None:
         """Call the run's pre_verify hook once and store its return.

@@ -20,6 +20,7 @@ import shutil
 import subprocess
 import tarfile
 import tempfile
+import threading
 import time
 import unicodedata
 from collections.abc import Iterator, Mapping, Sequence
@@ -43,6 +44,7 @@ REFUSAL_REASONS = frozenset({
     "slot_out_of_range",
     "slot_in_use",
     "worktree_missing",
+    "worktree_not_registered",
     "worktree_is_main_checkout",
     "network_missing",
     "network_not_internal",
@@ -99,6 +101,8 @@ def _size_bytes(value: object, *, maximum: int | None = None) -> int:
 
 def _safe_image_ref(value: object) -> bool:
     if not isinstance(value, str) or not value or "@" in value:
+        return False
+    if value.startswith("-") or any(char.isspace() for char in value):
         return False
     if _IMAGE_ID_RE.fullmatch(value):
         return False
@@ -254,6 +258,45 @@ def load_image_lock(path: Path) -> dict[str, str]:
             raise ImageLockError("lock_invalid", f"{source} has a malformed digest for {tag!r}")
         result[tag] = digest
     return result
+
+
+class WorktreeRegistry:
+    """The package worktrees a container copy_out may write into.
+
+    Membership compares resolved paths, so a symlink alias of a registered
+    worktree is that worktree.
+    """
+
+    def __init__(self) -> None:
+        self._paths: set[Path] = set()
+        self._lock = threading.Lock()
+
+    @staticmethod
+    def _key(path: str | Path) -> Path:
+        return Path(path).resolve()
+
+    def register(self, path: str | Path) -> None:
+        with self._lock:
+            self._paths.add(self._key(path))
+
+    def unregister(self, path: str | Path) -> None:
+        with self._lock:
+            self._paths.discard(self._key(path))
+
+    def __contains__(self, path: object) -> bool:
+        if not isinstance(path, (str, os.PathLike)):
+            return False
+        try:
+            key = self._key(path)
+        except OSError:
+            return False
+        with self._lock:
+            return key in self._paths
+
+    def __len__(self) -> int:
+        with self._lock:
+            return len(self._paths)
+
 
 
 def render_pf_anchor(slots: int, *, proxy_port: int, subnet_base: str = "10.77") -> str:
@@ -603,9 +646,18 @@ def _extract_host_tar(
 class AppleContainerBackend:
     """The four-call isolation backend over the unprivileged `container` CLI."""
 
-    def __init__(self, config: VmConfig, *, trace: Trace | None = None) -> None:
+    def __init__(
+        self,
+        config: VmConfig,
+        *,
+        trace: Trace | None = None,
+        worktrees: WorktreeRegistry | None = None,
+    ) -> None:
         self.config = config
         self.trace = trace
+        self.worktrees = worktrees
+        self._active_process: subprocess.Popen[bytes] | None = None
+        self._active_name: str | None = None
 
     # --- process plumbing -------------------------------------------------
 
@@ -1032,6 +1084,46 @@ class AppleContainerBackend:
             vm, network=True, canary=self.config.canary == "live"
         )
 
+    def check_image(self, vm: VmSlot, image_tag: str) -> GateResult:
+        """Gate one additional local image by tag and locked digest, no network."""
+        return self.check_image_tag(vm.worktree, image_tag)
+
+    def check_image_tag(self, worktree: Path, image_tag: str) -> GateResult:
+        """Gate an image before any slot resource exists.
+
+        The verification container may use a different image from the worker's;
+        both are gated first so a bad image cannot leave resources behind.
+        """
+        self._cli_path()
+        self._check_image_ref(image_tag)
+        probe = VmSlot(
+            slot=1,
+            network=_network_name(1),
+            volume=_volume_name(1),
+            subnet=f"{self.config.subnet_base}.1.0/29",
+            gateway=f"{self.config.subnet_base}.1.1",
+            guest_ip=f"{self.config.subnet_base}.1.2",
+            proxy_port=self.config.proxy_port,
+            worktree=Path(worktree),
+            image_tag=image_tag,
+        )
+        lock = self._image_lock(probe)
+        if image_tag not in lock:
+            raise SpawnRefused(
+                "image_unlocked", f"tag {image_tag!r} is not in the image lock"
+            )
+        digest = self._image_gate(probe, lock[image_tag])
+        return GateResult(digest, probe.subnet, probe.gateway)
+
+    def cancel(self) -> None:
+        """Kill the container run this backend currently has attached, if any."""
+        process, name = self._active_process, self._active_name
+        if process is not None and process.poll() is None:
+            with contextlib.suppress(OSError):
+                process.kill()
+        if name is not None:
+            self._stop_by_name(name)
+
     def _gate_call(self, vm: VmSlot, *, network: bool, canary: bool) -> GateResult:
         started = time.monotonic()
         try:
@@ -1256,6 +1348,7 @@ class AppleContainerBackend:
             )
         except OSError as exc:
             raise IsolationError("spawn_failed", f"cannot start container: {exc}") from exc
+        self._active_process, self._active_name = process, name
         timed_out = False
         try:
             out, err = process.communicate(timeout=timeout)
@@ -1267,6 +1360,8 @@ class AppleContainerBackend:
                 out, err = process.communicate(timeout=5)
             except subprocess.TimeoutExpired:
                 out, err = b"", b""
+        finally:
+            self._active_process, self._active_name = None, None
         stdout = _decode(out)
         stderr = _decode(err)
         if vm.slot_token:
@@ -1461,10 +1556,11 @@ class AppleContainerBackend:
     def copy_out(
         self, vm: VmSlot, *, allowed_write_paths: Sequence[str],
         allow_agent_files: bool = False,
+        protected: Sequence[str] = (),
     ) -> staging.CopyOutReport:
         started = time.monotonic()
-        if vm.baseline is None:
-            exc = IsolationError("no_baseline", "copy_out needs a completed copy_in")
+
+        def refuse(exc: IsolationError) -> None:
             self._trace(
                 "copy_out", vm.slot, outcome="refused", reason=exc.reason,
                 network=vm.network, volume=vm.volume, image=vm.image_tag,
@@ -1472,18 +1568,19 @@ class AppleContainerBackend:
                 secret=vm.slot_token,
             )
             raise exc
+
+        if self.worktrees is not None and vm.worktree not in self.worktrees:
+            refuse(IsolationError(
+                "worktree_not_registered",
+                f"{vm.worktree} is not a registered package worktree",
+            ))
+        if vm.baseline is None:
+            refuse(IsolationError("no_baseline", "copy_out needs a completed copy_in"))
         if (vm.worktree / ".git").is_dir():
-            exc = IsolationError(
+            refuse(IsolationError(
                 "worktree_is_main_checkout",
                 f"{vm.worktree} became a main checkout after create",
-            )
-            self._trace(
-                "copy_out", vm.slot, outcome="refused", reason=exc.reason,
-                network=vm.network, volume=vm.volume, image=vm.image_tag,
-                elapsed=time.monotonic() - started, detail=exc.detail,
-                secret=vm.slot_token,
-            )
-            raise exc
+            ))
         stage_root: Path | None = None
         helper = _xfer_name(vm.slot)
         try:
@@ -1511,6 +1608,11 @@ class AppleContainerBackend:
                 )
             finally:
                 self._remove_container(helper)
+            if protected:
+                for entry in sorted(stage.rglob("*")):
+                    rel = entry.relative_to(stage).as_posix()
+                    if any(staging._glob_match(rel, pattern) for pattern in protected):
+                        refused.setdefault(rel, "path is protected by the loop")
             report = staging.copy_out(
                 stage,
                 vm.worktree,

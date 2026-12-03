@@ -10,6 +10,7 @@ operator-built lock file.
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import io
 import json
 import os
@@ -61,6 +62,7 @@ REFUSAL_REASONS = frozenset({
     "canary_failed",
     "env_refused",
     "token_invalid",
+    "protected_unrestorable",
 })
 
 _MARKERS = ("KEY", "TOKEN", "SECRET", "PASSWORD")
@@ -152,6 +154,9 @@ class VmConfig:
     canary_timeout: float = 15.0
     cli_timeout: float = 120.0
     copy_out_max_bytes: int = 2 * 1024**3
+    # The package worktrees production container runs may copy back into. Empty
+    # by default: a container lane needs an operator to register its target.
+    package_worktrees: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
         if type(self.slots) is not int or not 1 <= self.slots <= 32:
@@ -194,6 +199,24 @@ class VmConfig:
             raise VmConfigError(
                 "copy_out_max_bytes must be an integer from 1 to 8 GiB"
             )
+        raw_worktrees = self.package_worktrees
+        if isinstance(raw_worktrees, str) or not isinstance(
+            raw_worktrees, (list, tuple)
+        ):
+            raise VmConfigError(
+                "package_worktrees must be a list of absolute path strings"
+            )
+        worktrees = list(raw_worktrees)
+        for item in worktrees:
+            if (
+                not isinstance(item, str)
+                or not item
+                or not Path(item).is_absolute()
+            ):
+                raise VmConfigError(
+                    "package_worktrees must be a list of absolute path strings"
+                )
+        object.__setattr__(self, "package_worktrees", tuple(worktrees))
 
     @classmethod
     def from_table(cls, table: Mapping[str, Any]) -> VmConfig:
@@ -483,6 +506,51 @@ def _member_refusal(member: tarfile.TarInfo, max_member_bytes: int) -> str:
     return ""
 
 
+def _member_digest(
+    archive: tarfile.TarFile, member: tarfile.TarInfo
+) -> str | None:
+    """Hash one regular member without extracting it; None when unreadable."""
+    try:
+        source = archive.extractfile(member)
+    except (OSError, tarfile.TarError):
+        return None
+    if source is None:
+        return None
+    digest = hashlib.sha256()
+    try:
+        with source:
+            while True:
+                chunk = source.read(1 << 20)
+                if not chunk:
+                    break
+                digest.update(chunk)
+    except (OSError, tarfile.TarError):
+        return None
+    return digest.hexdigest()
+
+
+def _staged_matches_baseline(target: Path, expected: object) -> bool:
+    """Whether *target* is the regular baseline file, byte for byte."""
+    if getattr(expected, "kind", None) != "file":
+        return False
+    try:
+        fd = os.open(target, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+    except OSError:
+        return False
+    digest = hashlib.sha256()
+    try:
+        while True:
+            chunk = os.read(fd, 1 << 20)
+            if not chunk:
+                break
+            digest.update(chunk)
+    except OSError:
+        return False
+    finally:
+        os.close(fd)
+    return digest.hexdigest() == getattr(expected, "sha256", None)
+
+
 _COLLISION_REASON = "path collides after casefold/NFC normalization"
 _BELOW_REFUSED_REASON = "member is below a refused path"
 
@@ -494,7 +562,7 @@ def _extract_host_tar(
     max_member_bytes: int,
     max_total_bytes: int,
     baseline: Mapping[str, object] | None = None,
-) -> dict[str, str]:
+) -> tuple[dict[str, str], set[str]]:
     """Extract safe regular files/directories, listing every refused member by name.
 
     The tar is read from a file, never from memory. The sum of the members'
@@ -506,12 +574,18 @@ def _extract_host_tar(
     same host path (NFC then casefold, per component), including a new member
     that is a case twin of a baseline path, are refused as a group so the
     first-seen spelling cannot overwrite the other on a case-insensitive host.
+
+    A regular member over the per-file cap whose bytes still match the baseline
+    is returned in the second value instead of being refused: it is unchanged,
+    so it neither needs staging nor may become a host delete (P3 r3, BLOCKING 1).
     """
     root.mkdir(parents=True, exist_ok=True)
     base = root.resolve()
+    baseline_entries = baseline or {}
     refused: dict[str, str] = {}
     total = 0
     entries: list[tuple[tarfile.TarInfo, str, tuple[str, ...], str]] = []
+    large_unchanged: set[int] = set()
 
     # First pass: read only. Nothing is created under ``root`` until every
     # collision group and every unsafe member is known.
@@ -533,13 +607,20 @@ def _extract_host_tar(
                 continue
             if not parts:
                 continue  # the archive's "." / "./" root entry
-            entries.append(
-                (member, normalised, parts,
-                 _member_refusal(member, max_member_bytes))
-            )
+            reason = _member_refusal(member, max_member_bytes)
+            index = len(entries)
+            entries.append((member, normalised, parts, reason))
+            expected = baseline_entries.get(normalised)
+            if (
+                reason == "file exceeds the size cap"
+                and getattr(expected, "kind", None) == "file"
+                and _member_digest(archive, member)
+                == getattr(expected, "sha256", None)
+            ):
+                large_unchanged.add(index)
 
     baseline_by_fold: dict[str, set[str]] = {}
-    for rel in baseline or ():
+    for rel in baseline_entries:
         baseline_by_fold.setdefault(_folded_member_path(rel), set()).add(rel)
 
     groups: dict[str, list[int]] = {}
@@ -559,7 +640,7 @@ def _extract_host_tar(
                 refused.setdefault(rel, _COLLISION_REASON)
 
     for index, (_, normalised, _, reason) in enumerate(entries):
-        if index in collided or not reason:
+        if index in collided or not reason or index in large_unchanged:
             continue
         refused.setdefault(normalised, reason)
 
@@ -577,12 +658,23 @@ def _extract_host_tar(
         ):
             refused[normalised] = _BELOW_REFUSED_REASON
 
+    unchanged = {
+        entries[index][1]
+        for index in large_unchanged
+        if entries[index][1] not in refused
+    }
+
     # Second pass: write only the members that survived the first pass. Every
     # file is created exclusively and is never unlinked by name afterwards.
     with tarfile.open(archive_path, mode="r:*") as archive:
         for member in archive:
             normalised, parts = _split_member_name(member.name)
-            if normalised is None or not parts or normalised in refused:
+            if (
+                normalised is None
+                or not parts
+                or normalised in refused
+                or normalised in unchanged
+            ):
                 continue
             try:
                 target = base.joinpath(*parts).resolve()
@@ -640,7 +732,7 @@ def _extract_host_tar(
                     f"cannot write member on host: "
                     f"{getattr(exc, 'strerror', None) or exc}"
                 )
-    return refused
+    return refused, unchanged
 
 
 class AppleContainerBackend:
@@ -1617,7 +1709,7 @@ class AppleContainerBackend:
                     raise IsolationError(
                         "copy_out_failed", _decode(err).strip() or f"exit {code}"
                     )
-                refused = _extract_host_tar(
+                refused, unchanged = _extract_host_tar(
                     archive,
                     stage,
                     max_member_bytes=staging.DEFAULT_MAX_FILE_BYTES,
@@ -1627,22 +1719,42 @@ class AppleContainerBackend:
             finally:
                 self._remove_container(helper)
             if protected:
-                # Every baseline path matching a protected pattern is refused,
-                # whether or not it still exists in the volume. Otherwise a
-                # worker's delete/rename would arrive as a delete of the host
-                # file (r1 finding 2).
-                for rel in vm.baseline:
-                    if any(staging._glob_match(rel, pattern) for pattern in protected):
-                        refused.setdefault(rel, "path is protected by the loop")
+                # A protected baseline path is refused when the volume no
+                # longer holds the host's file: a worker edit, delete or
+                # rename must never reach the host. An unchanged path needs no
+                # refusal, so a run that restored it reports nothing (r3 item 1).
+                for rel, entry in vm.baseline.entries.items():
+                    if not any(
+                        staging._glob_match(rel, pattern) for pattern in protected
+                    ):
+                        continue
+                    if rel in unchanged:
+                        continue
+                    if _staged_matches_baseline(stage / rel, entry):
+                        continue
+                    refused.setdefault(rel, "path is protected by the loop")
+                # A protected path the worker added is dropped, never returned.
                 for entry in sorted(stage.rglob("*")):
+                    if entry.is_dir() and not entry.is_symlink():
+                        continue
                     rel = entry.relative_to(stage).as_posix()
-                    if any(staging._glob_match(rel, pattern) for pattern in protected):
+                    if rel in vm.baseline.entries:
+                        continue
+                    if any(
+                        staging._glob_match(rel, pattern) for pattern in protected
+                    ):
                         refused.setdefault(rel, "path is protected by the loop")
             self._check_cancelled()
+            apply_baseline = vm.baseline
+            if unchanged:
+                apply_baseline = staging.Manifest({
+                    rel: entry for rel, entry in vm.baseline.entries.items()
+                    if rel not in unchanged
+                })
             report = staging.copy_out(
                 stage,
                 vm.worktree,
-                vm.baseline,
+                apply_baseline,
                 allowed_write_paths=allowed_write_paths,
                 allow_agent_files=allow_agent_files,
                 refused=refused,
@@ -1686,14 +1798,21 @@ class AppleContainerBackend:
     def restore_protected(
         self, vm: VmSlot, protected: Sequence[str]
     ) -> None:
-        """Replace the volume's protected paths with the host worktree's copies.
+        """Put the host worktree's protected files back inside the volume only.
 
         A worker may rewrite, delete, rename or add a protected file inside the
-        volume. Verification must still read the locked files as they are on
-        the host, so the volume is staged on the host, every protected path is
-        pruned and refilled from the current host worktree, and the volume is
-        replaced from that stage. Unprotected worker work is preserved and is
-        therefore still what the acceptance command tests.
+        volume. Verification must still read the locked files as they are on the
+        host, but the worker's other files (including symlinks and files over
+        the staging cap) must survive untouched for verification and copy_out.
+        So this removes only the protected paths in place, then extracts a tar
+        of the host's protected files. It never rebuilds the volume from a
+        filtered copy (REVIEW-P3-claude-r2 BLOCKING 1).
+
+        A baseline protected path that the host deleted since copy_in is
+        skipped. One that still exists but cannot be copied safely (a symlink,
+        a directory, a path outside the worktree) fails closed with
+        ``protected_unrestorable``: verification must not silently run with
+        fewer locked tests.
         """
         if not protected:
             return
@@ -1701,7 +1820,9 @@ class AppleContainerBackend:
         stage_root = self._temp_dir()
         helper = _xfer_name(vm.slot)
         try:
-            stage = stage_root / "stage"
+            stage = stage_root / "protected"
+            stage.mkdir()
+            self._stage_protected(vm.worktree, stage, vm.baseline, protected)
             archive = stage_root / "volume.tar"
             self._gate(vm, network=False, canary=False)
             self._check_cancelled()
@@ -1716,25 +1837,19 @@ class AppleContainerBackend:
                     raise IsolationError(
                         "copy_out_failed", _decode(err).strip() or f"exit {code}"
                     )
-                _extract_host_tar(
-                    archive,
-                    stage,
-                    max_member_bytes=staging.DEFAULT_MAX_FILE_BYTES,
-                    max_total_bytes=self.config.copy_out_max_bytes,
-                    baseline=vm.baseline,
-                )
-                self._prune_protected(stage, protected)
-                self._overlay_protected(vm.worktree, stage, vm.baseline, protected)
+                removals = self._protected_volume_paths(archive, protected)
                 self._check_cancelled()
-                self._checked(
-                    ["exec", helper, "find", "/workspace", "-mindepth", "1", "-delete"],
-                    "copy_in_failed",
-                )
-                self._checked(
-                    ["exec", "-i", helper, "tar", "-xf", "-", "-C", "/workspace"],
-                    "copy_in_failed",
-                    data=_tar_dir(stage),
-                )
+                if removals:
+                    self._checked(
+                        ["exec", helper, "rm", "-rf", "--", *removals],
+                        "copy_in_failed",
+                    )
+                if any(stage.iterdir()):
+                    self._checked(
+                        ["exec", "-i", helper, "tar", "-xf", "-", "-C", "/workspace"],
+                        "copy_in_failed",
+                        data=_tar_dir(stage),
+                    )
                 self._checked(
                     ["exec", helper, "chown", "-R", self.config.user, "/workspace"],
                     "copy_in_failed",
@@ -1745,53 +1860,72 @@ class AppleContainerBackend:
             shutil.rmtree(stage_root, ignore_errors=True)
 
     @staticmethod
-    def _prune_protected(stage: Path, protected: Sequence[str]) -> None:
-        """Drop every protected path (files, directories, worker additions)."""
-        for entry in sorted(stage.rglob("*"), key=lambda p: len(p.parts), reverse=True):
-            rel = entry.relative_to(stage).as_posix()
-            if not any(staging._glob_match(rel, pattern) for pattern in protected):
-                continue
-            if entry.is_dir() and not entry.is_symlink():
-                shutil.rmtree(entry, ignore_errors=True)
-            else:
-                with contextlib.suppress(OSError):
-                    entry.unlink()
-
-    @staticmethod
-    def _overlay_protected(
+    def _stage_protected(
         source: Path,
         stage: Path,
         baseline: staging.Manifest | None,
         protected: Sequence[str],
     ) -> None:
-        """Copy the host's protected files over the staged volume."""
+        """Collect the host's protected regular files, failing closed otherwise."""
         if baseline is None:
             return
         try:
             root = Path(source).resolve()
         except OSError as exc:
             raise IsolationError(
-                "copy_in_failed", f"cannot resolve the worktree: {exc}"
+                "protected_unrestorable",
+                f"cannot resolve the worktree: {exc}",
             ) from exc
         for rel in baseline:
             if not any(staging._glob_match(rel, pattern) for pattern in protected):
                 continue
             candidate = root / rel
+            if candidate.is_symlink():
+                raise IsolationError(
+                    "protected_unrestorable", f"{rel} is a symlink"
+                )
             try:
-                if candidate.is_symlink():
-                    continue
                 resolved = candidate.resolve()
-                if resolved != root and root not in resolved.parents:
-                    continue
-                if not resolved.is_file():
-                    continue
-                target = stage / rel
-                target.parent.mkdir(parents=True, exist_ok=True)
+            except OSError as exc:
+                raise IsolationError(
+                    "protected_unrestorable", f"cannot resolve {rel}: {exc}"
+                ) from exc
+            if resolved != root and root not in resolved.parents:
+                raise IsolationError(
+                    "protected_unrestorable",
+                    f"{rel} resolves outside the worktree",
+                )
+            if not resolved.exists():
+                continue  # the host deleted it since copy_in: nothing to restore
+            if not resolved.is_file():
+                raise IsolationError(
+                    "protected_unrestorable", f"{rel} is not a regular file"
+                )
+            target = stage / rel
+            target.parent.mkdir(parents=True, exist_ok=True)
+            try:
                 shutil.copy2(resolved, target)
             except OSError as exc:
                 raise IsolationError(
-                    "copy_in_failed", f"cannot restore {rel}: {exc}"
+                    "protected_unrestorable", f"cannot copy {rel}: {exc}"
                 ) from exc
+
+    @staticmethod
+    def _protected_volume_paths(
+        archive_path: Path, protected: Sequence[str]
+    ) -> list[str]:
+        """The in-volume paths matching a protected pattern, for `rm -rf`."""
+        paths: set[str] = set()
+        with tarfile.open(archive_path, mode="r:*") as archive:
+            for member in archive:
+                normalised, parts = _split_member_name(member.name)
+                if not parts:
+                    continue
+                if any(
+                    staging._glob_match(normalised, pattern) for pattern in protected
+                ):
+                    paths.add("/workspace/" + normalised)
+        return sorted(paths)
 
     def bridge_proxy(
         self,

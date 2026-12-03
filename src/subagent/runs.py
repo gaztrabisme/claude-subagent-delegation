@@ -3258,6 +3258,22 @@ class Registry:
             )
             self._reaper.start()
 
+    @classmethod
+    def from_settings(cls, settings: Settings, **kwargs: Any) -> Registry:
+        """A registry whose worktrees come only from ``[vm].package_worktrees``.
+
+        Production entry points use this: a container run may copy back only
+        into a worktree the operator listed in the config, never into one the
+        run itself selected (r3 item 5).
+        """
+        from .vm import WorktreeRegistry
+
+        worktrees = WorktreeRegistry()
+        for path in settings.vm.package_worktrees:
+            worktrees.register(path)
+        kwargs["worktrees"] = worktrees
+        return cls(settings, **kwargs)
+
     # Longest sleep of the reaper: a run past its run_timeout or idle_timeout is
     # stopped within about this long, plus end_run's own kill window.
     REAP_DEADLINE_STEP = 1.0

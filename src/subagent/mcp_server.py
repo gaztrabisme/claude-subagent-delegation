@@ -84,7 +84,7 @@ def _instructions() -> str:
 
 
 settings = config.load(Path.cwd())
-registry = Registry(settings)
+registry = Registry.from_settings(settings)
 supervisor = Supervisor(settings, registry, trace=registry.trace)
 
 

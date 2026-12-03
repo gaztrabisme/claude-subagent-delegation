@@ -36,7 +36,7 @@ def _profile(tmp_path, monkeypatch, driver):
 @pytest.mark.parametrize("driver", HOOK_DRIVERS)
 def test_fl4_profile_allows_exactly_the_approval_socket_literal_and_denies_its_parent(
         tmp_path, monkeypatch, driver):
-    """FL4a: for claude, codex, omp and dsh the profile has exactly one unix-socket allow (a literal for the approval socket); the socket's directory is write-denied (literal and subpath) and so is the socket file."""
+    """FL4a: for claude, codex and dsh the profile has exactly one unix-socket allow (a literal for the approval socket); the socket's directory is write-denied (literal and subpath) and so is the socket file."""
     profile, _ws, sock_dir, sock = _profile(tmp_path, monkeypatch, driver)
     assert profile.count("unix-socket") == 1, profile.count("unix-socket")
     allows = UNIX_ALLOW.findall(profile)

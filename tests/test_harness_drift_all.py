@@ -15,8 +15,8 @@ from .conftest import make_settings
 from .test_harness_maintenance import CONFORMANCE_DIR, _field, _harness, _subdir
 from .test_harness_review import _driver_provider
 
-REMAINING_DRIVERS = ("omp", "antigravity", "grok", "gemini")
-ALL_FIXTURE_DRIVERS = ("claude", "codex", "copilot", *REMAINING_DRIVERS)
+REMAINING_DRIVERS = ("antigravity", "grok")
+ALL_FIXTURE_DRIVERS = ("claude", "codex", *REMAINING_DRIVERS)
 
 
 def _conformance_fixture_pair(driver: str) -> tuple[Path, Path]:
@@ -34,7 +34,7 @@ def _unknown_event_line(driver: str) -> str:
     return json.dumps({"type": "response.future_v2", "data": {}})
 
 
-# --- 1. Drift detection for omp, antigravity, grok, gemini --------------------
+# --- 1. Drift detection for antigravity and grok -------------------------------
 
 
 @pytest.mark.parametrize("driver", REMAINING_DRIVERS)

@@ -156,7 +156,7 @@ def test_config_knobs_boolean_values_reject_non_booleans(
 
 @pytest.mark.parametrize(
     ("driver", "thinking"),
-    [("omp", "off"), ("omp", "low"), ("codex", "low"), ("antigravity", "low")],
+    [("codex", "low"), ("antigravity", "low")],
 )
 def test_config_knobs_thinking_support_matrix(
     tmp_path: Path, driver: str, thinking: str

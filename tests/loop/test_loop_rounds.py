@@ -28,8 +28,6 @@ class Rounds(Sandbox):
         self.assertEqual(r["status"], "backend_error")
         self.assertIn("not available", error["message"])
         self.assertIn(error["finish_reason"], {"refused", "cli_error"})
-        if self.DRIVER == "copilot":
-            self.assertEqual(error["refusal_code"], "copilot_model_unavailable")
         self.assertIn("not available", self.read(root, r["log"]))
 
     def test_runner_catches_failing_tests(self):

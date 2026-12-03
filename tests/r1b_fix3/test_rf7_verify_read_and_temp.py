@@ -18,7 +18,6 @@ from tests.r1b_fix._helpers import HEADER
 pytestmark = pytest.mark.skipif(sys.platform != "darwin", reason="requires macOS Seatbelt")
 
 _DSH_SECRET = "G1-DSH-CREDENTIAL-CONTENT"
-_EPI_SECRET = "G1-EPI-TOKEN-CONTENT"
 _SIBLING_SECRET = "G2-SIBLING-SECRET-CONTENT"
 
 _READ_SCRIPT = HEADER + """
@@ -72,28 +71,6 @@ def test_rf7_g1_dsh_credentials_file_is_unreadable(tmp_path, monkeypatch) -> Non
     result, data = _run(tmp_path / "ws", settings, {"cred": str(cred)})
     assert data.get("cred", {}).get("err", "").startswith("PermissionError"), (data, result.reason)
     assert _DSH_SECRET not in result.output
-    assert data.get("own_write") == "ok", data
-
-
-def test_rf7_g1_epi_token_file_is_unreadable(tmp_path) -> None:
-    """RF7-G1b: an epi token_file declared as a secret file cannot be read by a verification command."""
-    token = tmp_path / "private" / "caller.token"
-    token.parent.mkdir()
-    token.write_text(_EPI_SECRET, encoding="utf-8")
-    providers = {
-        "epi": {
-            "driver": "epi",
-            "binary": "/nonexistent/epi",
-            "token_file": str(token),
-            "project_root": str(tmp_path / "proj"),
-            "experimental": True,
-            "local": True,
-        }
-    }
-    settings = make_settings(tmp_path, providers=providers, verify_timeout=15.0)
-    result, data = _run(tmp_path / "ws", settings, {"token": str(token)})
-    assert data.get("token", {}).get("err", "").startswith("PermissionError"), (data, result.reason)
-    assert _EPI_SECRET not in result.output
     assert data.get("own_write") == "ok", data
 
 

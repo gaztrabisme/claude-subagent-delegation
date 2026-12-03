@@ -170,8 +170,8 @@ class SettingsFromToml(unittest.TestCase):
         cfg = root / "config.toml"
         cfg.write_text("""
 [providers.fake]
-driver = "copilot"
-binary = "copilot"
+driver = "claude"
+binary = "claude"
 
 [loop]
 auto_max_rounds = 7

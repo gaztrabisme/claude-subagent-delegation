@@ -1,10 +1,9 @@
-"""Shared helpers: an isolated sandbox with two fake providers, and small project builders.
+"""Shared helpers: an isolated sandbox with one fake provider, and small project builders.
 
-The sandbox writes one config.toml declaring `fake` (a copilot driver whose
-binary is `tests/fakes/fake_copilot.py`) and `fakeclaude` (a claude driver whose
-binary is `tests/fakes/fake_claude.py`), points every `[loop]` slot at the
-chosen driver's provider, and exports it as `SUBAGENT_CONFIG` so every CLI
-process a test spawns reads the same settings.
+The sandbox writes one config.toml declaring `fakeclaude` (a claude driver whose
+binary is `tests/fakes/fake_claude.py`), points every `[loop]` slot at it, and
+exports it as `SUBAGENT_CONFIG` so every CLI process a test spawns reads the
+same settings.
 """
 
 import json
@@ -36,18 +35,16 @@ def need(*tools):
 
 
 class Sandbox(unittest.TestCase):
-    """Each test gets a temp dir, two fake providers, and its own HOME/config (no live view)."""
+    """Each test gets a temp dir, one fake provider, and its own HOME/config (no live view)."""
 
-    # Which fake provider the loop slots point at; the round/autopilot/outline/
-    # review classes parametrise this over ("copilot", "claude").
-    DRIVER = "copilot"
+    # The fake provider the loop slots point at.
+    DRIVER = "claude"
 
     def setUp(self):
         self.tmp = Path(tempfile.mkdtemp(prefix="delegate-test-"))
         self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
         bin_dir = self.tmp / "bin"
         bin_dir.mkdir()
-        (bin_dir / "copilot").symlink_to(FAKES / "fake_copilot.py")
         (bin_dir / "claude").symlink_to(FAKES / "fake_claude.py")
         home = self.tmp / "home"
         home.mkdir()
@@ -62,12 +59,12 @@ class Sandbox(unittest.TestCase):
         self.write_config()
 
     def write_config(self, **loop_overrides):
-        """The sandbox config: two fake providers, `[loop]` slots on self.DRIVER.
+        """The sandbox config: one fake provider, `[loop]` slots on it.
 
         Scalar `[loop]` keys are overridable per test (e.g. review_tests=False);
-        the provider/model slots are fixed for the chosen driver.
+        the provider/model slots are fixed.
         """
-        provider = "fake" if self.DRIVER == "copilot" else "fakeclaude"
+        provider = "fakeclaude"
         loop = {
             "review_tests": True,
             "auto_max_rounds": 4,
@@ -91,7 +88,7 @@ class Sandbox(unittest.TestCase):
 
         lines = [
             "[core]",
-            "default_provider = \"fake\"",
+            "default_provider = \"fakeclaude\"",
             "run_timeout = 60",
             f'session_root = "{self.tmp / "sessions"}"',
             ('child_env_passthrough = ["FAKE_SCRIPT", "FAKE_MODEL", "FAKE_PROMPT", '
@@ -100,11 +97,6 @@ class Sandbox(unittest.TestCase):
             "[guard]",
             "supervisor = \"deterministic\"",
             f'approval_socket = "{self.tmp / "approval.sock"}"',
-            "",
-            "[providers.fake]",
-            "driver = \"copilot\"",
-            f'binary = "{FAKES / "fake_copilot.py"}"',
-            "loop = true",
             "",
             "[providers.fakeclaude]",
             "driver = \"claude\"",
@@ -166,15 +158,14 @@ class Sandbox(unittest.TestCase):
 # --- driver parametrisation -----------------------------------------------------
 
 def for_drivers(base):
-    """Instantiate `base` once per fake driver, named `<base>_<driver>`.
+    """Instantiate `base` once for the fake claude driver, named `<base>_claude`.
 
-    The subclasses are registered in `base`'s own module (so pytest collects
-    them) and the base class is hidden, so the copilot driver does not run
-    twice. Returns the two subclasses.
+    The subclass is registered in `base`'s own module (so pytest collects it)
+    and the base class is hidden. Returns the subclass list.
     """
     module = sys.modules[base.__module__]
     subclasses = []
-    for driver in ("copilot", "claude"):
+    for driver in ("claude",):
         name = f"{base.__name__}_{driver}"
         cls = type(name, (base,), {"DRIVER": driver, "__module__": base.__module__,
                                    "__test__": True})

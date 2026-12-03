@@ -10,7 +10,6 @@ from subagent.loop.loop import _prepare_tests, _tests_from_verification, build_p
 from subagent.providers.antigravity import AntigravityProvider
 from subagent.providers.base import ProviderConfig, Session
 from subagent.providers.codex import CodexProvider
-from subagent.providers.omp import OmpProvider
 
 
 def test_knobs_defaults_preserve_existing_behavior():
@@ -140,14 +139,6 @@ def test_knobs_delegate_test_writer_uses_configured_provider(monkeypatch, tmp_pa
 def test_knobs_thinking_maps_supported_native_values():
     root = Path(".")
     settings = Settings(workspace=root, session_root=root / ".sessions")
-
-    omp_cfg = ProviderConfig(
-        name="omp", driver="omp", vendor="local", thinking="low", effort="high"
-    )
-    omp_argv = OmpProvider().argv(
-        omp_cfg, settings, "a", "prompt", root, Session(provider="omp"), None
-    )
-    assert omp_argv[omp_argv.index("--thinking") + 1] == "low"
 
     codex_cfg = ProviderConfig(
         name="codex", driver="codex", vendor="openai", thinking="low", effort="high"

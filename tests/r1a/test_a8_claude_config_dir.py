@@ -64,13 +64,6 @@ def _setup_all_drivers(tmp_path: Path, monkeypatch, claude_dir: Path | None):
             "driver": "codex",
             "binary": str(fake_bin),
         },
-        "omp_p": {
-            "driver": "omp",
-            "base_url": "http://127.0.0.1:8000/v1",
-            "model": "qwen-test",
-            "binary": str(fake_bin),
-            "experimental": True,
-        },
         "dsh_p": {
             "driver": "dsh",
             "vendor": "deepseek",
@@ -91,7 +84,7 @@ def _setup_all_drivers(tmp_path: Path, monkeypatch, claude_dir: Path | None):
 
 
 @pytest.mark.parametrize("use_custom_dir", [True, False])
-@pytest.mark.parametrize("pname", ["claude_api", "claude_login", "codex_p", "omp_p", "dsh_p"])
+@pytest.mark.parametrize("pname", ["claude_api", "claude_login", "codex_p", "dsh_p"])
 def test_a8_1_claude_config_dir_denied_for_all_hook_drivers(
     tmp_path: Path, monkeypatch, use_custom_dir: bool, pname: str
 ) -> None:

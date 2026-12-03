@@ -42,7 +42,7 @@ from tests.conftest import make_settings
 from tests.r1a._helpers import sbpl_allows
 from tests.r1a.test_a9_os_sandbox_drivers import _capture_spawn_argv, _setup_providers
 
-DRIVERS = ("claude", "codex", "omp", "dsh", "antigravity")
+DRIVERS = ("claude", "codex", "dsh", "antigravity")
 RUN = "run-flk2c"
 DEADLINE = 6.0
 

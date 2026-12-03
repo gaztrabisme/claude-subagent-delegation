@@ -16,7 +16,7 @@ from tests.conftest import make_settings
 
 from ._helpers import sbpl_allows
 
-HOOK_DRIVERS = ("claude", "codex", "omp", "dsh")
+HOOK_DRIVERS = ("claude", "codex", "dsh")
 
 
 def _setup_providers(tmp_path: Path, monkeypatch):
@@ -52,13 +52,6 @@ def _setup_providers(tmp_path: Path, monkeypatch):
         "codex": {
             "driver": "codex",
             "binary": str(fake_bin),
-        },
-        "omp": {
-            "driver": "omp",
-            "base_url": "http://127.0.0.1:8000/v1",
-            "model": "qwen-test",
-            "binary": str(fake_bin),
-            "experimental": True,
         },
         "dsh": {
             "driver": "dsh",
@@ -110,7 +103,7 @@ def _capture_spawn_argv(monkeypatch, settings, ws: Path, provider_name: str, age
 def test_a9_darwin_all_hook_drivers_wrapped_even_without_deny_read(
     tmp_path: Path, monkeypatch, driver_name: str
 ) -> None:
-    """A9: on macOS, claude/codex/omp/dsh spawned argv starts with sandbox-exec even without deny_read."""
+    """A9: on macOS, claude/codex/dsh spawned argv starts with sandbox-exec even without deny_read."""
     monkeypatch.setattr(sandbox.sys, "platform", "darwin")
     ws, sock_dir, settings = _setup_providers(tmp_path, monkeypatch)
 
@@ -151,7 +144,7 @@ def test_a9_1_each_driver_exposes_sandbox_write_roots(
 
 
 @pytest.mark.skipif(sys.platform != "darwin", reason="macOS Seatbelt runtime check")
-@pytest.mark.parametrize("driver_name", ["claude", "codex", "omp", "dsh"])
+@pytest.mark.parametrize("driver_name", ["claude", "codex", "dsh"])
 def test_a9_3_real_seatbelt_blocks_cross_agent_read_and_outside_write(
     tmp_path: Path, monkeypatch, driver_name: str
 ) -> None:
@@ -212,11 +205,11 @@ def test_a9_antigravity_keeps_sandbox_flag(tmp_path: Path, monkeypatch) -> None:
     assert "--sandbox" in argv
 
 
-@pytest.mark.parametrize("driver_name", ["claude", "codex", "omp"])
+@pytest.mark.parametrize("driver_name", ["claude", "codex"])
 def test_a9_off_macos_behaves_as_base_without_deny_read(
     tmp_path: Path, monkeypatch, driver_name: str
 ) -> None:
-    """A9: off macOS without deny_read, claude/codex/omp are not wrapped in sandbox-exec."""
+    """A9: off macOS without deny_read, claude/codex are not wrapped in sandbox-exec."""
     monkeypatch.setattr(sandbox.sys, "platform", "linux")
     ws, _, settings = _setup_providers(tmp_path, monkeypatch)
     argv = _capture_spawn_argv(monkeypatch, settings, ws, driver_name, f"linux-{driver_name}")

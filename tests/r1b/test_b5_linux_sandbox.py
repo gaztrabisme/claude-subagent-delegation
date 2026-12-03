@@ -1,4 +1,4 @@
-"""B5 acceptance tests: required sandbox refuses off macOS; claude/codex/omp run and doctor reports os_boundary."""
+"""B5 acceptance tests: required sandbox refuses off macOS; claude/codex run and doctor reports os_boundary."""
 
 from __future__ import annotations
 
@@ -13,7 +13,6 @@ from subagent.cli import main
 from subagent.providers import claude as claude_driver
 from subagent.providers import codex as codex_driver
 from subagent.providers import dsh as dsh_driver
-from subagent.providers import omp as omp_driver
 from subagent.providers.base import Session
 from subagent.runs import Registry
 from tests.conftest import make_settings
@@ -85,13 +84,12 @@ def test_b5_dsh_refuses_to_start_off_macos(tmp_path: Path, monkeypatch) -> None:
     assert not ran_marker.exists(), "unsandboxed DSH process must never run"
 
 
-def test_b5_claude_codex_omp_start_off_macos(tmp_path: Path, monkeypatch) -> None:
-    """B5.3: with sys.platform patched to linux, claude, codex and omp drivers without deny_read still start."""
+def test_b5_claude_codex_start_off_macos(tmp_path: Path, monkeypatch) -> None:
+    """B5.3: with sys.platform patched to linux, claude and codex drivers without deny_read still start."""
     monkeypatch.setattr(sys, "platform", "linux")
 
     claude_bin = _make_fake_bin(tmp_path, "claude")
     codex_bin = _make_fake_bin(tmp_path, "codex")
-    omp_bin = _make_fake_bin(tmp_path, "omp")
 
     codex_home = tmp_path / "codex_home"
     codex_home.mkdir()
@@ -116,25 +114,15 @@ def test_b5_claude_codex_omp_start_off_macos(tmp_path: Path, monkeypatch) -> Non
                 "vendor": "codex",
                 "binary": str(codex_bin),
             },
-            "omp_p": {
-                "driver": "omp",
-                "vendor": "omlx",
-                "base_url": "http://127.0.0.1:1",
-                "api_key": "k",
-                "model": "m",
-                "binary": str(omp_bin),
-            },
         },
     )
 
     monkeypatch.setattr(claude_driver, "_spawn_claude", lambda argv, env, cwd: ("claude", argv, env))
     monkeypatch.setattr(codex_driver, "_spawn_codex", lambda argv, env, cwd, prompt: ("codex", argv, env))
-    monkeypatch.setattr(omp_driver, "_spawn_omp", lambda argv, env, cwd, session: ("omp", argv, env))
 
     for name, driver in (
         ("claude_p", claude_driver.CLAUDE_PROVIDER),
         ("codex_p", codex_driver.CODEX_PROVIDER),
-        ("omp_p", omp_driver.OMP_PROVIDER),
     ):
         cfg = settings.providers[name]
         err, session = driver.boot(settings, f"agent-{name}", cfg)
@@ -146,10 +134,9 @@ def test_b5_claude_codex_omp_start_off_macos(tmp_path: Path, monkeypatch) -> Non
 def test_b5_doctor_json_reports_os_boundary_by_platform(
     tmp_path: Path, monkeypatch, capsys
 ) -> None:
-    """B5.4: subagent doctor --json reports os_boundary=false on linux and os_boundary=true on macOS for claude, codex, and omp."""
+    """B5.4: subagent doctor --json reports os_boundary=false on linux and os_boundary=true on macOS for claude and codex."""
     claude_bin = _make_fake_bin(tmp_path, "claude")
     codex_bin = _make_fake_bin(tmp_path, "codex")
-    omp_bin = _make_fake_bin(tmp_path, "omp")
 
     cfg_path = tmp_path / "doctor.toml"
     cfg_path.write_text(
@@ -163,13 +150,7 @@ def test_b5_doctor_json_reports_os_boundary_by_platform(
         'api_key = "k"\n\n'
         "[providers.x]\n"
         'driver = "codex"\n'
-        f'binary = "{codex_bin}"\n\n'
-        "[providers.o]\n"
-        'driver = "omp"\n'
-        f'binary = "{omp_bin}"\n'
-        'base_url = "http://127.0.0.1:1"\n'
-        'api_key = "k"\n'
-        'model = "m"\n',
+        f'binary = "{codex_bin}"\n',
         encoding="utf-8",
     )
     monkeypatch.setenv(config.CONFIG_ENV, str(cfg_path))
@@ -179,7 +160,7 @@ def test_b5_doctor_json_reports_os_boundary_by_platform(
         assert main(["doctor", "--no-probe", "--json"]) == 0
         payload = json.loads(capsys.readouterr().out)
         by_name = {row["name"]: row for row in payload["providers"]}
-        for name in ("c", "x", "o"):
+        for name in ("c", "x"):
             assert "os_boundary" in by_name[name], f"missing os_boundary on {plat} for {name}"
             assert by_name[name]["os_boundary"] is expected, (
                 f"expected os_boundary={expected} on {plat} for {name}, got {by_name[name]['os_boundary']!r}"

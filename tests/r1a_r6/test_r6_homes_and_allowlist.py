@@ -31,7 +31,7 @@ def _owner_files(owner: Path) -> list[Path]:
     """Every fake owner-home file, plus new names in the owner CLI dirs and the home root."""
     existing = [p for p in owner.rglob("*") if p.is_file()]
     new = [owner / ".claude" / "new-hook.json", owner / ".claude" / "projects" / "p" / "new.md",
-           owner / ".codex" / "new.toml", owner / ".omp" / "agent" / "new.yml",
+           owner / ".codex" / "new.toml",
            owner / ".dsh" / "new.yaml", owner / "fresh-file.txt", owner / ".bashrc"]
     return existing + new
 
@@ -97,7 +97,7 @@ def test_h1_codex_profile_write_roots_are_the_four_narrow_roots(
 
 
 def test_h2_child_homes_live_under_the_agent_directory(tmp_path: Path, monkeypatch) -> None:
-    """H2: CLAUDE_CONFIG_DIR (both auth modes), CODEX_HOME, the omp and dsh homes are under agents/<id>/."""
+    """H2: CLAUDE_CONFIG_DIR (both auth modes), CODEX_HOME and the dsh home are under agents/<id>/."""
     problems: list[str] = []
     for lane_id in LANE_IDS:
         sub = tmp_path / lane_id
@@ -203,14 +203,13 @@ def test_h5_autoload_paths_and_guard_files_are_write_denied(
             "claude-api": [ad / "claude-home/settings.json"],
             "claude-login": [ad / "claude-home/settings.json"],
             "codex": [ad / "codex-home/config.toml", ad / "codex-home/hooks.json"],
-            "omp": [ad / "omp-agent/config.yml", ad / "omp-agent/models.yml"],
             "dsh-api": [ad / "dsh-home/dsh-guard/cordis.patch.yml"],
             "dsh-login": [ad / "dsh-home/dsh-guard/cordis.patch.yml"],
         }[lane_id]
         reach = [owner / ".claude/settings.json", owner / ".claude/CLAUDE.md",
                  owner / ".claude/projects/p/memory/MEMORY.md", owner / ".claude.json",
                  owner / ".codex/config.toml", owner / ".codex/AGENTS.md",
-                 owner / ".codex/skills/s/SKILL.md", owner / ".omp/agent/config.yml",
+                 owner / ".codex/skills/s/SKILL.md",
                  owner / ".dsh/.env", owner / ".dsh/profiles/p/cordis.yml",
                  lane.ws / ".codex/config.toml", lane.ws / ".codex/hooks.json",
                  lane.ws / ".codex/new-file.toml"]

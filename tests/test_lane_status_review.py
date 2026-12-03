@@ -7,7 +7,6 @@ Each test is prefixed with ``test_review_<n>_`` matching the finding number in
 from __future__ import annotations
 
 import contextlib
-import copy
 import errno
 import fcntl
 import importlib
@@ -30,55 +29,18 @@ import pytest
 from subagent import cli, config, health, lane_status
 from subagent.guard.supervisor import Supervisor
 from subagent.lane_state import LaneState
-from subagent.providers.epi import EPI_PROVIDER
 from subagent.runs import COMPLETED, FAILED, Registry
 
 from .conftest import make_settings, write_config
 from .test_lane_status import (
     FAKE_CLAUDE,
     SCENARIOS,
-    _assert_lane_view_shape,
     _fake_claude_provider,
     _trace_run_line,
 )
 from .test_runs import FakeProcess, _wait
 
-FAKE_EPI = Path(__file__).parent / "fakes" / "fake_epi"
-HARNESS_FIXTURES = Path(__file__).parent / "fixtures" / "harness"
 CODEX_FIXTURES = Path(__file__).parent / "fixtures" / "codex"
-EPI_CANARY = "test-review-epi-canary"
-EPI_FAKE_ENV = ["FAKE_EPI_RECORD", "FAKE_EPI_SCENARIO", "FAKE_EPI_SCOPE"]
-
-
-def _make_epi_setup(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, local: bool = True
-) -> tuple[config.Settings, Registry, Path]:
-    token = tmp_path / "caller.token"
-    token.write_text(EPI_CANARY + "\n", encoding="utf-8")
-    token.chmod(0o600)
-    (tmp_path / ".pi").mkdir(exist_ok=True)
-    (tmp_path / ".pi" / "board.db").touch()
-    record = tmp_path / "epi-calls.jsonl"
-    monkeypatch.setenv("FAKE_EPI_RECORD", str(record))
-    monkeypatch.setenv("FAKE_EPI_SCOPE", str(tmp_path))
-    settings = make_settings(
-        tmp_path,
-        providers={
-            "epi": {
-                "driver": "epi",
-                "binary": str(FAKE_EPI),
-                "token_file": str(token),
-                "project_root": str(tmp_path),
-                "experimental": True,
-                "local": local,
-                "run_timeout": 15,
-                "idle_timeout": 30,
-            }
-        },
-        child_env_passthrough=EPI_FAKE_ENV,
-    )
-    reg = Registry(settings, start_reaper=False)
-    return settings, reg, record
 
 
 def _bind_mcp_server(
@@ -156,77 +118,6 @@ sys.exit(0)
     binary.write_text(script, encoding="utf-8")
     binary.chmod(0o755)
     return binary, user_home
-
-
-# --- Finding 1 (blocker): deleted driver.metadata breaks epi & list contract ----
-
-
-def test_review_1_epi_list_preserves_extra_and_status(tmp_path: Path, monkeypatch) -> None:
-    settings, reg, record = _make_epi_setup(tmp_path, monkeypatch)
-    mcp_server = _bind_mcp_server(tmp_path, monkeypatch, settings, reg)
-    try:
-        out = anyio.run(mcp_server.list_agents)
-        assert len(out["providers"]) == 1
-        entry = out["providers"][0]
-        assert "extra" in entry, "list_agents() dropped epi provider metadata ('extra')"
-        fixture_list = json.loads(
-            (HARNESS_FIXTURES / "list.json").read_text(encoding="utf-8").splitlines()[0]
-        )
-        expected_list = copy.deepcopy(fixture_list)
-        resolved_root = str(tmp_path.resolve())
-        expected_list["providers"][0]["extra"]["allowed_projects"] = [resolved_root]
-        expected_list["providers"][0]["extra"]["default_project"] = resolved_root
-        assert entry["extra"]["profile"] == "fake"
-        assert entry["extra"]["epi"] == expected_list
-        assert "status" in entry
-        _assert_lane_view_shape(entry["status"])
-        if record.exists():
-            calls = [json.loads(line) for line in record.read_text(encoding="utf-8").splitlines()]
-            assert all(call["argv"][1] == "list" for call in calls)
-    finally:
-        reg.shutdown()
-
-
-def test_review_1_epi_list_does_not_block_event_loop(tmp_path: Path, monkeypatch) -> None:
-    settings, reg, _ = _make_epi_setup(tmp_path, monkeypatch)
-    mcp_server = _bind_mcp_server(tmp_path, monkeypatch, settings, reg)
-
-    def slow_metadata(_settings: Any, _cfg: Any) -> dict[str, Any]:
-        time.sleep(0.25)
-        return {"profile": "fake", "epi": {"providers": []}}
-
-    monkeypatch.setattr(EPI_PROVIDER, "metadata", slow_metadata)
-
-    ticks = 0
-    result: dict[str, Any] = {}
-
-    async def scenario() -> None:
-        nonlocal ticks
-        done = anyio.Event()
-
-        async def ticker() -> None:
-            nonlocal ticks
-            while not done.is_set():
-                ticks += 1
-                await anyio.sleep(0.02)
-
-        async def caller() -> None:
-            result["out"] = await mcp_server.list_agents()
-            done.set()
-
-        async with anyio.create_task_group() as tg:
-            tg.start_soon(ticker)
-            tg.start_soon(caller)
-
-    try:
-        anyio.run(scenario)
-        entry = result["out"]["providers"][0]
-        assert entry.get("extra", {}).get("profile") == "fake"
-        assert ticks >= 3, (
-            f"list_agents() blocked the anyio event loop while fetching epi metadata (ticks={ticks})"
-        )
-    finally:
-        reg.shutdown()
 
 
 # --- Finding 2 (blocker): unbounded flock & _finish_locked lock ordering --------
@@ -447,7 +338,7 @@ def test_review_4_unexpired_closure_not_selected_or_probed(tmp_path: Path) -> No
     assert prompted == [], f"unexpired closure was probed repeatedly: {prompted}"
 
 
-# --- Finding 5 (major): multi-process dedup, skip login/epi, no trace, shutdown -
+# --- Finding 5 (major): multi-process dedup, skip login, no trace, shutdown --
 
 
 def test_review_5_multiprocess_probe_deduplication(tmp_path: Path) -> None:
@@ -488,13 +379,7 @@ def test_review_5_multiprocess_probe_deduplication(tmp_path: Path) -> None:
                 proc.join(timeout=2)
 
 
-def test_review_5_probes_skip_login_and_epi_lanes(tmp_path: Path, monkeypatch) -> None:
-    token = tmp_path / "caller.token"
-    token.write_text(EPI_CANARY + "\n", encoding="utf-8")
-    token.chmod(0o600)
-    (tmp_path / ".pi").mkdir()
-    (tmp_path / ".pi" / "board.db").touch()
-
+def test_review_5_probes_skip_login_lanes(tmp_path: Path) -> None:
     providers = {
         "glm": _fake_claude_provider(),
         "claude_login": {
@@ -502,22 +387,6 @@ def test_review_5_probes_skip_login_and_epi_lanes(tmp_path: Path, monkeypatch) -
             "model": "sonnet",
             "auth": "login",
             "binary": str(FAKE_CLAUDE),
-        },
-        "epi_remote": {
-            "driver": "epi",
-            "binary": str(FAKE_EPI),
-            "token_file": str(token),
-            "project_root": str(tmp_path),
-            "experimental": True,
-            "local": False,
-        },
-        "epi_local": {
-            "driver": "epi",
-            "binary": str(FAKE_EPI),
-            "token_file": str(token),
-            "project_root": str(tmp_path),
-            "experimental": True,
-            "local": True,
         },
     }
     settings = make_settings(tmp_path, providers=providers)
@@ -531,8 +400,6 @@ def test_review_5_probes_skip_login_and_epi_lanes(tmp_path: Path, monkeypatch) -
     lane_status.probe_stale_lanes(settings, store, fake_prompt)
     assert "glm" in prompted
     assert "claude_login" not in prompted, "automatic probe must not prompt an auth='login' lane"
-    assert "epi_remote" not in prompted, "automatic probe must not prompt an epi lane"
-    assert "epi_local" not in prompted, "automatic probe must not prompt a local epi lane"
 
 
 def test_review_5_probe_turn_writes_nothing_to_configured_trace(

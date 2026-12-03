@@ -57,7 +57,7 @@ def _provider_keys(monkeypatch, tmp_path_factory):
 
 @pytest.fixture(autouse=True)
 def _fake_cli_outside_seatbelt(request, monkeypatch):
-    """Run fake claude/codex/omp CLIs without the live macOS profile.
+    """Run fake claude/codex CLIs without the live macOS profile.
 
     On macOS every hook driver's argv now starts with `sandbox-exec -p
     <profile>` (R1a A9), whose write roots exclude the test's tmp_path, where
@@ -181,9 +181,7 @@ TEST_CHILD_ENV_PASSTHROUGH = (
     "FAKE_SCRIPT", "FAKE_MODEL", "FAKE_PROMPT", "FAKE_FAIL_MODEL",
     "FAKE_AGY_STDOUT", "FAKE_AGY_RECORD",
     "FAKE_CODEX_RECORD", "FAKE_CODEX_FIXTURE",
-    "FAKE_OMP_RECORD", "FAKE_OMP_FIXTURE", "FAKE_OMP_STDERR", "FAKE_OMP_EXIT",
     "FAKE_GROK_RECORD", "FAKE_GROK_FIXTURE",
-    "FAKE_COPILOT_RECORD", "FAKE_COPILOT_FIXTURE",
 )
 
 

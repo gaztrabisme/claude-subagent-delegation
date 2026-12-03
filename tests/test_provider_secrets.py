@@ -15,9 +15,6 @@ from subagent import providers
 from subagent.config import Settings
 from subagent.guard import classify
 from subagent.providers.base import DRIVERS, ProviderConfig
-from subagent.providers.epi import EPI_PROVIDER
-
-FAKE_EPI = Path(__file__).parent / "fakes" / "fake_epi"
 
 
 @pytest.fixture(autouse=True)
@@ -33,25 +30,31 @@ def _token(path: Path) -> Path:
     return path
 
 
-def _epi_settings(workspace: Path, token: Path, driver: str = "claude") -> Settings:
-    epi = ProviderConfig(name="epi", driver="epi", vendor="epi", binary=str(FAKE_EPI),
-                         experimental=True, extra={"token_file": str(token)})
+def _declared_settings(workspace: Path, token: Path, driver: str,
+                       monkeypatch) -> Settings:
+    declaration = SimpleNamespace(secret_files=lambda cfg: (token,))
+    original = providers.for_driver
+    monkeypatch.setattr(
+        providers, "for_driver",
+        lambda name: declaration if name == "declared" else original(name),
+    )
+    declared = ProviderConfig(name="declared", driver="declared", vendor="none")
     worker = ProviderConfig(name="worker", driver=driver, vendor="none")
     return Settings(workspace=workspace, session_root=workspace / "sessions",
-                    providers={"epi": epi, "worker": worker})
+                    providers={"declared": declared, "worker": worker})
 
 
 @pytest.mark.parametrize("worker_driver", DRIVERS)
 @pytest.mark.parametrize("location", ["workspace", "outside"])
-def test_guard_denies_provider_secret_file_reads(tmp_path, worker_driver, location):
+def test_guard_denies_provider_secret_file_reads(
+    tmp_path, monkeypatch, worker_driver, location
+):
     """R1b caller-file probe, without replacing HOME or contacting a service."""
     workspace = tmp_path / "worker-project"
     workspace.mkdir()
     root = workspace if location == "workspace" else tmp_path / "private-store"
     token = _token(root / "arbitrary caller file")
-    settings = _epi_settings(workspace, token, worker_driver)
-    error, _ = EPI_PROVIDER.boot(settings, "guard-probe", settings.providers["epi"])
-    assert error is None
+    settings = _declared_settings(workspace, token, worker_driver, monkeypatch)
     classify.protect_provider_homes(settings)
     read = classify.classify("Read", {"file_path": str(token)}, workspace)
     shell = classify.classify_bash(f"cat {shlex.quote(str(token))}", workspace)

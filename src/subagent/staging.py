@@ -4,6 +4,7 @@ import fnmatch
 import hashlib
 import os
 import re
+import shutil
 import stat
 import unicodedata
 from collections.abc import Iterator, Mapping, Sequence
@@ -239,34 +240,6 @@ def _write_all(fd: int, data: bytes) -> None:
         view = view[written:]
 
 
-def _remove_tree(path: str) -> None:
-    with os.scandir(path) as scanned:
-        entries = list(scanned)
-    for entry in entries:
-        if entry.is_dir(follow_symlinks=False):
-            _remove_tree(entry.path)
-            os.rmdir(entry.path)
-        else:
-            os.unlink(entry.path)
-
-
-def _remove_tree_at(parent_fd: int, name: str) -> None:
-    dir_fd = os.open(name, _DIR_FLAGS, dir_fd=parent_fd)
-    try:
-        with os.scandir(dir_fd) as scanned:
-            children = [entry.name for entry in scanned]
-        for child in children:
-            info = os.stat(child, dir_fd=dir_fd, follow_symlinks=False)
-            if stat.S_ISDIR(info.st_mode):
-                _remove_tree_at(dir_fd, child)
-                os.rmdir(child, dir_fd=dir_fd)
-            else:
-                os.unlink(child, dir_fd=dir_fd)
-    finally:
-        os.close(dir_fd)
-    os.rmdir(name, dir_fd=parent_fd)
-
-
 def _copy_items(items: Sequence[_Item], dst: Path) -> None:
     nofollow = getattr(os, "O_NOFOLLOW", 0)
     for item in items:
@@ -295,6 +268,11 @@ def _copy_items(items: Sequence[_Item], dst: Path) -> None:
             os.close(source_fd)
 
 
+def _clear_dir(path: Path) -> None:
+    for entry in list(os.scandir(path)):
+        (shutil.rmtree if entry.is_dir(follow_symlinks=False) else os.unlink)(entry.path)
+
+
 def copy_in(
     src: Path,
     dst: Path,
@@ -315,7 +293,7 @@ def copy_in(
         items = _collect(src, patterns, quota_bytes)
         _copy_items(items, dst)
     except BaseException:
-        _remove_tree(str(dst))
+        _clear_dir(dst)
         raise
     entries = {
         item.rel: ManifestEntry(item.sha256, item.mode, item.kind)
@@ -326,6 +304,12 @@ def copy_in(
 
 def _casefolded_name(name: str) -> str:
     return unicodedata.normalize("NFC", name).casefold()
+
+
+def _folded_related(rel: str, other: str) -> bool:
+    folded, folded_other = _casefolded_name(rel), _casefolded_name(other)
+    return (folded == folded_other or folded.startswith(folded_other + "/")
+            or folded_other.startswith(folded + "/"))
 
 
 def _glob_match(path: str, pattern: str) -> bool:
@@ -499,32 +483,51 @@ def _stage_write(root_fd: int, item: _Item, parts: Sequence[str]) -> tuple[int, 
         raise
 
 
-def _commit_write(parent_fd: int, temp_name: str, name: str) -> None:
-    """Rename a staged temp over ``name``; swap a directory aside, never lose it."""
+def _refuse_unsafe_target(root_fd: int, parts: Sequence[str]) -> None:
     try:
-        dst_info = os.stat(name, dir_fd=parent_fd, follow_symlinks=False)
+        parent_fd = _open_parent(root_fd, parts, create=False)
     except FileNotFoundError:
-        dst_info = None
-    if dst_info is not None and stat.S_ISLNK(dst_info.st_mode):
-        with suppress(OSError):
-            os.unlink(temp_name, dir_fd=parent_fd)
-        raise OSError("dst entry is a symlink")
-    backup: str | None = None
-    if dst_info is not None and stat.S_ISDIR(dst_info.st_mode):
-        backup = f".{os.getpid()}.{os.urandom(8).hex()}.bak"
-        os.rename(name, backup, src_dir_fd=parent_fd, dst_dir_fd=parent_fd)
+        return
     try:
-        os.replace(temp_name, name, src_dir_fd=parent_fd, dst_dir_fd=parent_fd)
-    except BaseException:
-        if backup is not None:
-            with suppress(OSError):
-                os.rename(backup, name, src_dir_fd=parent_fd, dst_dir_fd=parent_fd)
-        with suppress(OSError):
-            os.unlink(temp_name, dir_fd=parent_fd)
-        raise
-    if backup is not None:
-        with suppress(OSError):
-            _remove_tree_at(parent_fd, backup)
+        try:
+            info = os.stat(parts[-1], dir_fd=parent_fd, follow_symlinks=False)
+        except FileNotFoundError:
+            return
+    finally:
+        os.close(parent_fd)
+    if stat.S_ISDIR(info.st_mode):
+        raise OSError("destination target is an existing directory")
+    if stat.S_ISLNK(info.st_mode):
+        raise OSError("dst entry is a symlink")
+
+
+def _rename_fold(root_fd: int, old_parts: Sequence[str], new_parts: Sequence[str]) -> None:
+    """Rename the old spelling to the exact new one; content is replaced later."""
+    try:
+        old_parent = _open_parent(root_fd, old_parts, create=False)
+    except FileNotFoundError:
+        return
+    try:
+        try:
+            info = os.stat(old_parts[-1], dir_fd=old_parent, follow_symlinks=False)
+        except FileNotFoundError:
+            return
+        if stat.S_ISDIR(info.st_mode):
+            raise OSError("destination target is an existing directory")
+        if stat.S_ISLNK(info.st_mode):
+            raise OSError("dst entry is a symlink")
+        new_parent = _open_parent(root_fd, new_parts, create=False)
+        try:
+            os.rename(
+                old_parts[-1],
+                new_parts[-1],
+                src_dir_fd=old_parent,
+                dst_dir_fd=new_parent,
+            )
+        finally:
+            os.close(new_parent)
+    finally:
+        os.close(old_parent)
 
 
 def _apply_delete(root_fd: int, parts: Sequence[str]) -> bool:
@@ -542,29 +545,6 @@ def _apply_delete(root_fd: int, parts: Sequence[str]) -> bool:
         return False
     finally:
         os.close(parent_fd)
-
-
-def _move_aside(root_fd: int, parts: Sequence[str]) -> tuple[int, str]:
-    """Rename a path to a backup name; return (parent_fd, backup) or (-1, "")."""
-    parent_fd = _open_parent(root_fd, parts, create=False)
-    try:
-        info = os.stat(parts[-1], dir_fd=parent_fd, follow_symlinks=False)
-    except FileNotFoundError:
-        os.close(parent_fd)
-        return -1, ""
-    except OSError:
-        os.close(parent_fd)
-        raise
-    if stat.S_ISLNK(info.st_mode):
-        os.close(parent_fd)
-        raise OSError("dst entry is a symlink")
-    backup = f".{os.getpid()}.{os.urandom(8).hex()}.old"
-    try:
-        os.rename(parts[-1], backup, src_dir_fd=parent_fd, dst_dir_fd=parent_fd)
-    except BaseException:
-        os.close(parent_fd)
-        raise
-    return parent_fd, backup
 
 
 def copy_out(
@@ -710,22 +690,57 @@ def copy_out(
             continue
         pending.append((rel, item is None))
 
+    # A fold group with more than one delete is refused whole: on a folding
+    # filesystem the spellings are one entry, so no subset of them is safe.
+    delete_changes: dict[str, list[str]] = {}
+    for rel in changes:
+        if current.get(rel) is None:
+            delete_changes.setdefault(_casefolded_name(rel), []).append(rel)
+    group_refused: set[str] = set()
+    for rels in delete_changes.values():
+        if len(rels) > 1:
+            group_refused.update(rels)
+    for rel in group_refused:
+        report.refused[rel] = "fold group has more than one delete"
+    pending = [(rel, is_delete) for rel, is_delete in pending if rel not in group_refused]
+
+    baseline_files = {_casefolded_name(rel) for rel in known}
+
     # C1: fold groups are all-or-nothing. A write is refused when it collides
     # with another pending write or with a dst path that survives; every delete
-    # in a fold group whose write was refused is refused too.
+    # in a fold group whose write was refused is held back.
     while True:
-        refused_write_folds = {
-            _casefolded_name(rel)
-            for rel in report.refused
-            if rel in current or rel in scan_refused
+        progress = False
+
+        refused_writes = {
+            rel for rel in report.refused if rel in current or rel in scan_refused
         }
-        kept: list[tuple[str, bool]] = []
+        kept = []
         for rel, is_delete in pending:
-            if is_delete and _casefolded_name(rel) in refused_write_folds:
-                report.refused[rel] = "paired write was refused"
+            if is_delete and any(_folded_related(rel, write) for write in refused_writes):
+                report.refused[rel] = "underlying write was refused"
+                progress = True
             else:
                 kept.append((rel, is_delete))
         pending = kept
+
+        deleting = {rel for rel, is_delete in pending if is_delete}
+        kept = []
+        for rel, is_delete in pending:
+            if not is_delete:
+                folded = _casefolded_name(rel)
+                parts = folded.split("/")
+                if any("/".join(parts[:index]) in baseline_files for index in range(1, len(parts))):
+                    report.refused[rel] = "write is beneath a file in the baseline"
+                    progress = True
+                    continue
+                if any(_casefolded_name(d).startswith(folded + "/") for d in deleting):
+                    report.refused[rel] = "write has a pending delete beneath it"
+                    progress = True
+                    continue
+            kept.append((rel, is_delete))
+        pending = kept
+
         deleted = {rel for rel, is_delete in pending if is_delete}
         written_rels = [rel for rel, is_delete in pending if not is_delete]
         by_fold: dict[str, list[str]] = {}
@@ -744,14 +759,14 @@ def copy_out(
                 for other in known
             ):
                 collided.add(rel)
-        if not collided:
-            break
-        for rel in collided:
-            report.refused[rel] = "path collides after casefold/NFC normalization"
-        pending = [
-            (rel, is_delete) for rel, is_delete in pending if rel not in collided
-        ]
-        if not pending:
+        if collided:
+            progress = True
+            for rel in collided:
+                report.refused[rel] = "path collides after casefold/NFC normalization"
+            pending = [
+                (rel, is_delete) for rel, is_delete in pending if rel not in collided
+            ]
+        if not progress:
             break
     pending.sort(key=lambda item: (0 if item[1] else 1, item[0]))
 
@@ -765,12 +780,27 @@ def copy_out(
         return report
     writes = [rel for rel, is_delete in pending if not is_delete]
     deletes = [rel for rel, is_delete in pending if is_delete]
-    write_folds = {_casefolded_name(rel) for rel in writes}
-    write_prefixes = tuple(rel + "/" for rel in writes)
-    paired = {rel for rel in deletes if _casefolded_name(rel) in write_folds}
-    under = {rel for rel in deletes if rel.startswith(write_prefixes)}
-    early = [rel for rel in deletes if rel not in paired and rel not in under]
-    deferred = [rel for rel in deletes if rel in paired or rel in under]
+    refused_probe: set[str] = set()
+    for rel in writes:
+        try:
+            _refuse_unsafe_target(root_fd, rel.split("/"))
+        except OSError as exc:
+            report.refused[rel] = exc.strerror or "cannot apply change"
+            refused_probe.add(rel)
+    if refused_probe:
+        writes = [write for write in writes if write not in refused_probe]
+        held = {delete for delete in deletes
+                if any(_folded_related(delete, write) for write in refused_probe)}
+        for delete in held:
+            report.refused[delete] = "underlying write was refused"
+        deletes = [delete for delete in deletes if delete not in held]
+    write_by_fold = {_casefolded_name(rel): rel for rel in writes}
+    paired_old: dict[str, str] = {}
+    for rel in deletes:
+        fold = _casefolded_name(rel)
+        if fold in write_by_fold:
+            paired_old[write_by_fold[fold]] = rel
+    early = [rel for rel in deletes if rel not in paired_old.values()]
 
     def run_delete(rel: str) -> None:
         try:
@@ -779,80 +809,49 @@ def copy_out(
         except OSError as exc:
             report.refused[rel] = exc.strerror or "cannot apply change"
 
-    def refuse_write(rel: str, exc: OSError, resolved: set[str]) -> None:
+    def refuse_write(rel: str, exc: OSError) -> None:
         report.refused[rel] = exc.strerror or "cannot apply change"
-        fold = _casefolded_name(rel)
-        for drel in deferred:
-            if drel in resolved:
-                continue
-            if _casefolded_name(drel) == fold or drel.startswith(rel + "/"):
-                report.refused[drel] = "underlying write was refused"
-                resolved.add(drel)
+        for old_rel in paired_old.values():
+            if _folded_related(rel, old_rel):
+                report.refused[old_rel] = "underlying write was refused"
 
     try:
         for rel in early:
             run_delete(rel)
-        resolved: set[str] = set()
         for rel in writes:
             parts = rel.split("/")
+            old_rel = paired_old.get(rel)
             try:
                 parent_fd, temp_name = _stage_write(root_fd, current[rel], parts)
             except OSError as exc:
-                refuse_write(rel, exc, resolved)
+                refuse_write(rel, exc)
                 continue
-            backups: list[tuple[int, str, str]] = []
-            failed: OSError | None = None
+            committed = False
             try:
-                for drel in deferred:
-                    if drel in resolved or _casefolded_name(drel) != _casefolded_name(rel):
-                        continue
-                    try:
-                        bfd, bname = _move_aside(root_fd, drel.split("/"))
-                    except OSError as exc:
-                        failed = exc
-                        break
-                    if bfd >= 0:
-                        backups.append((bfd, bname, drel.split("/")[-1]))
-                if failed is None:
-                    try:
-                        _commit_write(parent_fd, temp_name, parts[-1])
-                    except OSError as exc:
-                        failed = exc
-            finally:
-                if failed is not None:
+                _refuse_unsafe_target(root_fd, parts)
+                if old_rel is not None:
+                    _rename_fold(root_fd, old_rel.split("/"), parts)
+                os.replace(
+                    temp_name,
+                    parts[-1],
+                    src_dir_fd=parent_fd,
+                    dst_dir_fd=parent_fd,
+                )
+                committed = True
+            except OSError as exc:
+                if not committed:
                     with suppress(OSError):
                         os.unlink(temp_name, dir_fd=parent_fd)
-                    for bfd, bname, original in backups:
-                        with suppress(OSError):
-                            os.rename(
-                                bname, original, src_dir_fd=bfd, dst_dir_fd=bfd
-                            )
-                elif backups:
-                    for bfd, bname, _ in backups:
-                        with suppress(OSError):
-                            info = os.stat(
-                                bname, dir_fd=bfd, follow_symlinks=False
-                            )
-                            if stat.S_ISDIR(info.st_mode):
-                                _remove_tree_at(bfd, bname)
-                            else:
-                                os.unlink(bname, dir_fd=bfd)
-                for bfd, _, _ in backups:
-                    with suppress(OSError):
-                        os.close(bfd)
-                os.close(parent_fd)
-            if failed is not None:
-                refuse_write(rel, failed, resolved)
+                refuse_write(rel, exc)
                 continue
+            except BaseException:
+                if not committed:
+                    with suppress(OSError):
+                        os.unlink(temp_name, dir_fd=parent_fd)
+                raise
+            finally:
+                os.close(parent_fd)
             report.applied.append(rel)
-            for drel in deferred:
-                if drel in resolved:
-                    continue
-                if drel.startswith(rel + "/"):
-                    report.applied.append(drel)
-                    resolved.add(drel)
-                elif _casefolded_name(drel) == _casefolded_name(rel):
-                    resolved.add(drel)
     finally:
         os.close(root_fd)
     return report

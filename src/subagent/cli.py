@@ -271,7 +271,8 @@ def _prompt_turn(
 
         probe = EPI_PROVIDER.doctor(settings, cfg)
         if not probe["health_ok"]:
-            return {"ok": False, "state": "refused", "error": probe["health"]}
+            return {"ok": False, "state": "refused", "error": probe["health"],
+                    "input_tokens": 0, "cost": None}
         epi_workspace = _project(cfg)
 
     # A short prefix leaves room for the per-probe Unix socket on macOS, even
@@ -303,11 +304,13 @@ def _prompt_turn(
         while not run.done.is_set():
             if stop is not None and stop.is_set():
                 stop_server()
-                return {"ok": False, "state": "cancelled", "error": "probe stopped"}
+                return {"ok": False, "state": "cancelled", "error": "probe stopped",
+                        "input_tokens": 0, "cost": None}
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 stop_server()
-                return {"ok": False, "state": "timeout", "error": "probe timed out"}
+                return {"ok": False, "state": "timeout", "error": "probe timed out",
+                        "input_tokens": 0, "cost": None}
             run.done.wait(timeout=min(0.1, remaining))
         ok = run.state == "completed"
         usage = None
@@ -318,11 +321,20 @@ def _prompt_turn(
                 usage = codex_usage(
                     tmp / "sessions" / "agents" / run.agent_id / "codex-home"
                 )
+        cost = None
+        if isinstance(run.cost, Mapping):
+            amount = run.cost.get("provider_usd")
+            if (isinstance(amount, (int, float)) and not isinstance(amount, bool)
+                    and amount == amount
+                    and amount not in (float("inf"), float("-inf"))):
+                cost = {"provider_usd": float(amount)}
         return {
             "ok": ok,
             "state": run.state,
             "error": run.error,
+            "input_tokens": run.usage.input,
             "output_tokens": run.usage.output,
+            "cost": cost,
             "ttft_seconds": round(run.ttft_seconds, 3) if run.ttft_seconds is not None else None,
             "wall_seconds": round((run.finished_at or 0) - (run.started_at or 0), 3),
             "usage": usage,
@@ -332,6 +344,8 @@ def _prompt_turn(
             "ok": False,
             "state": "error",
             "error": str(exc),
+            "input_tokens": 0,
+            "cost": None,
             "output_tokens": 0,
             "ttft_seconds": None,
             "wall_seconds": 0.0,

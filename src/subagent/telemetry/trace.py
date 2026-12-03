@@ -52,7 +52,7 @@ SCHEMA = 3
 KINDS = (
     "run", "hop", "turn", "sample", "run_summary", "verdict", "calibration",
     "delegation", "egress_refused", "guard_tamper", "sandbox_bypass",
-    "bypass_audit_unavailable", "vm",
+    "bypass_audit_unavailable", "vm", "probe",
 )
 
 

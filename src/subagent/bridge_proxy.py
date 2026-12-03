@@ -251,6 +251,16 @@ def _source_allowed(proxy: BridgeProxy, peer: str) -> bool:
     return False
 
 
+def _bearer_matches(value: str | None, token: str) -> bool:
+    """Whether ``Authorization: Bearer <token>`` carries exactly the slot token."""
+    if value is None:
+        return False
+    scheme, separator, candidate = value.partition(" ")
+    if not separator or scheme.lower() != "bearer" or not candidate:
+        return False
+    return hmac.compare_digest(candidate.encode(), token.encode())
+
+
 @dataclass(frozen=True)
 class Route:
     name: str
@@ -317,6 +327,8 @@ class BridgeProxy:
         max_response_bytes: int,
         max_requests: int,
         max_tokens: int,
+        bearer_auth: bool = False,
+        default_route: str | None = None,
         resolver: Callable[[str], Sequence[str]] | None = None,
         upstream_opener: Callable[..., Any] | None = None,
         client_timeout: float | None = 30.0,
@@ -331,6 +343,8 @@ class BridgeProxy:
         self.max_response_bytes = max_response_bytes
         self.max_requests = max_requests
         self.max_tokens = max_tokens
+        self.bearer_auth = bearer_auth
+        self.default_route = default_route
         self.resolver = resolver
         self.upstream_opener = upstream_opener
         self.client_timeout = client_timeout
@@ -466,8 +480,14 @@ class _BridgeHandler(http.server.BaseHTTPRequestHandler):
         proxy._bump("requests_total")
 
         token = self.headers.get("X-Slot-Token")
-        if token is None or not hmac.compare_digest(
-            str(token).encode(), proxy.slot_token.encode()
+        if token is not None:
+            if not hmac.compare_digest(
+                str(token).encode(), proxy.slot_token.encode()
+            ):
+                self._deny(proxy, 403)
+                return
+        elif not proxy.bearer_auth or not _bearer_matches(
+            self.headers.get("Authorization"), proxy.slot_token
         ):
             self._deny(proxy, 403)
             return
@@ -495,18 +515,28 @@ class _BridgeHandler(http.server.BaseHTTPRequestHandler):
             return
 
         segments = decoded_path.split("/", 2)
-        if len(segments) < 2 or not segments[1]:
-            self._deny(proxy, 404)
-            return
-        route = proxy._route_by_name.get(segments[1])
-        if route is None:
+        route = (
+            proxy._route_by_name.get(segments[1])
+            if len(segments) >= 2 and segments[1]
+            else None
+        )
+        if route is not None:
+            rel_path = "/" + segments[2] if len(segments) == 3 else "/"
+        elif proxy.default_route is not None:
+            route = proxy._route_by_name.get(proxy.default_route)
+            if route is None:
+                self._deny(proxy, 404)
+                return
+            # The first segment is not a route name: the whole path is the
+            # upstream-relative path, so the forwarded path is unchanged.
+            rel_path = decoded_path
+        else:
             self._deny(proxy, 404)
             return
 
         if ";" in parts.query:
             self._deny(proxy, 403)
             return
-        rel_path = "/" + segments[2] if len(segments) == 3 else "/"
         query_keys = {key for key, _ in parse_qsl(parts.query, keep_blank_values=True)}
         if not self._allowed(route, self.command, rel_path, query_keys):
             self._deny(proxy, 403)

@@ -15,6 +15,7 @@ import json
 import os
 import plistlib
 import re
+import select
 import shutil
 import subprocess
 import tarfile
@@ -56,9 +57,15 @@ REFUSAL_REASONS = frozenset({
     "volume_size_mismatch",
     "canary_failed",
     "env_refused",
+    "token_invalid",
 })
 
 _MARKERS = ("KEY", "TOKEN", "SECRET", "PASSWORD")
+_SENSITIVE_PARTS = frozenset({
+    "AUTH", "AUTHORIZATION", "CREDENTIAL", "CREDENTIALS", "PASSWD", "COOKIE",
+    "COOKIES", "PAT",
+})
+_SENSITIVE_SUBSTRINGS = ("CREDENTIAL", "PASSWD")
 _ROUTE_ENV = frozenset({
     "ANTHROPIC_BASE_URL", "ANTHROPIC_AUTH_TOKEN",
     "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY",
@@ -98,6 +105,21 @@ def _safe_image_ref(value: object) -> bool:
     return bool(separator and name and tag and "/" not in tag)
 
 
+def _valid_slot_token(value: object) -> bool:
+    """A per-slot token: a non-empty string of printable ASCII without whitespace."""
+    if not isinstance(value, str) or len(value) < 16:
+        return False
+    return all(0x21 <= ord(char) <= 0x7E for char in value)
+
+
+def _bounded_timeout(value: object, maximum: float) -> bool:
+    return (
+        not isinstance(value, bool)
+        and isinstance(value, (int, float))
+        and 0 < value <= maximum
+    )
+
+
 def _subnet_base_ok(value: object) -> bool:
     if not isinstance(value, str):
         return False
@@ -122,6 +144,9 @@ class VmConfig:
     state_dir: Path | None = None
     container_bin: str = "container"
     canary: str = "live"
+    canary_timeout: float = 15.0
+    cli_timeout: float = 120.0
+    copy_out_max_bytes: int = 2 * 1024**3
 
     def __post_init__(self) -> None:
         if type(self.slots) is not int or not 1 <= self.slots <= 32:
@@ -154,6 +179,16 @@ class VmConfig:
             raise VmConfigError("container_bin must be a non-empty string")
         if self.canary not in ("live", "off"):
             raise VmConfigError("canary must be 'live' or 'off'")
+        if not _bounded_timeout(self.canary_timeout, 600):
+            raise VmConfigError("canary_timeout must be a number greater than 0 and at most 600")
+        if not _bounded_timeout(self.cli_timeout, 3600):
+            raise VmConfigError("cli_timeout must be a number greater than 0 and at most 3600")
+        if type(self.copy_out_max_bytes) is not int or not (
+            1 <= self.copy_out_max_bytes <= 8 * 1024**3
+        ):
+            raise VmConfigError(
+                "copy_out_max_bytes must be an integer from 1 to 8 GiB"
+            )
 
     @classmethod
     def from_table(cls, table: Mapping[str, Any]) -> VmConfig:
@@ -254,6 +289,7 @@ def render_launchd_plist() -> bytes:
             f"-f {PF_ANCHOR_INSTALL_PATH}",
         ],
         "RunAtLoad": True,
+        "StandardErrorPath": "/var/log/subagent-pfanchor.log",
     }
     return plistlib.dumps(payload, fmt=plistlib.FMT_XML)
 
@@ -364,32 +400,85 @@ def _member_parts(name: str) -> tuple[str, ...] | None:
     return parts
 
 
-def _extract_host_tar(data: bytes, root: Path) -> None:
-    """Extract only regular files and directories with safe relative names."""
+def _special_member_reason(member: tarfile.TarInfo) -> str:
+    if member.issym():
+        return "symlink members are not extracted"
+    if member.islnk():
+        return "hard link members are not extracted"
+    if member.ischr():
+        return "character device members are not extracted"
+    if member.isblk():
+        return "block device members are not extracted"
+    if member.isfifo():
+        return "fifo members are not extracted"
+    return f"unsupported tar member type {member.type!r} is not extracted"
+
+
+def _extract_host_tar(
+    archive_path: Path,
+    root: Path,
+    *,
+    max_member_bytes: int,
+    max_total_bytes: int,
+) -> dict[str, str]:
+    """Extract safe regular files/directories, listing every refused member by name.
+
+    The tar is read from a file, never from memory. The sum of the members'
+    apparent sizes is bounded by ``max_total_bytes``; crossing it aborts the
+    whole transfer before staging applies anything.
+    """
     root.mkdir(parents=True, exist_ok=True)
     base = root.resolve()
-    with tarfile.open(fileobj=io.BytesIO(data), mode="r:*") as archive:
+    refused: dict[str, str] = {}
+    total = 0
+    with tarfile.open(archive_path, mode="r:*") as archive:
         for member in archive:
+            name = member.name
+            if member.isreg():
+                total += member.size
+                if total > max_total_bytes:
+                    raise IsolationError(
+                        "copy_out_too_large",
+                        f"copy_out tar exceeds {max_total_bytes} bytes at apparent size",
+                    )
             if not (member.isreg() or member.isdir()):
+                refused[name] = _special_member_reason(member)
                 continue
-            parts = _member_parts(member.name)
+            parts = _member_parts(name)
             if parts is None:
-                continue
-            target = (base.joinpath(*parts)).resolve()
-            if target != base and base not in target.parents:
+                refused[name] = "member name is absolute or contains '..'"
                 continue
             try:
-                if member.isdir():
+                target = base.joinpath(*parts).resolve()
+            except OSError as exc:
+                refused[name] = f"cannot resolve member name: {exc.strerror or exc}"
+                continue
+            if target != base and base not in target.parents:
+                refused[name] = "member escapes the staging directory"
+                continue
+            if member.isdir():
+                try:
                     target.mkdir(parents=True, exist_ok=True)
-                    continue
+                except OSError as exc:
+                    refused[name] = f"cannot create directory: {exc.strerror or exc}"
+                continue
+            if member.size > max_member_bytes:
+                refused[name] = "file exceeds the size cap"
+                continue
+            try:
                 source = archive.extractfile(member)
                 if source is None:
+                    refused[name] = "cannot read member contents"
                     continue
                 target.parent.mkdir(parents=True, exist_ok=True)
-                target.write_bytes(source.read())
+                with open(target, "wb") as handle:
+                    shutil.copyfileobj(source, handle, 1 << 16)
                 os.chmod(target, member.mode & 0o777)
-            except OSError:
-                continue
+            except OSError as exc:
+                with contextlib.suppress(OSError):
+                    target.unlink()
+                refused[name] = f"cannot write member on host: {exc.strerror or exc}"
+    return refused
 
 
 class AppleContainerBackend:
@@ -425,6 +514,8 @@ class AppleContainerBackend:
         self, argv: Sequence[str], *, data: bytes | None = None, timeout: float | None = None
     ) -> tuple[int, bytes, bytes]:
         path = self._cli_path()
+        if timeout is None:
+            timeout = self.config.cli_timeout
         try:
             process = subprocess.Popen(
                 [path, *argv],
@@ -438,10 +529,122 @@ class AppleContainerBackend:
         try:
             out, err = process.communicate(data, timeout=timeout)
         except subprocess.TimeoutExpired as exc:
-            process.kill()
-            process.communicate()
-            raise IsolationError("timeout", "container command timed out") from exc
-        return process.returncode, out, err
+            self._reap(process)
+            raise IsolationError(
+                "timeout", f"container command timed out after {timeout} seconds"
+            ) from exc
+        return process.returncode or 0, out, err
+
+    def _reap(self, process: subprocess.Popen[bytes]) -> None:
+        """Kill a timed-out child and close its pipes without waiting forever."""
+        if process.poll() is None:
+            with contextlib.suppress(OSError):
+                process.kill()
+        try:
+            process.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            with contextlib.suppress(OSError):
+                process.kill()
+            with contextlib.suppress(subprocess.TimeoutExpired):
+                process.wait(timeout=5)
+        for stream in (process.stdin, process.stdout, process.stderr):
+            if stream is not None:
+                with contextlib.suppress(OSError):
+                    stream.close()
+
+    def _run_cli_to_file(
+        self,
+        argv: Sequence[str],
+        destination: Path,
+        *,
+        cap: int,
+        timeout: float | None = None,
+    ) -> tuple[int, bytes]:
+        """Stream a CLI's stdout to a file, enforcing a hard byte cap and timeout.
+
+        Memory use stays bounded by the read chunk; the tar is never buffered.
+        Crossing ``cap`` kills the CLI and raises ``copy_out_too_large``.
+        """
+        path = self._cli_path()
+        if timeout is None:
+            timeout = self.config.cli_timeout
+        with tempfile.TemporaryFile() as error_file, open(destination, "wb") as output:
+            try:
+                process = subprocess.Popen(
+                    [path, *argv],
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.PIPE,
+                    stderr=error_file,
+                    env=self._cli_env(),
+                )
+            except OSError as exc:
+                raise IsolationError("cli_failed", f"cannot start container: {exc}") from exc
+            assert process.stdout is not None
+            descriptor = process.stdout.fileno()
+            deadline = time.monotonic() + timeout
+            total = 0
+            failure: IsolationError | None = None
+            try:
+                while True:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        failure = IsolationError(
+                            "timeout", f"container command timed out after {timeout} seconds"
+                        )
+                        break
+                    try:
+                        ready, _, _ = select.select([descriptor], [], [], remaining)
+                    except (OSError, ValueError) as exc:
+                        failure = IsolationError(
+                            "cli_failed", f"cannot read container output: {exc}"
+                        )
+                        break
+                    if not ready:
+                        failure = IsolationError(
+                            "timeout", f"container command timed out after {timeout} seconds"
+                        )
+                        break
+                    try:
+                        chunk = os.read(descriptor, 1 << 16)
+                    except OSError as exc:
+                        failure = IsolationError(
+                            "cli_failed", f"cannot read container output: {exc}"
+                        )
+                        break
+                    if not chunk:
+                        break
+                    total += len(chunk)
+                    if total > cap:
+                        failure = IsolationError(
+                            "copy_out_too_large",
+                            f"copy_out stream exceeds {cap} bytes",
+                        )
+                        break
+                    try:
+                        output.write(chunk)
+                    except OSError as exc:
+                        failure = IsolationError(
+                            "copy_out_failed", f"cannot stage container output: {exc}"
+                        )
+                        break
+            finally:
+                if failure is not None:
+                    self._reap(process)
+                else:
+                    try:
+                        process.wait(timeout=5)
+                    except subprocess.TimeoutExpired:
+                        self._reap(process)
+                        failure = IsolationError(
+                            "timeout", f"container command timed out after {timeout} seconds"
+                        )
+                    finally:
+                        with contextlib.suppress(OSError):
+                            process.stdout.close()
+            if failure is not None:
+                raise failure
+            error_file.seek(0)
+            return process.returncode or 0, error_file.read()
 
     def _checked(
         self, argv: Sequence[str], reason: str, *, data: bytes | None = None
@@ -471,7 +674,7 @@ class AppleContainerBackend:
     ) -> None:
         if self.trace is None:
             return
-        if secret and detail:
+        if isinstance(secret, str) and secret and detail:
             detail = detail.replace(secret, "<redacted>")
         fields: dict[str, Any] = {
             "op": op,
@@ -520,7 +723,13 @@ class AppleContainerBackend:
                 refused.append(repr(name))
                 continue
             upper = name.upper()
-            if upper in _ROUTE_ENV or any(marker in upper for marker in _MARKERS):
+            parts = upper.split("_")
+            if (
+                upper in _ROUTE_ENV
+                or any(marker in upper for marker in _MARKERS)
+                or any(part in _SENSITIVE_PARTS for part in parts)
+                or any(needle in upper for needle in _SENSITIVE_SUBSTRINGS)
+            ):
                 refused.append(name)
         if refused:
             raise SpawnRefused(
@@ -539,6 +748,12 @@ class AppleContainerBackend:
         volume = _volume_name(slot)
         try:
             self._check_slot(slot)
+            if not _valid_slot_token(slot_token):
+                raise SpawnRefused(
+                    "token_invalid",
+                    "slot_token must be a printable ASCII string of at least 16 characters "
+                    "without whitespace",
+                )
             self._check_image_ref(image)
             self._check_worktree(Path(worktree))
             if self._network_present(slot):
@@ -557,10 +772,16 @@ class AppleContainerBackend:
                 image_tag=image,
                 slot_token=slot_token,
             )
-            self._checked(
-                ["network", "create", "--internal", "--subnet", vm.subnet, vm.network],
-                "network_create_failed",
-            )
+            try:
+                self._checked(
+                    ["network", "create", "--internal", "--subnet", vm.subnet, vm.network],
+                    "network_create_failed",
+                )
+            except IsolationError:
+                # The CLI can report failure after creating the network.
+                if self._network_present(slot):
+                    self._remove_resource(["network", "delete", vm.network])
+                raise
             try:
                 self._network_gate(vm)
                 self._checked(
@@ -723,7 +944,7 @@ class AppleContainerBackend:
         self._cli_path()
         if network:
             self._network_gate(vm)
-        lock = self._image_lock()
+        lock = self._image_lock(vm)
         if vm.image_tag not in lock:
             raise SpawnRefused(
                 "image_unlocked", f"tag {vm.image_tag!r} is not in the image lock"
@@ -771,9 +992,21 @@ class AppleContainerBackend:
                 f"network gateway is {status.get('ipv4Gateway')!r}, expected {vm.gateway!r}",
             )
 
-    def _image_lock(self) -> dict[str, str]:
+    def _image_lock(self, vm: VmSlot) -> dict[str, str]:
         try:
-            return load_image_lock(self.config.lock_path)
+            resolved = Path(self.config.lock_path).resolve()
+            worktree = Path(vm.worktree).resolve()
+        except OSError as exc:
+            raise SpawnRefused(
+                "lock_invalid", f"cannot resolve the image lock path: {exc}"
+            ) from exc
+        if resolved == worktree or worktree in resolved.parents:
+            raise SpawnRefused(
+                "lock_invalid",
+                f"image lock {resolved} is inside the worktree the worker can write",
+            )
+        try:
+            return load_image_lock(resolved)
         except ImageLockError as exc:
             raise SpawnRefused("lock_invalid", exc.detail or str(exc)) from exc
 
@@ -827,21 +1060,44 @@ class AppleContainerBackend:
                 f"volume size is {size!r}, expected {expected}",
             )
 
+    def _other_slot(self, slot: int) -> int:
+        if slot < self.config.slots:
+            return slot + 1
+        if slot > 1:
+            return slot - 1
+        return 2
+
     def _canary_gate(self, vm: VmSlot) -> None:
         name = _canary_name(vm.slot)
+        other_port = 22 if vm.proxy_port != 22 else 8000
+        other_gateway = f"{self.config.subnet_base}.{self._other_slot(vm.slot)}.1"
         argv = [
-            "run", "--rm", "--read-only", "--name", name, "--network", vm.network,
-            vm.image_tag, "sh", "-c", "printf 'CANARY_OK\\n'",
+            "run", "--rm", "--read-only", "--cap-drop", "ALL",
+            "-u", self.config.user, "--name", name, "--network", vm.network,
+            vm.image_tag,
+            "subagent-canary",
+            "--allow", f"{vm.gateway}:{vm.proxy_port}",
+            "--block", f"{vm.gateway}:{other_port}",
+            "--block", f"{other_gateway}:{vm.proxy_port}",
+            "--block", "1.1.1.1:443",
+            "--block-udp", f"{vm.gateway}:53",
+            "--block-v6",
         ]
         try:
-            code, out, err = self._run_cli(argv)
-        except IsolationError as exc:
-            raise SpawnRefused("canary_failed", exc.detail or str(exc)) from exc
-        if code != 0 or not any(line.strip() == "CANARY_OK" for line in _decode(out).splitlines()):
-            raise SpawnRefused(
-                "canary_failed",
-                f"canary did not print CANARY_OK: {_decode(err).strip() or _decode(out).strip()}",
+            code, out, err = self._run_cli(
+                argv, timeout=self.config.canary_timeout
             )
+        except IsolationError as exc:
+            self._remove_container(name)
+            detail = exc.detail or str(exc)
+            if exc.reason == "timeout":
+                detail = f"canary timed out after {self.config.canary_timeout}s: {detail}"
+            raise SpawnRefused("canary_failed", detail) from exc
+        text = _decode(out)
+        if code != 0 or not any(line.strip() == "CANARY_OK" for line in text.splitlines()):
+            self._remove_container(name)
+            detail = (text + "\n" + _decode(err)).strip() or f"canary exited {code}"
+            raise SpawnRefused("canary_failed", detail)
 
     # --- run and verify ---------------------------------------------------
 
@@ -1006,6 +1262,8 @@ class AppleContainerBackend:
     def _start_helper(self, vm: VmSlot, name: str) -> None:
         argv = [
             "run", "-d", "--name", name, "--network", "none",
+            "--cpus", str(self.config.cpus), "-m", self.config.memory,
+            "--read-only",
             "-v", f"{vm.volume}:/workspace", vm.image_tag,
             "sh", "-c", "sleep 3600",
         ]
@@ -1031,6 +1289,10 @@ class AppleContainerBackend:
             gate = self._gate(vm, network=False, canary=False)
             try:
                 self._start_helper(vm, helper)
+                self._checked(
+                    ["exec", helper, "find", "/workspace", "-mindepth", "1", "-delete"],
+                    "copy_in_failed",
+                )
                 self._checked(
                     ["exec", "-i", helper, "tar", "-xf", "-", "-C", "/workspace"],
                     "copy_in_failed",
@@ -1103,21 +1365,30 @@ class AppleContainerBackend:
                 secret=vm.slot_token,
             )
             raise exc
-        stage: Path | None = None
+        stage_root: Path | None = None
         helper = _xfer_name(vm.slot)
         try:
-            stage = self._temp_dir()
+            stage_root = self._temp_dir()
+            stage = stage_root / "stage"
+            archive = stage_root / "copy-out.tar"
             gate = self._gate(vm, network=False, canary=False)
             try:
                 self._start_helper(vm, helper)
-                code, out, err = self._run_cli(
-                    ["exec", helper, "tar", "-cf", "-", "-C", "/workspace", "."]
+                code, err = self._run_cli_to_file(
+                    ["exec", helper, "tar", "-cf", "-", "-C", "/workspace", "."],
+                    archive,
+                    cap=self.config.copy_out_max_bytes,
                 )
                 if code != 0:
                     raise IsolationError(
                         "copy_out_failed", _decode(err).strip() or f"exit {code}"
                     )
-                _extract_host_tar(out, stage)
+                refused = _extract_host_tar(
+                    archive,
+                    stage,
+                    max_member_bytes=staging.DEFAULT_MAX_FILE_BYTES,
+                    max_total_bytes=self.config.copy_out_max_bytes,
+                )
             finally:
                 self._remove_container(helper)
             report = staging.copy_out(
@@ -1126,6 +1397,7 @@ class AppleContainerBackend:
                 vm.baseline,
                 allowed_write_paths=allowed_write_paths,
                 allow_agent_files=allow_agent_files,
+                refused=refused,
             )
         except SpawnRefused as exc:
             self._trace(
@@ -1152,8 +1424,8 @@ class AppleContainerBackend:
             )
             raise
         finally:
-            if stage is not None:
-                shutil.rmtree(stage, ignore_errors=True)
+            if stage_root is not None:
+                shutil.rmtree(stage_root, ignore_errors=True)
         self._trace(
             "copy_out", vm.slot, outcome="ok", network=vm.network, volume=vm.volume,
             image=vm.image_tag, image_digest=gate.image_digest,
@@ -1172,8 +1444,15 @@ class AppleContainerBackend:
         max_tokens: int,
         **extra: Any,
     ) -> BridgeProxy:
+        route_list = list(routes)
+        options = dict(extra)
+        options["bearer_auth"] = True
+        if "default_route" not in options:
+            options["default_route"] = (
+                route_list[0].name if len(route_list) == 1 else None
+            )
         return BridgeProxy(
-            routes,
+            route_list,
             bind_host=vm.gateway,
             bind_port=vm.proxy_port,
             slot_token=vm.slot_token,
@@ -1182,5 +1461,5 @@ class AppleContainerBackend:
             max_response_bytes=max_response_bytes,
             max_requests=max_requests,
             max_tokens=max_tokens,
-            **extra,
+            **options,
         )

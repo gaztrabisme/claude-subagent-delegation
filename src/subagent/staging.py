@@ -1046,12 +1046,26 @@ def copy_out(
     *,
     allowed_write_paths: Sequence[str],
     allow_agent_files: bool = False,
+    refused: Mapping[str, str] | Sequence[str] | None = None,
     max_file_bytes: int = DEFAULT_MAX_FILE_BYTES,
 ) -> CopyOutReport:
     report = CopyOutReport()
+    provided_refused: dict[str, str] = {}
+    if refused is not None:
+        entries = refused.items() if isinstance(refused, Mapping) else (
+            (name, "") for name in refused
+        )
+        for name, reason in entries:
+            if not isinstance(name, str) or not name:
+                continue
+            text = reason if isinstance(reason, str) and reason else "refused during extraction"
+            provided_refused[name] = text
+    for rel, reason in provided_refused.items():
+        report.refused.setdefault(rel, reason)
     current, scan_refused = _scan_staged(staged, max_file_bytes)
     for rel, reason in scan_refused.items():
         report.refused[rel] = reason
+    refused_prefixes = set(scan_refused) | set(provided_refused)
     known = baseline.entries
 
     staged_fd: int | None = None
@@ -1135,15 +1149,19 @@ def copy_out(
         if rel in REPORT_FILE_PATHS:
             continue
         if any(
-            rel == r or rel.startswith(r + "/") for r in scan_refused
+            rel == r or rel.startswith(r + "/") for r in refused_prefixes
         ):
             continue
         item = current.get(rel)
         if item is None or item.kind != base.kind or item.sha256 != base.sha256:
             changes.add(rel)
     for rel in current:
-        if rel not in known and rel not in REPORT_FILE_PATHS:
-            changes.add(rel)
+        if rel in known or rel in REPORT_FILE_PATHS:
+            continue
+        if any(rel == r or rel.startswith(r + "/") for r in refused_prefixes):
+            report.refused.setdefault(rel, "path was refused during extraction")
+            continue
+        changes.add(rel)
 
     try:
         name_max = os.pathconf(str(dst), "PC_NAME_MAX")

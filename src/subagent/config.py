@@ -586,6 +586,13 @@ def _loop_settings(loop: Mapping[str, Any]) -> LoopSettings:
     )
 
 
+def _default_vm() -> Any:
+    # Imported lazily: vm imports the trace module, which imports this one.
+    from .vm import VmConfig
+
+    return VmConfig()
+
+
 @dataclass(frozen=True, slots=True)
 class Settings:
     """Server-wide settings. Per-backend values live on the providers.
@@ -643,6 +650,7 @@ class Settings:
     fallback_chain: tuple[str, ...] = ()
     pricing: Mapping[str, Any] = field(default_factory=dict)
     loop: LoopSettings = field(default_factory=LoopSettings)
+    vm: Any = field(default_factory=_default_vm)
     instructions: str = ""
     # Provider memory: how long a refusal with no reset time keeps one closed.
     balance_close_hours: float = 6.0
@@ -943,7 +951,15 @@ def load(project_root: Path | None = None, extra: Path | None = None) -> Setting
     pricing = _table(data, "pricing")
     loop = _table(data, "loop")
     envelope = _table(data, "envelope")
+    vm_table = _table(data, "vm")
     provider_tables = _table(data, "providers")
+
+    from .vm import VmConfig, VmConfigError
+
+    try:
+        vm_settings = VmConfig.from_table(vm_table)
+    except VmConfigError as exc:
+        raise ConfigError(str(exc)) from exc
 
     defaults = {
         "max_agents": _int(core, "max_agents", 4),
@@ -1027,6 +1043,7 @@ def load(project_root: Path | None = None, extra: Path | None = None) -> Setting
         fallback_chain=_strings(fallback, "chain"),
         pricing=pricing,
         loop=_loop_settings(loop),
+        vm=vm_settings,
         instructions=_str(core, "instructions", "") or "",
         balance_close_hours=float(_num(core, "balance_close_hours", 6.0)),
         throttle_close_minutes=float(_num(core, "throttle_close_minutes", 15.0)),

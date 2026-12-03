@@ -1,0 +1,30 @@
+== M-02f sized volume 2G, write 3 GiB
+p2probe-vol
+/dev/vdc        2.0G  8.0K  2.0G   1% /work
+1999+0 records out
+2097000448 bytes (2.1 GB, 2.0 GiB) copied, 0.392388 s, 5.3 GB/s
+exit=0
+[
+  {
+    "configuration" : {
+      "creationDate" : "2026-12-03T15:22:36Z",
+      "driver" : "local",
+      "format" : "ext4",
+      "labels" : {
+
+      },
+      "name" : "p2probe-vol",
+      "options" : {
+        "size" : "2G"
+      },
+      "sizeInBytes" : 2147483648,
+      "source" : "/Users/owner/Library/Application Support/com.apple.container/volumes/p2probe-vol/volume.img"
+    },
+    "id" :
+p2probe-vol
+== M-02g read-only root plus sized volume
+p2probe-vol2
+touch: cannot touch '/x': Read-only file system
+root-write=1
+work-write=0
+p2probe-vol2

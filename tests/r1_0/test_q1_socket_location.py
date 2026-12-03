@@ -15,8 +15,6 @@ from subagent import config
 from subagent.config import ConfigError
 from subagent.guard.supervisor import Supervisor
 
-from ._helpers import REPO_ROOT
-
 
 def _serve_once(supervisor: Supervisor) -> tuple[int, int]:
     """Start `Supervisor.serve`, inspect socket & parent modes, and shut down cleanly."""
@@ -39,7 +37,7 @@ def _serve_once(supervisor: Supervisor) -> tuple[int, int]:
 
 def test_q1_default_socket_under_session_root_with_secure_perms(tmp_path: Path) -> None:
     """Q1: default socket is under session_root (never temp dirs), parent 0700, socket 0600."""
-    session_root = REPO_ROOT / f".q{os.getpid() % 1000}"
+    session_root = Path.home() / f".subagent-t-q{os.getpid() % 1000}-{os.urandom(3).hex()}"
     shutil.rmtree(session_root, ignore_errors=True)
     session_root.mkdir(mode=0o700, parents=True, exist_ok=True)
     cfg_path = tmp_path / "q1-default.toml"

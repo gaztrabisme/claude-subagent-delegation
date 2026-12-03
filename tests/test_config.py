@@ -64,7 +64,7 @@ def test_guard_secret_env_names_include_configured_keys_and_driver_injections(tm
 def test_default_approval_socket_falls_back_when_tmpdir_path_is_too_long(
     tmp_path: Path, monkeypatch
 ):
-    fallback_root = Path(__file__).resolve().parents[1] / ".t"
+    fallback_root = Path.home() / f".subagent-t-{os.urandom(4).hex()}"
     shutil.rmtree(fallback_root, ignore_errors=True)
     monkeypatch.setattr(config, "SHORT_SOCKET_ROOT", fallback_root)
     monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "xdg"))

@@ -14,8 +14,6 @@ from subagent import config
 from subagent.runs import Registry, RegistryError
 from tests.conftest import make_settings
 
-from ._helpers import REPO_ROOT
-
 
 @pytest.mark.parametrize(
     "temp_base",
@@ -29,7 +27,7 @@ def test_a4_temp_session_root_uses_short_socket_root(
 ) -> None:
     """A4: when preferred socket resolves under a temp root, config uses SHORT_SOCKET_ROOT (0700)."""
     # The short root must lie outside every temp root, or config rightly refuses it.
-    short_root = REPO_ROOT / f".a4t-{os.getpid()}-{temp_base(tmp_path).name}"
+    short_root = Path.home() / f".subagent-t-a4t-{os.urandom(3).hex()}-{os.getpid()}-{temp_base(tmp_path).name}"
     shutil.rmtree(short_root, ignore_errors=True)
     monkeypatch.setattr(config, "SHORT_SOCKET_ROOT", short_root)
 
@@ -54,8 +52,8 @@ def test_a4_symlink_into_temp_root_uses_short_socket_root(
     tmp_path: Path, monkeypatch
 ) -> None:
     """A4: a short preferred socket path whose symlink resolves under a temp root falls back to SHORT_SOCKET_ROOT."""
-    short_root = REPO_ROOT / f".a4-{os.getpid()}"
-    link_parent = REPO_ROOT / f".l4-{os.getpid()}"
+    short_root = Path.home() / f".subagent-t-a4-{os.getpid()}-{os.urandom(3).hex()}"
+    link_parent = Path.home() / f".subagent-t-l4-{os.getpid()}-{os.urandom(3).hex()}"
     shutil.rmtree(short_root, ignore_errors=True)
     link_parent.unlink(missing_ok=True)
     monkeypatch.setattr(config, "SHORT_SOCKET_ROOT", short_root)

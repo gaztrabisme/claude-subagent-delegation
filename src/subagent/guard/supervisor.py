@@ -32,6 +32,7 @@ the dangerous ones never depend on a model and the routine ones cost nothing.
 
 from __future__ import annotations
 
+import fcntl
 import hashlib
 import json
 import os
@@ -39,6 +40,7 @@ import shlex
 import stat
 import subprocess
 import time
+from contextlib import suppress
 from functools import partial
 from pathlib import Path
 from typing import Any
@@ -82,6 +84,21 @@ to weigh, and you should not infer intent beyond what the facts state.
 """
 
 
+_LOCK_READ_CAP = 4096
+
+
+def _pid_alive(pid: Any) -> bool:
+    if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
+
+
 class Supervisor:
     """Owns the socket, the tier decision, and the escalation path."""
 
@@ -94,6 +111,7 @@ class Supervisor:
         # side supplies, and the security boundary should not read it.
         self.registry = registry
         self.socket_path = Path(settings.approval_socket)
+        self._lock_path: Path | None = None  # the per-run lock this supervisor holds
         self._session: Any = None
         # Unresolved until a tool call brings a session to read capabilities
         # from. Reporting DETERMINISTIC before that reads as "escalation will
@@ -351,25 +369,160 @@ class Supervisor:
 
     async def serve(self, *, task_status=anyio.TASK_STATUS_IGNORED) -> None:
         _configured_approval_socket_path(self.socket_path)
+        self._claim_run_lock()
         try:
-            existing = self.socket_path.lstat()
-        except FileNotFoundError:
-            existing = None
-        if existing is not None:
-            if not stat.S_ISSOCK(existing.st_mode) or existing.st_uid != os.getuid():
-                raise RuntimeError(
-                    f"refusing to replace non-owned approval socket path {self.socket_path}"
-                )
-            self.socket_path.unlink()
-        previous_umask = os.umask(0o177)
-        try:
-            listener = await anyio.create_unix_listener(self.socket_path)
+            try:
+                existing = self.socket_path.lstat()
+            except FileNotFoundError:
+                existing = None
+            if existing is not None:
+                if not stat.S_ISSOCK(existing.st_mode) or existing.st_uid != os.getuid():
+                    raise RuntimeError(
+                        f"refusing to replace non-owned approval socket path {self.socket_path}"
+                    )
+                self.socket_path.unlink()
+            previous_umask = os.umask(0o177)
+            try:
+                listener = await anyio.create_unix_listener(self.socket_path)
+            finally:
+                os.umask(previous_umask)
+            os.chmod(self.socket_path, 0o600)
+            task_status.started()
+            async with listener:
+                await listener.serve(self._handle)
         finally:
-            os.umask(previous_umask)
-        os.chmod(self.socket_path, 0o600)
-        task_status.started()
-        async with listener:
-            await listener.serve(self._handle)
+            # Any error between the claim and the bind, after the bind, or a
+            # normal stop gives the run's lock back.
+            self._release_run_lock()
+
+    def _claim_run_lock(self) -> None:
+        """One approval Supervisor per run: claim `<session_root>/runs/<run_id>/supervisor.lock`.
+
+        Taken with O_EXCL before the socket is bound, under a flock so two claimants
+        cannot both replace a stale lock. A live holder (any process) refuses this
+        supervisor: it logs and raises, naming this supervisor's socket. Nothing here
+        follows a link, blocks on a special file, or reads more than a small cap; a
+        violation is logged with the run id and raised.
+        """
+        run_id = getattr(self.settings, "run_id", None)
+        if not run_id:
+            return
+
+        def refuse(reason: str) -> RuntimeError:
+            message = (
+                f"refusing the approval supervisor for run {run_id} "
+                f"(socket {self.socket_path}): {reason}"
+            )
+            log.warning(message)
+            return RuntimeError(message)
+
+        directory = Path(self.settings.session_root) / "runs" / run_id
+        try:
+            directory.mkdir(parents=True, exist_ok=True, mode=0o700)
+            dirfd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        except OSError as exc:
+            raise refuse(f"run directory is not usable ({exc})") from exc
+        claim_fd = -1
+        try:
+            info = os.fstat(dirfd)
+            if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid():
+                raise refuse("run directory is not a directory owned by this user")
+            try:
+                claim_fd = os.open(
+                    ".claim", os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600,
+                    dir_fd=dirfd,
+                )
+            except OSError as exc:
+                raise refuse(f"claim file cannot be opened ({exc})") from exc
+            info = os.fstat(claim_fd)
+            if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid():
+                raise refuse("claim file is not a regular file owned by this user")
+            deadline = time.monotonic() + 5.0
+            while True:
+                try:
+                    fcntl.flock(claim_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    break
+                except OSError as exc:
+                    if time.monotonic() > deadline:
+                        raise refuse(f"claim file is locked ({exc})") from exc
+                    time.sleep(0.02)
+            record = json.dumps({"pid": os.getpid(), "socket": str(self.socket_path)})
+            for _attempt in range(3):
+                try:
+                    fd = os.open(
+                        "supervisor.lock",
+                        os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW | os.O_NONBLOCK,
+                        0o600, dir_fd=dirfd,
+                    )
+                except FileExistsError:
+                    holder = self._read_lock(dirfd, refuse)
+                    if holder is not None and _pid_alive(holder.get("pid")):
+                        raise refuse(
+                            f"another supervisor holds the run (pid {holder.get('pid')}, "
+                            f"socket {holder.get('socket')})"
+                        ) from None
+                    with suppress(FileNotFoundError):
+                        os.unlink("supervisor.lock", dir_fd=dirfd)  # stale
+                    continue
+                except OSError as exc:
+                    raise refuse(f"lock file cannot be created ({exc})") from exc
+                with os.fdopen(fd, "w") as handle:
+                    handle.write(record)
+                self._lock_path = directory / "supervisor.lock"
+                return
+            raise refuse("lock could not be claimed")
+        finally:
+            if claim_fd >= 0:
+                os.close(claim_fd)
+            os.close(dirfd)
+
+    @staticmethod
+    def _read_lock(dirfd: int, refuse) -> dict | None:
+        """The holder record of an existing lock; None when it is stale garbage.
+
+        Refuses (raises) for a link, a non-regular file, a foreign owner or an
+        oversized file, without following, blocking or reading past the cap.
+        """
+        try:
+            fd = os.open("supervisor.lock", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK,
+                         dir_fd=dirfd)
+        except FileNotFoundError:
+            return None
+        except OSError as exc:
+            raise refuse(f"lock file cannot be opened ({exc})") from exc
+        try:
+            info = os.fstat(fd)
+            if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid():
+                raise refuse("lock file is not a regular file owned by this user")
+            if info.st_size > _LOCK_READ_CAP:
+                raise refuse("lock file is larger than a lock can be")
+            data = os.read(fd, _LOCK_READ_CAP + 1)
+        finally:
+            os.close(fd)
+        try:
+            holder = json.loads(data)
+        except ValueError:
+            return None
+        return holder if isinstance(holder, dict) else None
+
+    def _release_run_lock(self) -> None:
+        lock, self._lock_path = self._lock_path, None
+        if lock is None:
+            return
+        try:
+            dirfd = os.open(lock.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        except OSError:
+            return
+        try:
+            holder = self._read_lock(dirfd, lambda _reason: OSError())
+            if holder is not None and holder.get("pid") == os.getpid() \
+                    and holder.get("socket") == str(self.socket_path):
+                with suppress(OSError):
+                    os.unlink("supervisor.lock", dir_fd=dirfd)
+        except OSError:
+            pass
+        finally:
+            os.close(dirfd)
 
     def cleanup(self) -> None:
         """Remove the socket file. The listener is closed by its task group."""
@@ -379,6 +532,7 @@ class Supervisor:
                 self.socket_path.unlink()
         except OSError:
             log.warning("could not remove %s", self.socket_path, exc_info=True)
+        self._release_run_lock()
 
     async def _handle(self, stream) -> None:
         async with stream:

@@ -226,6 +226,8 @@ def _goal_guard_hooks(agent):
         guard.lock()
         active["guard"] = guard
         agent.guard_context["protected"] = list(guard.protected)
+        # A goal agent has no report file to write: drop the delegate default grant.
+        agent.guard_context["state_allow"] = []
 
     def release_goal():
         guard = active.pop("guard", None)
@@ -323,7 +325,10 @@ async def delegate(
             this server in the workspace after the child finishes — e.g.
             "pytest -q" or "npm test && npm run lint". Its exit code decides
             whether the run is reported completed or completed_unverified. Pass
-            "true" if there is genuinely nothing to check.
+            "true" if there is genuinely nothing to check. Leading NAME=value
+            assignments are allowed when safe (e.g. "PYTHONPATH=src pytest -q");
+            command substitution "$(...)" or backticks is not allowed, so put
+            such a check in a script file in the workspace and run that.
         workspace: Directory the child reads and writes. Relative paths resolve
             against the server's configured workspace. Defaults to that workspace.
         instructions: Optional standing guidance prepended to the task, e.g.
@@ -431,6 +436,8 @@ async def delegate(
             provider_explicit=wanted is not None,
             override_envelope=override_envelope,
         )
+        if parsed_goal is None:
+            agent.grant_report_files()
         pre_run = pre_verify = None
         try:
             pre_run, pre_verify = _goal_guard_hooks(agent)
@@ -528,7 +535,8 @@ async def continue_agent(
         verification: Command proving this follow-up is done. Omit it to reuse
             the command this agent's delegate was given (the result's
             `verification_note` says so). Pass "" to skip verification; the run
-            then reports completed_unverified.
+            then reports completed_unverified. The same rules as delegate apply:
+            leading NAME=value assignments are allowed, "$(...)" is not.
         wait_seconds: Block up to this long for the run to finish. 0 returns at once.
         request_id: Optional caller key. Repeating it with identical work arguments
             returns the original run; conflicting arguments raise a tool error.

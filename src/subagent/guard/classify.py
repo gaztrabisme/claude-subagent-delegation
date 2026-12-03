@@ -1595,9 +1595,62 @@ def _context_state_write(
         if _unresolvable(word):
             continue
         path = _resolve(word, cwd)
-        if _under_folded(path, state_root) and not _under_folded(path, state_allow):
+        # Bash never gets the state_allow exemption: report files are Write/Edit only.
+        if _under_folded(path, state_root):
             return path
     return None
+
+
+def _report_name_escape(target: Path, workspace: Path, state_allow: frozenset[Path]) -> bool:
+    """A path named like a report file that is not the report file and leaves the workspace."""
+    if not state_allow or target.name.lower() not in {p.name.lower() for p in state_allow}:
+        return False
+    if Path(os.path.normpath(str(target))) in state_allow:
+        return False
+    try:
+        real = Path(os.path.realpath(target))
+        return not real.is_relative_to(Path(os.path.realpath(workspace)))
+    except (OSError, RuntimeError, ValueError):
+        return True
+
+
+def _is_state_allow_entry(target: Path, state_allow: frozenset[Path]) -> bool:
+    """True when `target` is exactly one allowlist entry, case-sensitively: no prefix match."""
+    parts = Path(os.path.normpath(str(target))).parts
+    return any(parts == Path(os.path.normpath(str(p))).parts for p in state_allow)
+
+
+def _state_allow_escapes(path: Path, state_root: frozenset[Path]) -> bool:
+    """True when an allowlisted state file is not a plain file in the real state tree.
+
+    No `..` component. The file may sit in a subdirectory of the state dir, but
+    every component from the workspace down to the file must be a real directory
+    (not a symlink), the file itself must not be a symlink, an existing file must
+    have st_nlink 1, and its real path must be exactly its workspace-relative path.
+    """
+    if ".." in path.parts:
+        return True
+    try:
+        for root in state_root:
+            workspace = root.parent
+            try:
+                rel = Path(os.path.normpath(str(path))).relative_to(root)
+            except ValueError:
+                continue
+            current = workspace
+            for part in (root.name, *rel.parts[:-1]):
+                current = current / part
+                if current.is_symlink() or (current.exists() and not current.is_dir()):
+                    return True
+            if path.is_symlink():
+                return True
+            expected = Path(os.path.realpath(workspace)) / root.name / rel
+            if Path(os.path.realpath(path)) != expected:
+                return True
+            return bool(path.exists() and path.stat().st_nlink > 1)
+    except (OSError, RuntimeError):
+        pass
+    return True
 
 
 def _context_denial(
@@ -2128,8 +2181,15 @@ def _classify(
                 return Verdict(DENY, f"refused: {why}", {"tool": name, "path": str(target)})
             if context and _under_folded(target, protected):
                 return Verdict(DENY, TEST_FILES_READ_ONLY, {"tool": name, "path": str(target)})
-            if context and _under_folded(target, state_root) and not _under_folded(
-                target, state_allow
+            if context and _report_name_escape(target, workspace, state_allow):
+                return Verdict(
+                    DENY,
+                    "refused: a report file name reached through a link out of the workspace",
+                    {"tool": name, "path": str(target)},
+                )
+            if context and _under_folded(target, state_root) and (
+                not _is_state_allow_entry(target, state_allow)
+                or _state_allow_escapes(target, state_root)
             ):
                 return Verdict(
                     DENY,
@@ -2195,7 +2255,106 @@ def classify_verification(
     """
     if not command.strip():
         return Verdict(ESCALATE, "empty verification command", {"command": command})
+    remainder = command
+    while True:
+        m = _VERIF_ASSIGN_RE.match(remainder)
+        if not m:
+            break
+        name, value = m.group(1), m.group(2)
+        bad = _verification_assignment_problem(name, value, workspace)
+        if bad:
+            if "$(" in value or "`" in value:
+                bad = f"{bad}; {_SUBST_REFUSAL}"
+            return Verdict(ESCALATE, bad, {"command": command})
+        remainder = remainder[m.end():]
+    if "$(" in command or "`" in command:
+        return Verdict(ESCALATE, _SUBST_REFUSAL, {"command": command})
+    if remainder is not command or _VERIF_LEAD_ASSIGN_RE.match(remainder):
+        stripped = remainder.lstrip(" \t")
+        first = re.split(r"[ \t\n\r]", stripped, maxsplit=1)[0]
+        if (
+            not _VERIF_WORD_RE.fullmatch(first)
+            or first in _VERIF_DECL_WORDS
+            or _VERIF_LEAD_ASSIGN_RE.match(remainder)
+        ):
+            return Verdict(ESCALATE, _NO_COMMAND_REFUSAL, {"command": command})
+        return classify_bash(remainder, workspace, context=context)
     return classify_bash(command, workspace, context=context)
+
+
+_SUBST_REFUSAL = (
+    "command substitution ($(...) or backticks) is not allowed in verification "
+    "because the command runs server-side; put the check in a script file in "
+    "the workspace and run that script instead"
+)
+_VERIF_LEAD_ASSIGN_RE = re.compile(r"[ \t]*[A-Za-z_][A-Za-z0-9_]*=")
+_VERIF_ASSIGN_RE = re.compile(r"[ \t]*([A-Za-z_][A-Za-z0-9_]*)=([^ \t\n]*)(?:[ \t]+|$)")
+_VERIF_NAME_DENY = frozenset({
+    "PATH", "IFS", "ENV", "BASH_ENV", "SHELLOPTS", "BASHOPTS", "PS4", "PROMPT_COMMAND",
+    "CDPATH", "GLOBIGNORE", "HOME", "NODE_OPTIONS", "NODE_PATH", "PYTHONSTARTUP",
+    "PYTHONHOME", "PERL5OPT", "PERL5LIB", "RUBYOPT", "RUBYLIB", "JAVA_TOOL_OPTIONS",
+    "GOENV", "GOWORK", "GOPATH", "GOROOT", "RUSTC", "RUSTC_WORKSPACE_WRAPPER", "RUSTDOC",
+    "GNUMAKEFLAGS", "MAKESHELL", "CC", "CXX", "TOX_CONF", "TOX_OVERRIDE",
+    "OPENSSL_MODULES", "OPENSSL_ENGINES", "PYTHONPLATLIBDIR", "VIRTUAL_ENV", "MANPAGER",
+    "GCONV_PATH", "SHINIT", "ZDOTDIR", "PNPM_HOME", "BASH_XTRACEFD", "LOCPATH", "NLSPATH",
+    "MALLOC_CONF", "LESSOPEN", "LESSCLOSE", "SSH_AUTH_SOCK", "SSH_ASKPASS", "DISPLAY",
+    "_JAVA_OPTIONS", "GOFLAGS", "MAKEFLAGS", "MFLAGS", "RUSTC_WRAPPER", "RUSTFLAGS",
+    "PYTEST_ADDOPTS", "PYTEST_PLUGINS", "JDK_JAVA_OPTIONS", "PYTHONUSERBASE",
+    "PYTHONWARNINGS", "PYTHONPYCACHEPREFIX", "PYTHONBREAKPOINT", "RIPGREP_CONFIG_PATH",
+    "OPENSSL_CONF", "TMPDIR", "SHELL", "PAGER", "EDITOR", "VISUAL", "SSL_CERT_FILE",
+    "SSL_CERT_DIR", "REQUESTS_CA_BUNDLE", "CURL_CA_BUNDLE", "NODE_EXTRA_CA_CERTS",
+})
+_VERIF_NAME_DENY_PREFIX = (
+    "LD_", "DYLD_", "GIT_", "CARGO_", "GRADLE_", "UV_", "BASH_FUNC_", "XDG_",
+    "PIP_", "CONDA_", "JAVA_",
+)
+_VERIF_DECL_WORDS = frozenset({"export", "declare", "typeset", "readonly", "local", "unset"})
+_NO_COMMAND_REFUSAL = (
+    "a plain command word must follow the leading assignments in a verification command"
+)
+_VERIF_WORD_RE = re.compile(r"[A-Za-z0-9_./-]+")
+_VERIF_VALUE_RE = re.compile(r"[A-Za-z0-9_./:=+,@%-]*")
+
+
+def _verification_assignment_problem(name: str, value: str, workspace: Path) -> str | None:
+    """Why a leading NAME=value assignment is refused in a verification command."""
+    if (
+        name in _VERIF_NAME_DENY
+        or name.startswith(_VERIF_NAME_DENY_PREFIX)
+        or name.lower().startswith("npm_config_")
+        or re.match(r"GO[A-Z]", name)
+        or name.endswith(("_PROXY", "_proxy"))
+    ):
+        return (
+            f"verification assignment {name}= refused: {name} can change how the shell "
+            "or tools load code, find programs or reach the network "
+            "(rule: env-name deny list)"
+        )
+    if not _VERIF_VALUE_RE.fullmatch(value):
+        return (
+            f"verification assignment {name}= refused: its value may only contain "
+            "letters, digits and _ . / : = + , @ % - (rule: env-value allowlist)"
+        )
+    root = Path(os.path.realpath(workspace))
+    for seg in re.split(r"[:=,]", value):
+        if not seg:
+            continue
+        if "/" in seg:
+            seg = seg.lstrip("@+%")
+        if seg.startswith("-"):
+            return (
+                f"verification assignment {name}= refused: a value segment may not "
+                "start with - (rule: env-value option-like segment)"
+            )
+        try:
+            target = Path(os.path.realpath(seg if seg.startswith("/") else root / seg))
+            target.relative_to(root)
+        except (OSError, ValueError, RuntimeError):
+            return (
+                f"verification assignment {name}= refused: every path segment of the "
+                "value must resolve inside the workspace (rule: env-value workspace path)"
+            )
+    return None
 
 
 def _clip_command(text: str, limit: int = 60) -> str:

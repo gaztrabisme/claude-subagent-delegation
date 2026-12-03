@@ -1,0 +1,50 @@
+# Security Review — P1b `BridgeProxy` (second round, `399199e`)
+
+Reviewer: DeepSeek (security, read-only). Target: `src/subagent/bridge_proxy.py` @ `399199e`. Read: `REVIEW-P1b-deepseek.md`, `tests/p1b_bridge_proxy{,_r2,_r3,_r4}`, `wiki/status/tcr/`, `wiki/status/isolation-design/SIMPLE-SHAPE.md` §4.5. I did not run the loopback suites here (sandbox denies loopback); the brief states 88/88 on the host. No source or test edits were made.
+
+## Round-1 D1 and D2
+
+**D1 — CLOSED.** `_has_forbidden_path_char` rejects `?`, `#`, `;`, C0 and DEL (`L37-38`) and is applied to the once-decoded path at `L404-406`; the raw path already rejects `..`, `%2e`, `%2f`, `%5c`, `\` and `//` (`L374`), and `%` anywhere in the decoded path rejects double encoding (`L404`). `;` in the raw query is rejected (`L395-397`). This covers the r3 vectors (`tests/p1b_bridge_proxy_r3/test_round3.py` L162-207) and the r4 no-reserve checks (L199-204). Residual, non-blocking: query *values* are still forwarded raw (only keys are allowlisted, `L399`), so an upstream that percent-decodes before splitting on `&` could see `%26` as a new key; standard parsers split first. A decoded space in the path is also forwarded (no request-line injection without CR/LF). Neither is a route/host escape.
+
+**D2 — OPEN (partially closed).** The post-hoc/TOCTOU half is genuinely fixed: check and reservation are one critical section (`L254-265`), the pre-check re-checks (`L247-252`), and reconcile is one-shot (`L533-539`) and locked (`L267-272`). But `_declared_tokens` is not an upper bound on what the forwarded body can make the upstream spend: it reads only a top-level `max_tokens` (`L47-55`), and the body is forwarded unchanged (`L548-549`). Two blocking gaps survive.
+
+## D2 findings
+
+| ID | Blocking | Location | What goes wrong | Repro | Fix |
+|---|---|---|---|---|---|
+| **D2-1** | **yes** | `L47-55`, `L422-430`, `L548-549` | Declared spend ignores `max_completion_tokens`, `max_output_tokens`, Gemini `generationConfig.maxOutputTokens`, the `n` multiplier, batch arrays and duplicate keys. A route default reserves a small number while the upstream is asked for a much larger output. Reconciling up after the response cannot stop the first or 64 parallel first requests. | `Route(default_max_tokens=16)`; `POST {"max_completion_tokens":1000000}` -> `_declared_tokens` returns 16; 200, body forwarded unchanged; an OpenAI-compatible upstream may produce up to 1e6 output. `{"max_tokens":5,"n":100}` declares 5. | Declared = max over every present token field (including nested provider shapes) times `n`; reject arrays/duplicate keys; or rewrite the JSON body to the remaining budget; fail closed on an invalid present field. |
+| **D2-2** | **yes** | `L254-265`, `L408-415`, `L585-592`, `L667-719` | The reservation is output-only. A large prompt with `max_tokens:1` reserves one token; input is not bounded by `max_tokens`. With `stream:true` and `stream_options.include_usage` absent, OpenAI-compatible streams emit no usage frame and `_settle(None)` charges only the 1-token reservation, so the input spend is never counted. Even non-stream, concurrent first requests each add their input before reconcile. | `max_tokens=100`; 10 KB prompt body with `{"max_tokens":1,"stream":true}` and no `stream_options` -> 200, `tokens_used==1` per request, ~2.5k billed input each; loop to `max_requests`. | Reserve a text-input upper bound (`tokens <= body bytes`, or a route input cap) plus declared output, and charge it on no-usage; add a TCR for the reservation/stats change (`b5` pins exact totals). |
+| D2-3 | no | `L47-55`, `L408-415` | Body shapes the proxy cannot parse (GET with a body, form/multipart, JSON array, duplicate keys) fall back to the route default and are forwarded unchanged; a lenient upstream can read a larger spend. `max_tokens:0` is always admitted (`L258`) and may mean "default/unlimited" to some providers. | `GET /route` with `{"max_tokens":1000000}` body -> default used; `POST {"max_tokens":0}` at the cap -> admitted. | Parse the body for every method; reject unparseable/array/duplicate-key bodies on JSON routes; treat 0 as absent or require a positive minimum for generation routes. |
+| D2-4 | no | `L667-676`, `L267-272` | SSE usage is summed across every `data:` frame. Providers that repeat cumulative `output_tokens` per frame are overcharged (false 429); a `usage:0` frame followed by no final usage refunds the reservation (`sse_usage` becomes 0). | Stream two frames with `output_tokens` 10 then 20 -> charges 30, not 20. | Parse the terminal usage per provider (Anthropic: input from `message_start` + output from final `message_delta`; OpenAI: final total), not a blind sum. |
+| D2-5 | no | `L525-541`, `L593-596` | Reservation leak: `_forward` reads `_pinned_host[route.name]` and `urlsplit(route.upstream_base)` before the `try`; a KeyError or BaseException escapes without `_settle`, leaving `_tokens_reserved` permanently. Not worker-reachable while routes are stable. | Mutate `routes`/`_pinned_host` after `start()` -> `stats()["tokens_used"]` includes a reservation that never reconciles. | Put the prelude inside the `try` or settle in a `finally` that covers the whole forward. |
+| D2-6 | no | `L264`, `L272`, `CONTRACT.md` L76/L98 | `stats()["tokens_used"]` now means used+reserved, and exact fit uses `>` rather than the documented `>=`. The contract still says "cumulative tokens parsed" and "Once tokens_used >= max_tokens". | Read stats mid-flight -> reserved appears as used; an exact-fit request is forwarded where the contract says 429. | Update `CONTRACT.md`/r3 header, or expose `tokens_reserved` separately. |
+
+## Reservation/reconcile audit
+
+- **Race / TOCTOU:** none found. `_try_reserve` re-checks `requests_forwarded` and `tokens_used + tokens_reserved + declared` and increments both counters under one lock (`L254-265`); the earlier `_check_request_cap` (`L247-252`) is only a pre-check. The r3 12-thread test matches this.
+- **Refusals reserve nothing:** 403/404 (allowlist/route, `L374-406`), 413 (`L408-415`) and 429 (`L417-430`) all return before `_try_reserve`; r4 `a`/`d` cover it.
+- **Double counting:** none found. The `reconciled` guard (`L533-539`) is closed over one request; every normal return and the `except Exception` path call `_settle` (`L563`, `L572`, `L586`, `L602`, `L609`); `_reconcile_tokens` subtracts the reservation and adds the settled value under the lock (`L267-272`). Reconcile-up is unbounded by design (`L268`), which is the post-hoc overshoot D2-1/D2-2 exploit.
+- **Exception path that skips reconcile:** only the pre-`try` lines (`L525-529`) and BaseException; every worker-reachable exception is caught at `L585-592` and settles `None` (reservation stands). D2-5 is robustness, not a live worker path.
+- **SSE:** cut streams return `None` and keep the reservation (`L693`, `L701`, `L713`); no-usage streams keep it too. The gaps are the blind sum and the zero-usage refund (D2-4), and input not being in the reservation (D2-2).
+
+## Round-1 D3–D11 disposition
+
+| ID | Still stands | Evidence | Note |
+|---|---|---|---|
+| D3 | yes | `L469-503`, `L408-415` | Request `Content-Encoding` is neither stripped nor inflated; caps measure compressed bytes. Conditional on an inflating upstream; compounds D2-2. |
+| D4 | yes | `L284-309`, `L544-547` | HTTPS connects to the pinned IP as peer/SNI, so real cloud routes fail closed with a cert mismatch (functional, not a leak). |
+| D5 | partly | `L372-406` | Fragment is now denied (`L374`); absolute-form `http://evil/...` is still accepted, but the authority is ignored the target is rebuilt from the route, so no host escape. |
+| D6 | yes | `L160-191`, `L211`, `L182-183` | 30 s is per-read, not a total deadline; 64 dripping connections hold the slot. Per-slot self-DoS. |
+| D7 | yes | `L463-467`, `L480`, `L412` | Chunked TE is stripped but not decoded (empty body); malformed/negative CL is treated as 0 and extra bytes are left unread. HTTP/1.0 close prevents smuggling. |
+| D8 | yes | `L32`, `L612-619` | Response `Set-Cookie`, `Proxy-Authenticate`, `Upgrade`, `TE`, `Trailer` and Connection-nominated headers pass; a provider session cookie could leak. |
+| D9 | yes | `L727-754`, `L677-682` | Exact-byte redaction only; base64/URL-encoded forms and splits at an SSE event boundary leak. The event-end flush discards the carry. |
+| D10 | yes | `L217`, `L357-366`, `L274-309`, `L434-437` | Empty `slot_token` authenticates an empty header; source is checked after token; 403s are unrate-limited; token/route/scheme not validated at `start()`. |
+| D11 | partly | `L89-115`, `L608-627` | Only top-level `usage`/`message.usage`; Responses `response.usage` and Gemini `usageMetadata` are uncounted. The reservation-stands rule now avoids a zero charge on no-usage, but actual is still undercounted and the post-forward block is outside the `try`. |
+
+## What is solid
+
+D1 is closed, including double encoding (`%253f`). The reservation path is atomic and the r4 check order (404/403/413 before token) is implemented. Refusals do not reserve; the one-shot reconcile guard prevents double counting; cut and no-usage responses keep the reservation; `contextlib.suppress` is applied correctly; DNS is pinned once and non-global routes are refused at `start()`; the injected key is stripped from the request and exact-byte-redacted from response bodies, headers and stats.
+
+## Verdict
+
+**REVISE.** D1 is closed. D2 is open: **D2-1** (alternate/nested token fields, `n`, batches under-declare) and **D2-2** (input tokens and no-usage streams are outside the reservation) are blocking cap bypasses that cost real money. D2-3–D2-6 and all of D3–D11 are non-blocking. Add locked tests for: a `max_completion_tokens`/`max_output_tokens` body on a small-default route; a streaming no-usage request with a large prompt (input charged); cumulative SSE usage; GET-with-body/array/duplicate-key bodies; and a pre-`try` reservation leak. The D2-2 fix needs a TCR because it changes the reservation/`b5` totals.

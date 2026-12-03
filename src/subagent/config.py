@@ -586,6 +586,13 @@ def _loop_settings(loop: Mapping[str, Any]) -> LoopSettings:
     )
 
 
+def _default_vm() -> Any:
+    # Imported lazily: vm imports the trace module, which imports this one.
+    from .vm import VmConfig
+
+    return VmConfig()
+
+
 @dataclass(frozen=True, slots=True)
 class Settings:
     """Server-wide settings. Per-backend values live on the providers.
@@ -612,6 +619,8 @@ class Settings:
     supervisor_timeout: float = 120.0
     allow_unguarded: bool = False
     approval_socket: str = ""
+    # The background run this process serves (`subagent run --run-id`); None: no run.
+    run_id: str | None = None
     log_level: str = "info"
     max_steps: int = 40
     verify_timeout: float = 300.0
@@ -629,6 +638,9 @@ class Settings:
     # backoff: backoff * 2**attempt, capped at 300s.
     rate_limit_retries: int = 3
     rate_limit_backoff: float = 5.0
+    # Antigravity streams cut mid-run (unexpected EOF) are resumed.
+    stream_cut_retries: int = 2
+    stream_cut_backoff: float = 5.0
     # A fair-use throttle clears in minutes: 60s, then doubled per attempt,
     # capped at 900s. Plan quota is never retried.
     throttle_backoff: float = 60.0
@@ -638,6 +650,7 @@ class Settings:
     fallback_chain: tuple[str, ...] = ()
     pricing: Mapping[str, Any] = field(default_factory=dict)
     loop: LoopSettings = field(default_factory=LoopSettings)
+    vm: Any = field(default_factory=_default_vm)
     instructions: str = ""
     # Provider memory: how long a refusal with no reset time keeps one closed.
     balance_close_hours: float = 6.0
@@ -938,7 +951,15 @@ def load(project_root: Path | None = None, extra: Path | None = None) -> Setting
     pricing = _table(data, "pricing")
     loop = _table(data, "loop")
     envelope = _table(data, "envelope")
+    vm_table = _table(data, "vm")
     provider_tables = _table(data, "providers")
+
+    from .vm import VmConfig, VmConfigError
+
+    try:
+        vm_settings = VmConfig.from_table(vm_table)
+    except VmConfigError as exc:
+        raise ConfigError(str(exc)) from exc
 
     defaults = {
         "max_agents": _int(core, "max_agents", 4),
@@ -1012,6 +1033,8 @@ def load(project_root: Path | None = None, extra: Path | None = None) -> Setting
         child_env_passthrough=_strings(core, "child_env_passthrough"),
         rate_limit_retries=int(_int(core, "rate_limit_retries", 3, positive=False)),
         rate_limit_backoff=float(_num(core, "rate_limit_backoff", 5.0)),
+        stream_cut_retries=int(_int(core, "stream_cut_retries", 2, positive=False)),
+        stream_cut_backoff=float(_num(core, "stream_cut_backoff", 5.0, positive=False)),
         throttle_backoff=float(_num(core, "throttle_backoff", 60.0)),
         sample_seconds=float(_num(telemetry, "sample_seconds", 10.0)),
         default_provider=_str(core, "default_provider", None)
@@ -1020,6 +1043,7 @@ def load(project_root: Path | None = None, extra: Path | None = None) -> Setting
         fallback_chain=_strings(fallback, "chain"),
         pricing=pricing,
         loop=_loop_settings(loop),
+        vm=vm_settings,
         instructions=_str(core, "instructions", "") or "",
         balance_close_hours=float(_num(core, "balance_close_hours", 6.0)),
         throttle_close_minutes=float(_num(core, "throttle_close_minutes", 15.0)),

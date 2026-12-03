@@ -80,6 +80,12 @@ REQUIRED["sandbox_bypass"] = {"agent_id", "run_id", "provider", "tool", "command
 REQUIRED["bypass_audit_unavailable"] = {"agent_id", "run_id", "provider", "reason", "type"}
 OPTIONAL["sandbox_bypass"] = {"source"}
 
+# P2 isolation backend: one record per backend call (additive, schema 3).
+REQUIRED["vm"] = {
+    "op", "slot", "outcome", "reason", "network", "volume", "image", "image_digest",
+    "elapsed_seconds",
+}
+
 UAT_KEYS = {"row", "label", "kind", "command", "passed", "output_tail"}
 
 

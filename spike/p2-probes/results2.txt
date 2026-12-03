@@ -1,0 +1,15 @@
+== M-02a2 cpus 1 / 3 / default
+2
+4
+5
+== M-02c2 PID limit nproc=64 as uid 1000
+sh: 1: ulimit: Illegal option -u
+sh: 0: Cannot fork
+== M-02c3 no ulimit, 3000 sleeps as uid 1000 in 512M VM
+exit=2
+== M-03d run by image id
+Error: HTTP request to https://registry-1.docker.io/v2/library/b382a823eb11/manifests/latest failed with response: 401 Unauthorized. Reason: Unknown, no credentials found for host registry-1.docker.io
+exit=1
+== M-03e run by local tag
+ran-by-tag
+exit=0

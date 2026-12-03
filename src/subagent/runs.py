@@ -249,6 +249,14 @@ class Usage:
     native: dict[str, Any] | None = None
 
     @property
+    def input_tokens(self) -> int:
+        return self.input
+
+    @property
+    def output_tokens(self) -> int:
+        return self.output
+
+    @property
     def total(self) -> int:
         if self.native is not None:
             return self.native.get("total", 0)
@@ -357,6 +365,11 @@ def _hit_max_turns(event: dict[str, Any]) -> bool:
     return event.get("type") == "result" and (
         event.get("subtype") == "error_max_turns" or event.get("terminal_reason") == "max_turns"
     )
+
+
+_STREAM_CUT_MARKERS = (
+    "unexpected eof", "stream reading error", "network issue connecting to the server",
+)
 
 
 class _Watch:
@@ -538,6 +551,31 @@ def _track_tools(run: Run, event: dict[str, Any]) -> None:
                 run.tools_inflight.add(str(block["id"]))
         elif kind == "user" and block.get("type") == "tool_result":
             run.tools_inflight.discard(str(block.get("tool_use_id")))
+
+
+def _live_note(run: Run, event: dict[str, Any]) -> None:
+    """Record one event's transcript lines live, marking it so _ingest skips them.
+
+    Same note text as _ingest ("system/init", "tool_use: <name>", "assistant:
+    <clipped text>"), so a working run shows activity while the child runs.
+    """
+    kind = event.get("type")
+    if kind == "system" and event.get("subtype") == "init":
+        run.note("system/init")
+        event["_noted"] = True
+        return
+    if kind != "assistant":
+        return
+    noted = False
+    for name, _args in _tool_uses(event):
+        run.note(f"tool_use: {name}")
+        noted = True
+    text = _assistant_text(event)
+    if text:
+        run.note(f"assistant: {_clip(text, 240)}")
+        noted = True
+    if noted:
+        event["_noted"] = True
 
 
 class _Meter:
@@ -1113,6 +1151,17 @@ class Agent:
     @property
     def busy(self) -> bool:
         return any(r.state == WORKING for r in self._runs.values())
+
+    def grant_report_files(self) -> None:
+        """Let a delegate worker (no goal, no loop role) write exactly its two report files.
+
+        Called only by the delegate entry points; every other agent starts with no grant.
+        """
+        state = Path(self.workspace).absolute() / ".subagent"
+        self.guard_context["state_allow"] = [
+            str(state / "result.json"),
+            str(state / "test_change_request.md"),
+        ]
 
     def wait_ready(self, timeout: float = 60.0) -> str | None:
         if not self._ready.wait(timeout):
@@ -1719,6 +1768,10 @@ class Agent:
             )
             if isinstance(child_env, dict):
                 child_env["TMPDIR"] = str(agent_tmp)
+                if self.cfg.driver == "claude":
+                    # Claude Code 2.1.325 ignores TMPDIR for its Bash temp dir;
+                    # without this every worker Bash call fails with EPERM.
+                    child_env["CLAUDE_CODE_TMPDIR"] = str(agent_tmp)
             write_deny = [
                 str(APPROVAL_HOOK), str(self.workspace / ".git"),
                 *(str(root) for root in sorted(_git_metadata_roots(self.workspace))),
@@ -2353,6 +2406,9 @@ class Agent:
         final and never retried.
         """
         attempt = 0
+        cuts = 0
+        original_prompt = prompt
+        started_resumed = resume is not None
         while True:
             if self._closing:
                 return []
@@ -2413,6 +2469,9 @@ class Agent:
                         # and one per token would bloat the attempt's event list.
                         continue
                     collected.append(event)
+                    # Notes are recorded live, so a working run shows activity
+                    # while the child runs; _ingest skips them via the marker.
+                    _live_note(run, event)
                     # Trips are decided here, while the child still runs, so
                     # the kill below lands; deciding them after the stream
                     # ended could only relabel a run that had already finished.
@@ -2462,6 +2521,43 @@ class Agent:
                 and attempt < self.settings.rate_limit_retries
             )
             if not retryable:
+                tdict = terminal or {}
+                text = str(tdict.get("error") or tdict.get("result") or "").lower()
+                cut = (
+                    self.driver.name == "antigravity"
+                    and isinstance(terminal, dict)
+                    and terminal.get("is_error", True)
+                    and terminal.get("error_kind") != "sandbox_bypass"
+                    and any(m in text for m in _STREAM_CUT_MARKERS)
+                    and not succeeded
+                    and run.trip is None
+                    and not self._closing
+                    and cuts < self.settings.stream_cut_retries
+                )
+                if cut:
+                    session = next(
+                        (
+                            e.get("session_id")
+                            for e in reversed(collected)
+                            if isinstance(e.get("session_id"), str) and e.get("session_id")
+                        ),
+                        None,
+                    )
+                    cuts += 1
+                    attempt += 1
+                    run.note(f"stream cut: resuming (attempt {cuts})")
+                    if not self._backoff_sleep(run, self.settings.stream_cut_backoff):
+                        return collected
+                    resume = session or resume
+                    if session and started_resumed:
+                        # A follow-up's text is its own task: keep it.
+                        prompt = (
+                            "Your previous attempt was cut off by a network error; "
+                            f"continue where you stopped. Task: {original_prompt}"
+                        )
+                    elif session:
+                        prompt = "Continue where you stopped."
+                    continue
                 # Exhausted retries (or a non-retryable exit): hand the
                 # honest terminal event to _ingest, which fails the run.
                 return collected
@@ -2580,20 +2676,23 @@ class Agent:
             self.session_id = session
             self.session().session_id = session
         if kind == "system" and event.get("subtype") == "init":
-            run.note("system/init")
+            if not event.get("_noted"):
+                run.note("system/init")
             return
         if kind == "assistant":
             # Counting only. The loop and budget trips are decided by _Watch
             # while the stream is read; tool calls are not a step limit, since
             # [core].max_steps is Claude Code's --max-turns.
+            noted = event.get("_noted")
             for name, args in _tool_uses(event):
                 sig = _tool_signature(name, args)
                 run.signatures[sig] += 1
                 self.signatures[sig] += 1
                 run.usage.steps += 1
-                run.note(f"tool_use: {name}")
+                if not noted:
+                    run.note(f"tool_use: {name}")
             text = _assistant_text(event)
-            if text:
+            if text and not noted:
                 run.note(f"assistant: {_clip(text, 240)}")
             return
         if kind == "result":

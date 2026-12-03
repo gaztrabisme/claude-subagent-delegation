@@ -1,0 +1,1585 @@
+"""Isolation backend for Apple `container` (P2).
+
+One slot is one internal container network, one sized volume and one worker
+container. The host never runs root: the static pf anchor is installed once by
+the owner, and every call here is an unprivileged `container` invocation.
+Images run by local tag only, after their digest has been checked against the
+operator-built lock file.
+"""
+
+from __future__ import annotations
+
+import contextlib
+import io
+import json
+import os
+import plistlib
+import re
+import select
+import shutil
+import subprocess
+import tarfile
+import tempfile
+import time
+import unicodedata
+from collections.abc import Iterator, Mapping, Sequence
+from dataclasses import dataclass, field, fields
+from pathlib import Path
+from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
+
+from . import staging
+from .bridge_proxy import BridgeProxy, Route
+
+if TYPE_CHECKING:
+    from .telemetry.trace import Trace
+
+PF_ANCHOR_NAME = "com.apple/subagent"
+PF_ANCHOR_INSTALL_PATH = "/etc/pf.anchors/com.apple.subagent"
+PF_PLIST_INSTALL_PATH = "/Library/LaunchDaemons/com.subagent.pfanchor.plist"
+PF_PLIST_LABEL = "com.subagent.pfanchor"
+
+REFUSAL_REASONS = frozenset({
+    "cli_unavailable",
+    "slot_out_of_range",
+    "slot_in_use",
+    "worktree_missing",
+    "worktree_is_main_checkout",
+    "network_missing",
+    "network_not_internal",
+    "subnet_mismatch",
+    "gateway_mismatch",
+    "inspect_unreadable",
+    "image_unlocked",
+    "image_missing",
+    "image_digest_mismatch",
+    "image_ref_unsafe",
+    "lock_invalid",
+    "volume_missing",
+    "volume_size_mismatch",
+    "canary_failed",
+    "env_refused",
+    "token_invalid",
+})
+
+_MARKERS = ("KEY", "TOKEN", "SECRET", "PASSWORD")
+_SENSITIVE_PARTS = frozenset({
+    "AUTH", "AUTHORIZATION", "CREDENTIAL", "CREDENTIALS", "PASSWD", "COOKIE",
+    "COOKIES", "PAT",
+})
+_SENSITIVE_SUBSTRINGS = ("CREDENTIAL", "PASSWD")
+_ROUTE_ENV = frozenset({
+    "ANTHROPIC_BASE_URL", "ANTHROPIC_AUTH_TOKEN",
+    "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY",
+})
+_CLI_ENV_NAMES = ("PATH", "HOME", "LANG", "TERM", "TMPDIR")
+_SIZE_RE = re.compile(r"^([0-9]+)([MG])$")
+_DIGEST_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
+_IMAGE_ID_RE = re.compile(r"(?:sha256:)?[0-9a-f]{64}")
+_SUBNET_RE = re.compile(r"^10\.(0|[1-9][0-9]{0,2})$")
+_USER_RE = re.compile(r"^([0-9]+)(?::([0-9]+))?$")
+_MISSING = object()
+
+
+class VmConfigError(ValueError):
+    """A `[vm]` value that cannot be used safely."""
+
+
+def _size_bytes(value: object, *, maximum: int | None = None) -> int:
+    if not isinstance(value, str):
+        raise VmConfigError(f"size must be a string like '2G', got {value!r}")
+    match = _SIZE_RE.fullmatch(value)
+    if match is None or int(match.group(1)) < 1:
+        raise VmConfigError(f"size must be <n>M or <n>G with n >= 1, got {value!r}")
+    number = int(match.group(1))
+    total = number * ((1 << 20) if match.group(2) == "M" else (1 << 30))
+    if maximum is not None and total > maximum:
+        raise VmConfigError(f"size {value!r} exceeds the maximum")
+    return total
+
+
+def _safe_image_ref(value: object) -> bool:
+    if not isinstance(value, str) or not value or "@" in value:
+        return False
+    if _IMAGE_ID_RE.fullmatch(value):
+        return False
+    name, separator, tag = value.rpartition(":")
+    return bool(separator and name and tag and "/" not in tag)
+
+
+def _valid_slot_token(value: object) -> bool:
+    """A per-slot token: a non-empty string of printable ASCII without whitespace."""
+    if not isinstance(value, str) or len(value) < 16:
+        return False
+    return all(0x21 <= ord(char) <= 0x7E for char in value)
+
+
+def _bounded_timeout(value: object, maximum: float) -> bool:
+    return (
+        not isinstance(value, bool)
+        and isinstance(value, (int, float))
+        and 0 < value <= maximum
+    )
+
+
+def _subnet_base_ok(value: object) -> bool:
+    if not isinstance(value, str):
+        return False
+    match = _SUBNET_RE.fullmatch(value)
+    return match is not None and int(match.group(1)) <= 255
+
+
+@dataclass(frozen=True)
+class VmConfig:
+    """The `[vm]` table, with safe defaults."""
+
+    slots: int = 8
+    subnet_base: str = "10.77"
+    proxy_port: int = 8787
+    cpus: int = 2
+    memory: str = "4G"
+    nproc: int = 256
+    volume_size: str = "2G"
+    user: str = "1000:1000"
+    image_tag: str = "subagent-claude:v1"
+    lock_path: Path = Path("vm_images.lock")
+    state_dir: Path | None = None
+    container_bin: str = "container"
+    canary: str = "live"
+    canary_timeout: float = 15.0
+    cli_timeout: float = 120.0
+    copy_out_max_bytes: int = 2 * 1024**3
+
+    def __post_init__(self) -> None:
+        if type(self.slots) is not int or not 1 <= self.slots <= 32:
+            raise VmConfigError("slots must be an integer from 1 to 32")
+        if not _subnet_base_ok(self.subnet_base):
+            raise VmConfigError("subnet_base must look like 10.<0..255>")
+        if type(self.proxy_port) is not int or not 1024 <= self.proxy_port <= 65535:
+            raise VmConfigError("proxy_port must be an integer from 1024 to 65535")
+        if type(self.cpus) is not int or not 1 <= self.cpus <= 64:
+            raise VmConfigError("cpus must be an integer from 1 to 64")
+        _size_bytes(self.memory)
+        if type(self.nproc) is not int or not 1 <= self.nproc <= 100000:
+            raise VmConfigError("nproc must be an integer from 1 to 100000")
+        _size_bytes(self.volume_size, maximum=32 << 30)
+        match = _USER_RE.fullmatch(self.user) if isinstance(self.user, str) else None
+        if match is None or int(match.group(1)) == 0:
+            raise VmConfigError("user must be a numeric uid[:gid] whose uid is not 0")
+        if not _safe_image_ref(self.image_tag):
+            raise VmConfigError("image_tag must be a tagged local image, never a digest or id")
+        if isinstance(self.lock_path, str):
+            object.__setattr__(self, "lock_path", Path(self.lock_path))
+        elif not isinstance(self.lock_path, Path):
+            raise VmConfigError("lock_path must be a path")
+        if self.state_dir is not None:
+            if isinstance(self.state_dir, str):
+                object.__setattr__(self, "state_dir", Path(self.state_dir))
+            elif not isinstance(self.state_dir, Path):
+                raise VmConfigError("state_dir must be a path or null")
+        if not isinstance(self.container_bin, str) or not self.container_bin:
+            raise VmConfigError("container_bin must be a non-empty string")
+        if self.canary not in ("live", "off"):
+            raise VmConfigError("canary must be 'live' or 'off'")
+        if not _bounded_timeout(self.canary_timeout, 600):
+            raise VmConfigError("canary_timeout must be a number greater than 0 and at most 600")
+        if not _bounded_timeout(self.cli_timeout, 3600):
+            raise VmConfigError("cli_timeout must be a number greater than 0 and at most 3600")
+        if type(self.copy_out_max_bytes) is not int or not (
+            1 <= self.copy_out_max_bytes <= 8 * 1024**3
+        ):
+            raise VmConfigError(
+                "copy_out_max_bytes must be an integer from 1 to 8 GiB"
+            )
+
+    @classmethod
+    def from_table(cls, table: Mapping[str, Any]) -> VmConfig:
+        if not isinstance(table, Mapping):
+            raise VmConfigError("[vm] must be a table")
+        known = {item.name for item in fields(cls)}
+        unknown = sorted(set(table) - known)
+        if unknown:
+            raise VmConfigError(f"[vm] unknown key: {unknown[0]}")
+        data = dict(table)
+        for key in ("lock_path", "state_dir"):
+            if key in data and data[key] is not None and not isinstance(
+                data[key], (str, os.PathLike)
+            ):
+                raise VmConfigError(f"[vm].{key} must be a path")
+        return cls(**data)
+
+
+class IsolationError(Exception):
+    """A backend call that could not do what it was asked to do."""
+
+    def __init__(self, reason: str, detail: str = "") -> None:
+        self.reason = reason
+        self.detail = detail
+        super().__init__(f"{reason}: {detail}" if detail else reason)
+
+
+class SpawnRefused(IsolationError):
+    """The spawn gate refused before any worker container started."""
+
+
+class DestroyFailed(IsolationError):
+    """Some resources survived destroy; the report says which."""
+
+    def __init__(self, report: DestroyReport, detail: str = "") -> None:
+        self.report = report
+        super().__init__("destroy_failed", detail or "resources remain")
+
+
+class ImageLockError(IsolationError):
+    """`vm_images.lock` is missing, unreadable or malformed."""
+
+
+def load_image_lock(path: Path) -> dict[str, str]:
+    """Read the operator's tag-to-digest lock file, fail closed."""
+    source = Path(path)
+    try:
+        raw = source.read_text(encoding="utf-8")
+    except OSError as exc:
+        raise ImageLockError("lock_invalid", f"cannot read {source}: {exc}") from exc
+    try:
+        data = json.loads(raw)
+    except (TypeError, ValueError) as exc:
+        raise ImageLockError("lock_invalid", f"{source} is not JSON: {exc}") from exc
+    if not isinstance(data, dict):
+        raise ImageLockError("lock_invalid", f"{source} must hold a JSON object")
+    result: dict[str, str] = {}
+    for tag, digest in data.items():
+        if not _safe_image_ref(tag):
+            raise ImageLockError("lock_invalid", f"{source} has an unsafe tag {tag!r}")
+        if not isinstance(digest, str) or _DIGEST_RE.fullmatch(digest) is None:
+            raise ImageLockError("lock_invalid", f"{source} has a malformed digest for {tag!r}")
+        result[tag] = digest
+    return result
+
+
+def render_pf_anchor(slots: int, *, proxy_port: int, subnet_base: str = "10.77") -> str:
+    """The exact static pf anchor text for N fixed slot subnets."""
+    if type(slots) is not int or not 1 <= slots <= 32:
+        raise ValueError("slots must be an integer from 1 to 32")
+    if type(proxy_port) is not int or not 1024 <= proxy_port <= 65535:
+        raise ValueError("proxy_port must be an integer from 1024 to 65535")
+    if not _subnet_base_ok(subnet_base):
+        raise ValueError("subnet_base must look like 10.<0..255>")
+    lines = [
+        "# subagent isolation anchor (generated by `subagent vm install-pf`; do not edit)",
+        f"# slots: {slots}, proxy port: {proxy_port}",
+        "block drop quick on bridge inet6 all",
+    ]
+    for slot in range(1, slots + 1):
+        prefix = f"{subnet_base}.{slot}"
+        lines.append(f"# slot {slot}: {prefix}.0/29 gateway {prefix}.1")
+        lines.append(
+            f"pass in quick inet proto tcp from {prefix}.0/29 to {prefix}.1 "
+            f"port {proxy_port} flags S/SA keep state"
+        )
+        lines.append(f"block drop quick inet from {prefix}.0/29 to any")
+    return "\n".join(lines) + "\n"
+
+
+def render_launchd_plist() -> bytes:
+    payload = {
+        "Label": PF_PLIST_LABEL,
+        "ProgramArguments": [
+            "/bin/sh",
+            "-c",
+            f"/sbin/pfctl -E && /sbin/pfctl -a {PF_ANCHOR_NAME} "
+            f"-f {PF_ANCHOR_INSTALL_PATH}",
+        ],
+        "RunAtLoad": True,
+        "StandardErrorPath": "/var/log/subagent-pfanchor.log",
+    }
+    return plistlib.dumps(payload, fmt=plistlib.FMT_XML)
+
+
+@dataclass
+class VmSlot:
+    """One allocated slot. The bridge token is never rendered."""
+
+    slot: int
+    network: str
+    volume: str
+    subnet: str
+    gateway: str
+    guest_ip: str
+    proxy_port: int
+    worktree: Path
+    image_tag: str
+    slot_token: str = field(default="", repr=False)
+    baseline: staging.Manifest | None = None
+
+
+@dataclass(frozen=True)
+class RunResult:
+    exit_code: int | None
+    stdout: str
+    stderr: str
+    timed_out: bool
+    container: str
+
+
+@dataclass(frozen=True)
+class GateResult:
+    image_digest: str
+    subnet: str
+    gateway: str
+
+
+@dataclass
+class DestroyReport:
+    removed: tuple[str, ...] = ()
+    missing: tuple[str, ...] = ()
+    failed: dict[str, str] = field(default_factory=dict)
+
+
+@runtime_checkable
+class IsolationBackend(Protocol):
+    def create(
+        self, slot: int, worktree: Path, *, slot_token: str, image_tag: str | None = None
+    ) -> VmSlot: ...
+
+    def run(
+        self, vm: VmSlot, argv: Sequence[str], *, env: Mapping[str, str] | None = None,
+        timeout: float | None = None,
+    ) -> RunResult: ...
+
+    def verify(
+        self, vm: VmSlot, argv: Sequence[str], *, env: Mapping[str, str] | None = None,
+        timeout: float | None = None,
+    ) -> RunResult: ...
+
+    def destroy(self, vm: VmSlot) -> DestroyReport: ...
+
+
+def _network_name(slot: int) -> str:
+    return f"subagent-net-{slot}"
+
+
+def _volume_name(slot: int) -> str:
+    return f"subagent-vol-{slot}"
+
+
+def _run_name(slot: int) -> str:
+    return f"subagent-run-{slot}"
+
+
+def _verify_name(slot: int) -> str:
+    return f"subagent-verify-{slot}"
+
+
+def _xfer_name(slot: int) -> str:
+    return f"subagent-xfer-{slot}"
+
+
+def _canary_name(slot: int) -> str:
+    return f"subagent-canary-{slot}"
+
+
+def _decode(data: bytes) -> str:
+    return data.decode("utf-8", "replace")
+
+
+def _tar_dir(root: Path) -> bytes:
+    buffer = io.BytesIO()
+    with tarfile.open(fileobj=buffer, mode="w") as archive:
+        for path in sorted(root.rglob("*")):
+            archive.add(path, arcname=str(path.relative_to(root)), recursive=False)
+    return buffer.getvalue()
+
+
+def _split_member_name(name: str) -> tuple[str | None, tuple[str, ...]]:
+    """Return ``(normalised, parts)`` for a tar member name.
+
+    Real ``tar -cf - -C dir .`` writes ``./src/a.py`` and a ``./`` root entry,
+    while staging's baseline keys are bare relative paths. ``"".join`` above
+    strips any leading ``./`` and trailing ``/`` so a refused member can match
+    its baseline path. An unsafe name (absolute or containing ``..``) returns
+    ``(None, ())``; the caller keeps its raw form as the refusal key. The root
+    entry returns ``("", ())`` and is skipped.
+    """
+    if not name or name.startswith("/"):
+        return None, ()
+    raw_parts = name.split("/")
+    if any(part == ".." for part in raw_parts):
+        return None, ()
+    parts = tuple(part for part in raw_parts if part not in ("", "."))
+    if not parts:
+        return "", ()
+    return "/".join(parts), parts
+
+
+def _folded_member_path(name: str) -> str:
+    """The host fold key: NFC then casefold, per path component."""
+    return "/".join(
+        unicodedata.normalize("NFC", part).casefold() for part in name.split("/")
+    )
+
+
+def _special_member_reason(member: tarfile.TarInfo) -> str:
+    if member.issym():
+        return "symlink members are not extracted"
+    if member.islnk():
+        return "hard link members are not extracted"
+    if member.ischr():
+        return "character device members are not extracted"
+    if member.isblk():
+        return "block device members are not extracted"
+    if member.isfifo():
+        return "fifo members are not extracted"
+    return f"unsupported tar member type {member.type!r} is not extracted"
+
+
+def _member_refusal(member: tarfile.TarInfo, max_member_bytes: int) -> str:
+    if not (member.isreg() or member.isdir()):
+        return _special_member_reason(member)
+    if member.isreg() and member.size > max_member_bytes:
+        return "file exceeds the size cap"
+    return ""
+
+
+_COLLISION_REASON = "path collides after casefold/NFC normalization"
+_BELOW_REFUSED_REASON = "member is below a refused path"
+
+
+def _extract_host_tar(
+    archive_path: Path,
+    root: Path,
+    *,
+    max_member_bytes: int,
+    max_total_bytes: int,
+    baseline: Mapping[str, object] | None = None,
+) -> dict[str, str]:
+    """Extract safe regular files/directories, listing every refused member by name.
+
+    The tar is read from a file, never from memory. The sum of the members'
+    apparent sizes is bounded by ``max_total_bytes``; crossing it aborts the
+    whole transfer before staging applies anything.
+
+    Names are normalised before they are used as refusal keys, and the whole
+    archive is inspected before anything is written. Members that fold to the
+    same host path (NFC then casefold, per component), including a new member
+    that is a case twin of a baseline path, are refused as a group so the
+    first-seen spelling cannot overwrite the other on a case-insensitive host.
+    """
+    root.mkdir(parents=True, exist_ok=True)
+    base = root.resolve()
+    refused: dict[str, str] = {}
+    total = 0
+    entries: list[tuple[tarfile.TarInfo, str, tuple[str, ...], str]] = []
+
+    # First pass: read only. Nothing is created under ``root`` until every
+    # collision group and every unsafe member is known.
+    with tarfile.open(archive_path, mode="r:*") as archive:
+        for member in archive:
+            if member.isreg():
+                total += member.size
+                if total > max_total_bytes:
+                    raise IsolationError(
+                        "copy_out_too_large",
+                        f"copy_out tar exceeds {max_total_bytes} bytes at apparent size",
+                    )
+            normalised, parts = _split_member_name(member.name)
+            if normalised is None:
+                if member.isreg() or member.isdir():
+                    refused[member.name] = "member name is absolute or contains '..'"
+                else:
+                    refused[member.name] = _special_member_reason(member)
+                continue
+            if not parts:
+                continue  # the archive's "." / "./" root entry
+            entries.append(
+                (member, normalised, parts,
+                 _member_refusal(member, max_member_bytes))
+            )
+
+    baseline_by_fold: dict[str, set[str]] = {}
+    for rel in baseline or ():
+        baseline_by_fold.setdefault(_folded_member_path(rel), set()).add(rel)
+
+    groups: dict[str, list[int]] = {}
+    for index, (_, normalised, _, _) in enumerate(entries):
+        groups.setdefault(_folded_member_path(normalised), []).append(index)
+
+    collided: set[int] = set()
+    for fold, indices in groups.items():
+        names = {entries[index][1] for index in indices}
+        baselines = baseline_by_fold.get(fold, set())
+        twin = bool(baselines) and any(name not in baselines for name in names)
+        if len(indices) > 1 or twin:
+            collided.update(indices)
+            for index in indices:
+                refused[entries[index][1]] = _COLLISION_REASON
+            for rel in baselines:
+                refused.setdefault(rel, _COLLISION_REASON)
+
+    for index, (_, normalised, _, reason) in enumerate(entries):
+        if index in collided or not reason:
+            continue
+        refused.setdefault(normalised, reason)
+
+    # Members below a refused path (notably below a colliding directory) are
+    # refused too, before any of them is written.
+    protected = {normalised for _, normalised, _, _ in entries
+                 if normalised in refused}
+    protected_folds = {_folded_member_path(name) for name in protected}
+    for _, normalised, parts, _ in entries:
+        if normalised in refused:
+            continue
+        if any(
+            _folded_member_path("/".join(parts[:index])) in protected_folds
+            for index in range(1, len(parts))
+        ):
+            refused[normalised] = _BELOW_REFUSED_REASON
+
+    # Second pass: write only the members that survived the first pass. Every
+    # file is created exclusively and is never unlinked by name afterwards.
+    with tarfile.open(archive_path, mode="r:*") as archive:
+        for member in archive:
+            normalised, parts = _split_member_name(member.name)
+            if normalised is None or not parts or normalised in refused:
+                continue
+            try:
+                target = base.joinpath(*parts).resolve()
+            except OSError as exc:
+                refused[normalised] = (
+                    f"cannot resolve member name: {exc.strerror or exc}"
+                )
+                continue
+            if target != base and base not in target.parents:
+                refused[normalised] = "member escapes the staging directory"
+                continue
+            if member.isdir():
+                try:
+                    target.mkdir(parents=True, exist_ok=True)
+                except OSError as exc:
+                    refused[normalised] = (
+                        f"cannot create directory: {exc.strerror or exc}"
+                    )
+                continue
+            if not member.isreg():
+                refused[normalised] = _special_member_reason(member)
+                continue
+            if member.size > max_member_bytes:
+                refused[normalised] = "file exceeds the size cap"
+                continue
+            mode = member.mode & 0o777
+            try:
+                source = archive.extractfile(member)
+                if source is None:
+                    refused[normalised] = "cannot read member contents"
+                    continue
+                target.parent.mkdir(parents=True, exist_ok=True)
+                fd = os.open(
+                    target,
+                    os.O_WRONLY | os.O_CREAT | os.O_EXCL
+                    | getattr(os, "O_NOFOLLOW", 0),
+                    mode,
+                )
+            except (OSError, tarfile.TarError) as exc:
+                refused[normalised] = (
+                    f"cannot write member on host: "
+                    f"{getattr(exc, 'strerror', None) or exc}"
+                )
+                continue
+            try:
+                with os.fdopen(fd, "wb") as handle:
+                    with source:
+                        shutil.copyfileobj(source, handle, 1 << 16)
+                    os.fchmod(handle.fileno(), mode)
+            except (OSError, tarfile.TarError) as exc:
+                # The partial file stays under its refused key; never unlink a
+                # name after a failed write (on a folding host it could be a
+                # different spelling's file).
+                refused[normalised] = (
+                    f"cannot write member on host: "
+                    f"{getattr(exc, 'strerror', None) or exc}"
+                )
+    return refused
+
+
+class AppleContainerBackend:
+    """The four-call isolation backend over the unprivileged `container` CLI."""
+
+    def __init__(self, config: VmConfig, *, trace: Trace | None = None) -> None:
+        self.config = config
+        self.trace = trace
+
+    # --- process plumbing -------------------------------------------------
+
+    def _cli_path(self) -> str:
+        path = shutil.which(self.config.container_bin)
+        if path is None:
+            raise SpawnRefused(
+                "cli_unavailable",
+                f"{self.config.container_bin!r} is not on PATH",
+            )
+        return path
+
+    def _cli_env(self) -> dict[str, str]:
+        env: dict[str, str] = {}
+        for name in _CLI_ENV_NAMES:
+            value = os.environ.get(name)
+            if value is not None:
+                env[name] = value
+        for name, value in os.environ.items():
+            if name.startswith("LC_") and not any(marker in name.upper() for marker in _MARKERS):
+                env[name] = value
+        return env
+
+    def _run_cli(
+        self, argv: Sequence[str], *, data: bytes | None = None, timeout: float | None = None
+    ) -> tuple[int, bytes, bytes]:
+        path = self._cli_path()
+        if timeout is None:
+            timeout = self.config.cli_timeout
+        try:
+            process = subprocess.Popen(
+                [path, *argv],
+                stdin=subprocess.PIPE if data is not None else subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                env=self._cli_env(),
+            )
+        except OSError as exc:
+            raise IsolationError("cli_failed", f"cannot start container: {exc}") from exc
+        try:
+            out, err = process.communicate(data, timeout=timeout)
+        except subprocess.TimeoutExpired as exc:
+            self._reap(process)
+            raise IsolationError(
+                "timeout", f"container command timed out after {timeout} seconds"
+            ) from exc
+        return process.returncode or 0, out, err
+
+    def _reap(self, process: subprocess.Popen[bytes]) -> None:
+        """Kill a timed-out child and close its pipes without waiting forever."""
+        if process.poll() is None:
+            with contextlib.suppress(OSError):
+                process.kill()
+        try:
+            process.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            with contextlib.suppress(OSError):
+                process.kill()
+            with contextlib.suppress(subprocess.TimeoutExpired):
+                process.wait(timeout=5)
+        for stream in (process.stdin, process.stdout, process.stderr):
+            if stream is not None:
+                with contextlib.suppress(OSError):
+                    stream.close()
+
+    def _run_cli_to_file(
+        self,
+        argv: Sequence[str],
+        destination: Path,
+        *,
+        cap: int,
+        timeout: float | None = None,
+    ) -> tuple[int, bytes]:
+        """Stream a CLI's stdout to a file, enforcing a hard byte cap and timeout.
+
+        Memory use stays bounded by the read chunk; the tar is never buffered.
+        Crossing ``cap`` kills the CLI and raises ``copy_out_too_large``.
+        """
+        path = self._cli_path()
+        if timeout is None:
+            timeout = self.config.cli_timeout
+        with tempfile.TemporaryFile() as error_file, open(destination, "wb") as output:
+            try:
+                process = subprocess.Popen(
+                    [path, *argv],
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.PIPE,
+                    stderr=error_file,
+                    env=self._cli_env(),
+                )
+            except OSError as exc:
+                raise IsolationError("cli_failed", f"cannot start container: {exc}") from exc
+            assert process.stdout is not None
+            descriptor = process.stdout.fileno()
+            deadline = time.monotonic() + timeout
+            total = 0
+            failure: IsolationError | None = None
+            try:
+                while True:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        failure = IsolationError(
+                            "timeout", f"container command timed out after {timeout} seconds"
+                        )
+                        break
+                    try:
+                        ready, _, _ = select.select([descriptor], [], [], remaining)
+                    except (OSError, ValueError) as exc:
+                        failure = IsolationError(
+                            "cli_failed", f"cannot read container output: {exc}"
+                        )
+                        break
+                    if not ready:
+                        failure = IsolationError(
+                            "timeout", f"container command timed out after {timeout} seconds"
+                        )
+                        break
+                    try:
+                        chunk = os.read(descriptor, 1 << 16)
+                    except OSError as exc:
+                        failure = IsolationError(
+                            "cli_failed", f"cannot read container output: {exc}"
+                        )
+                        break
+                    if not chunk:
+                        break
+                    total += len(chunk)
+                    if total > cap:
+                        failure = IsolationError(
+                            "copy_out_too_large",
+                            f"copy_out stream exceeds {cap} bytes",
+                        )
+                        break
+                    try:
+                        output.write(chunk)
+                    except OSError as exc:
+                        failure = IsolationError(
+                            "copy_out_failed", f"cannot stage container output: {exc}"
+                        )
+                        break
+            finally:
+                if failure is not None:
+                    self._reap(process)
+                else:
+                    try:
+                        process.wait(timeout=5)
+                    except subprocess.TimeoutExpired:
+                        self._reap(process)
+                        failure = IsolationError(
+                            "timeout", f"container command timed out after {timeout} seconds"
+                        )
+                    finally:
+                        with contextlib.suppress(OSError):
+                            process.stdout.close()
+            if failure is not None:
+                raise failure
+            error_file.seek(0)
+            return process.returncode or 0, error_file.read()
+
+    def _checked(
+        self, argv: Sequence[str], reason: str, *, data: bytes | None = None
+    ) -> tuple[bytes, bytes]:
+        code, out, err = self._run_cli(argv, data=data)
+        if code != 0:
+            raise IsolationError(reason, _decode(err).strip() or f"exit {code}")
+        return out, err
+
+    # --- trace ------------------------------------------------------------
+
+    def _trace(
+        self,
+        op: str,
+        slot: int,
+        *,
+        outcome: str,
+        reason: str | None = None,
+        network: str | None = None,
+        volume: str | None = None,
+        image: str | None = None,
+        image_digest: str | None = None,
+        elapsed: float = 0.0,
+        exit_code: object = _MISSING,
+        detail: str | None = None,
+        secret: str | None = None,
+    ) -> None:
+        if self.trace is None:
+            return
+        if isinstance(secret, str) and secret and detail:
+            detail = detail.replace(secret, "<redacted>")
+        fields: dict[str, Any] = {
+            "op": op,
+            "slot": slot,
+            "outcome": outcome,
+            "reason": reason,
+            "network": network if network is not None else _network_name(slot),
+            "volume": volume if volume is not None else _volume_name(slot),
+            "image": image if image is not None else self.config.image_tag,
+            "image_digest": image_digest,
+            "elapsed_seconds": max(0.0, elapsed),
+        }
+        if exit_code is not _MISSING:
+            fields["exit_code"] = exit_code
+        if detail:
+            fields["detail"] = detail
+        with contextlib.suppress(Exception):
+            self.trace.write("vm", **fields)
+
+    # --- validation -------------------------------------------------------
+
+    def _check_slot(self, slot: int) -> None:
+        if type(slot) is not int or not 1 <= slot <= self.config.slots:
+            raise SpawnRefused(
+                "slot_out_of_range",
+                f"slot {slot!r} is outside 1..{self.config.slots}",
+            )
+
+    def _check_image_ref(self, image: str) -> None:
+        if not _safe_image_ref(image):
+            raise SpawnRefused("image_ref_unsafe", f"unsafe image reference {image!r}")
+
+    def _check_worktree(self, worktree: Path) -> None:
+        if not worktree.is_dir():
+            raise SpawnRefused("worktree_missing", f"worktree {worktree} does not exist")
+        if (worktree / ".git").is_dir():
+            raise SpawnRefused(
+                "worktree_is_main_checkout",
+                f"{worktree} is a main checkout, not a dedicated worktree",
+            )
+
+    def _check_env(self, env: Mapping[str, str]) -> None:
+        refused: list[str] = []
+        for name in env:
+            if not isinstance(name, str) or not name:
+                refused.append(repr(name))
+                continue
+            upper = name.upper()
+            parts = upper.split("_")
+            if (
+                upper in _ROUTE_ENV
+                or any(marker in upper for marker in _MARKERS)
+                or any(part in _SENSITIVE_PARTS for part in parts)
+                or any(needle in upper for needle in _SENSITIVE_SUBSTRINGS)
+            ):
+                refused.append(name)
+        if refused:
+            raise SpawnRefused(
+                "env_refused",
+                "refusing to pass credential or proxy variables: " + ", ".join(sorted(refused)),
+            )
+
+    # --- create and destroy ----------------------------------------------
+
+    def create(
+        self, slot: int, worktree: Path, *, slot_token: str, image_tag: str | None = None
+    ) -> VmSlot:
+        started = time.monotonic()
+        image = image_tag if image_tag is not None else self.config.image_tag
+        network = _network_name(slot)
+        volume = _volume_name(slot)
+        try:
+            self._check_slot(slot)
+            if not _valid_slot_token(slot_token):
+                raise SpawnRefused(
+                    "token_invalid",
+                    "slot_token must be a printable ASCII string of at least 16 characters "
+                    "without whitespace",
+                )
+            self._check_image_ref(image)
+            self._check_worktree(Path(worktree))
+            if self._network_present(slot):
+                raise SpawnRefused(
+                    "slot_in_use", f"network {network} already exists"
+                )
+            vm = VmSlot(
+                slot=slot,
+                network=network,
+                volume=volume,
+                subnet=f"{self.config.subnet_base}.{slot}.0/29",
+                gateway=f"{self.config.subnet_base}.{slot}.1",
+                guest_ip=f"{self.config.subnet_base}.{slot}.2",
+                proxy_port=self.config.proxy_port,
+                worktree=Path(worktree),
+                image_tag=image,
+                slot_token=slot_token,
+            )
+            try:
+                self._checked(
+                    ["network", "create", "--internal", "--subnet", vm.subnet, vm.network],
+                    "network_create_failed",
+                )
+            except IsolationError:
+                # The CLI can report failure after creating the network.
+                if self._network_present(slot):
+                    self._remove_resource(["network", "delete", vm.network])
+                raise
+            try:
+                self._network_gate(vm)
+                self._checked(
+                    ["volume", "create", "-s", self.config.volume_size, vm.volume],
+                    "volume_create_failed",
+                )
+            except Exception:
+                self._remove_resource(["network", "delete", vm.network])
+                raise
+        except SpawnRefused as exc:
+            self._trace(
+                "create", slot, outcome="refused", reason=exc.reason,
+                network=network, volume=volume, image=image,
+                elapsed=time.monotonic() - started, detail=exc.detail,
+                secret=slot_token,
+            )
+            raise
+        except IsolationError as exc:
+            self._trace(
+                "create", slot, outcome="error", reason=exc.reason,
+                network=network, volume=volume, image=image,
+                elapsed=time.monotonic() - started, detail=exc.detail,
+                secret=slot_token,
+            )
+            raise
+        self._trace(
+            "create", slot, outcome="ok", network=network, volume=volume, image=image,
+            elapsed=time.monotonic() - started, secret=slot_token,
+        )
+        return vm
+
+    @contextlib.contextmanager
+    def session(
+        self, slot: int, worktree: Path, *, slot_token: str, image_tag: str | None = None
+    ) -> Iterator[VmSlot]:
+        vm = self.create(slot, worktree, slot_token=slot_token, image_tag=image_tag)
+        try:
+            yield vm
+        finally:
+            self.destroy(vm)
+
+    def destroy(self, vm: VmSlot) -> DestroyReport:
+        started = time.monotonic()
+        removed: list[str] = []
+        missing: list[str] = []
+        failed: dict[str, str] = {}
+        containers = (
+            _run_name(vm.slot), _verify_name(vm.slot),
+            _xfer_name(vm.slot), _canary_name(vm.slot),
+        )
+        for name in containers:
+            self._destroy_one("container", name, removed, missing, failed)
+        self._destroy_one("volume", vm.volume, removed, missing, failed)
+        self._destroy_one("network", vm.network, removed, missing, failed)
+        report = DestroyReport(tuple(removed), tuple(missing), failed)
+        self._trace(
+            "destroy", vm.slot, outcome="error" if failed else "ok",
+            reason="destroy_failed" if failed else None,
+            network=vm.network, volume=vm.volume, image=vm.image_tag,
+            elapsed=time.monotonic() - started,
+            detail="; ".join(sorted(failed)) if failed else None,
+            secret=vm.slot_token,
+        )
+        if failed:
+            raise DestroyFailed(report)
+        return report
+
+    def _destroy_one(
+        self,
+        kind: str,
+        name: str,
+        removed: list[str],
+        missing: list[str],
+        failed: dict[str, str],
+    ) -> None:
+        try:
+            if not self._exists(kind, name):
+                missing.append(name)
+                return
+            if kind == "container":
+                for verb in ("kill", "stop"):
+                    code, _, _ = self._run_cli([verb, name])
+                    if code == 0:
+                        break
+                self._run_cli(["rm", "-f", name])
+            elif kind == "volume":
+                self._run_cli(["volume", "delete", name])
+            else:
+                self._run_cli(["network", "delete", name])
+            if self._exists(kind, name):
+                failed[name] = "still present after removal"
+            else:
+                removed.append(name)
+        except Exception as exc:  # noqa: BLE001 - every step is attempted
+            failed[name] = str(exc) or type(exc).__name__
+
+    def _exists(self, kind: str, name: str) -> bool:
+        if kind == "container":
+            argv = ["inspect", name]
+        elif kind == "volume":
+            argv = ["volume", "inspect", name]
+        else:
+            argv = ["network", "inspect", name]
+        code, _, _ = self._run_cli(argv)
+        return code == 0
+
+    def _remove_resource(self, argv: Sequence[str]) -> None:
+        with contextlib.suppress(Exception):
+            self._run_cli(argv)
+
+    def _network_present(self, slot: int) -> bool:
+        code, out, err = self._run_cli(["network", "inspect", _network_name(slot)])
+        if code != 0:
+            return False
+        try:
+            data = json.loads(out)
+        except ValueError as exc:
+            raise SpawnRefused(
+                "inspect_unreadable", f"network inspect is not JSON: {exc}"
+            ) from exc
+        if not isinstance(data, list):
+            raise SpawnRefused("inspect_unreadable", "network inspect is not a list")
+        return bool(data)
+
+    # --- spawn gate -------------------------------------------------------
+
+    def check_spawn(self, vm: VmSlot) -> GateResult:
+        return self._gate_call(
+            vm, network=True, canary=self.config.canary == "live"
+        )
+
+    def _gate_call(self, vm: VmSlot, *, network: bool, canary: bool) -> GateResult:
+        started = time.monotonic()
+        try:
+            gate = self._gate(vm, network=network, canary=canary)
+        except SpawnRefused as exc:
+            self._trace(
+                "gate", vm.slot, outcome="refused", reason=exc.reason,
+                network=vm.network, volume=vm.volume, image=vm.image_tag,
+                elapsed=time.monotonic() - started, detail=exc.detail,
+                secret=vm.slot_token,
+            )
+            raise
+        except IsolationError as exc:
+            self._trace(
+                "gate", vm.slot, outcome="error", reason=exc.reason,
+                network=vm.network, volume=vm.volume, image=vm.image_tag,
+                elapsed=time.monotonic() - started, detail=exc.detail,
+                secret=vm.slot_token,
+            )
+            raise
+        self._trace(
+            "gate", vm.slot, outcome="ok", network=vm.network, volume=vm.volume,
+            image=vm.image_tag, image_digest=gate.image_digest,
+            elapsed=time.monotonic() - started, secret=vm.slot_token,
+        )
+        return gate
+
+    def _gate(self, vm: VmSlot, *, network: bool, canary: bool) -> GateResult:
+        self._cli_path()
+        if network:
+            self._network_gate(vm)
+        lock = self._image_lock(vm)
+        if vm.image_tag not in lock:
+            raise SpawnRefused(
+                "image_unlocked", f"tag {vm.image_tag!r} is not in the image lock"
+            )
+        digest = self._image_gate(vm, lock[vm.image_tag])
+        self._volume_gate(vm)
+        if canary:
+            self._canary_gate(vm)
+        return GateResult(digest, vm.subnet, vm.gateway)
+
+    def _network_gate(self, vm: VmSlot) -> None:
+        code, out, _ = self._run_cli(["network", "inspect", vm.network])
+        if code != 0:
+            raise SpawnRefused("network_missing", f"network {vm.network} does not exist")
+        try:
+            data = json.loads(out)
+        except ValueError as exc:
+            raise SpawnRefused(
+                "inspect_unreadable", f"network inspect is not JSON: {exc}"
+            ) from exc
+        if not isinstance(data, list):
+            raise SpawnRefused("inspect_unreadable", "network inspect is not a list")
+        if not data:
+            raise SpawnRefused("network_missing", f"network {vm.network} is not listed")
+        item = data[0]
+        if not isinstance(item, dict):
+            raise SpawnRefused("inspect_unreadable", "network inspect entry is not an object")
+        configuration = item.get("configuration")
+        status = item.get("status")
+        if not isinstance(configuration, dict) or not isinstance(status, dict):
+            raise SpawnRefused("inspect_unreadable", "network inspect has no configuration/status")
+        if configuration.get("mode") != "hostOnly":
+            raise SpawnRefused(
+                "network_not_internal",
+                f"network {vm.network} mode is {configuration.get('mode')!r}",
+            )
+        if status.get("ipv4Subnet") != vm.subnet:
+            raise SpawnRefused(
+                "subnet_mismatch",
+                f"network subnet is {status.get('ipv4Subnet')!r}, expected {vm.subnet!r}",
+            )
+        if status.get("ipv4Gateway") != vm.gateway:
+            raise SpawnRefused(
+                "gateway_mismatch",
+                f"network gateway is {status.get('ipv4Gateway')!r}, expected {vm.gateway!r}",
+            )
+
+    def _image_lock(self, vm: VmSlot) -> dict[str, str]:
+        try:
+            resolved = Path(self.config.lock_path).resolve()
+            worktree = Path(vm.worktree).resolve()
+        except OSError as exc:
+            raise SpawnRefused(
+                "lock_invalid", f"cannot resolve the image lock path: {exc}"
+            ) from exc
+        if resolved == worktree or worktree in resolved.parents:
+            raise SpawnRefused(
+                "lock_invalid",
+                f"image lock {resolved} is inside the worktree the worker can write",
+            )
+        try:
+            return load_image_lock(resolved)
+        except ImageLockError as exc:
+            raise SpawnRefused("lock_invalid", exc.detail or str(exc)) from exc
+
+    def _image_gate(self, vm: VmSlot, expected: str) -> str:
+        code, out, _ = self._run_cli(["image", "inspect", vm.image_tag])
+        if code != 0 or not out.strip():
+            raise SpawnRefused(
+                "image_missing", f"image {vm.image_tag!r} is not in the local store"
+            )
+        try:
+            data = json.loads(out)
+        except ValueError as exc:
+            raise SpawnRefused(
+                "inspect_unreadable", f"image inspect is not JSON: {exc}"
+            ) from exc
+        if not isinstance(data, list) or not data:
+            raise SpawnRefused("inspect_unreadable", "image inspect is not a non-empty list")
+        try:
+            digest = data[0]["configuration"]["descriptor"]["digest"]
+        except (KeyError, IndexError, TypeError) as exc:
+            raise SpawnRefused("inspect_unreadable", "image inspect has no digest") from exc
+        if not isinstance(digest, str):
+            raise SpawnRefused("inspect_unreadable", "image digest is not a string")
+        if digest != expected:
+            raise SpawnRefused(
+                "image_digest_mismatch",
+                f"image digest is {digest!r}, lock says {expected!r}",
+            )
+        return digest
+
+    def _volume_gate(self, vm: VmSlot) -> None:
+        code, out, _ = self._run_cli(["volume", "inspect", vm.volume])
+        if code != 0:
+            raise SpawnRefused("volume_missing", f"volume {vm.volume} does not exist")
+        try:
+            data = json.loads(out)
+        except ValueError as exc:
+            raise SpawnRefused(
+                "inspect_unreadable", f"volume inspect is not JSON: {exc}"
+            ) from exc
+        if not isinstance(data, list) or not data:
+            raise SpawnRefused("inspect_unreadable", "volume inspect is not a non-empty list")
+        try:
+            size = data[0]["configuration"]["sizeInBytes"]
+        except (KeyError, IndexError, TypeError) as exc:
+            raise SpawnRefused("inspect_unreadable", "volume inspect has no size") from exc
+        expected = _size_bytes(self.config.volume_size)
+        if type(size) is not int or size != expected:
+            raise SpawnRefused(
+                "volume_size_mismatch",
+                f"volume size is {size!r}, expected {expected}",
+            )
+
+    def _other_slot(self, slot: int) -> int:
+        if slot < self.config.slots:
+            return slot + 1
+        if slot > 1:
+            return slot - 1
+        return 2
+
+    def _canary_gate(self, vm: VmSlot) -> None:
+        name = _canary_name(vm.slot)
+        other_port = 22 if vm.proxy_port != 22 else 8000
+        other_gateway = f"{self.config.subnet_base}.{self._other_slot(vm.slot)}.1"
+        argv = [
+            "run", "--rm", "--read-only", "--cap-drop", "ALL",
+            "-u", self.config.user, "--name", name, "--network", vm.network,
+            vm.image_tag,
+            "subagent-canary",
+            "--allow", f"{vm.gateway}:{vm.proxy_port}",
+            "--block", f"{vm.gateway}:{other_port}",
+            "--block", f"{other_gateway}:{vm.proxy_port}",
+            "--block", "1.1.1.1:443",
+            "--block-udp", f"{vm.gateway}:53",
+            "--block-v6",
+        ]
+        try:
+            code, out, err = self._run_cli(
+                argv, timeout=self.config.canary_timeout
+            )
+        except IsolationError as exc:
+            self._remove_container(name)
+            detail = exc.detail or str(exc)
+            if exc.reason == "timeout":
+                detail = f"canary timed out after {self.config.canary_timeout}s: {detail}"
+            raise SpawnRefused("canary_failed", detail) from exc
+        text = _decode(out)
+        if code != 0 or not any(line.strip() == "CANARY_OK" for line in text.splitlines()):
+            self._remove_container(name)
+            detail = (text + "\n" + _decode(err)).strip() or f"canary exited {code}"
+            raise SpawnRefused("canary_failed", detail)
+
+    # --- run and verify ---------------------------------------------------
+
+    def _worker_argv(
+        self,
+        vm: VmSlot,
+        name: str,
+        network: str,
+        command: Sequence[str],
+        env: Mapping[str, str],
+    ) -> list[str]:
+        argv = [
+            "run", "--rm", "--name", name, "--network", network,
+            "--cpus", str(self.config.cpus), "-m", self.config.memory,
+            "-u", self.config.user, "--ulimit",
+            f"nproc={self.config.nproc}:{self.config.nproc}",
+            "--read-only", "--cap-drop", "ALL", "--tmpfs", "/tmp",
+            "-v", f"{vm.volume}:/workspace", "-w", "/workspace",
+        ]
+        for key, value in env.items():
+            argv.extend(["-e", f"{key}={value}"])
+        argv.append(vm.image_tag)
+        argv.extend(str(item) for item in command)
+        return argv
+
+    def _execute(
+        self, vm: VmSlot, name: str, argv: Sequence[str], timeout: float | None
+    ) -> RunResult:
+        path = self._cli_path()
+        try:
+            process = subprocess.Popen(
+                [path, *argv],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                env=self._cli_env(),
+            )
+        except OSError as exc:
+            raise IsolationError("spawn_failed", f"cannot start container: {exc}") from exc
+        timed_out = False
+        try:
+            out, err = process.communicate(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            timed_out = True
+            self._stop_by_name(name)
+            process.kill()
+            try:
+                out, err = process.communicate(timeout=5)
+            except subprocess.TimeoutExpired:
+                out, err = b"", b""
+        stdout = _decode(out)
+        stderr = _decode(err)
+        if vm.slot_token:
+            stdout = stdout.replace(vm.slot_token, "<redacted>")
+            stderr = stderr.replace(vm.slot_token, "<redacted>")
+        return RunResult(
+            exit_code=None if timed_out else process.returncode,
+            stdout=stdout,
+            stderr=stderr,
+            timed_out=timed_out,
+            container=name,
+        )
+
+    def _stop_by_name(self, name: str) -> None:
+        for verb in ("kill", "stop"):
+            try:
+                code, _, _ = self._run_cli([verb, name])
+            except Exception:  # noqa: BLE001 - cleanup never masks the timeout
+                continue
+            if code == 0:
+                return
+
+    def run(
+        self, vm: VmSlot, argv: Sequence[str], *, env: Mapping[str, str] | None = None,
+        timeout: float | None = None,
+    ) -> RunResult:
+        started = time.monotonic()
+        caller = dict(env or {})
+        try:
+            self._check_env(caller)
+        except SpawnRefused as exc:
+            self._trace(
+                "run", vm.slot, outcome="refused", reason=exc.reason,
+                network=vm.network, volume=vm.volume, image=vm.image_tag,
+                elapsed=time.monotonic() - started, detail=exc.detail,
+                secret=vm.slot_token,
+            )
+            raise
+        gate = self._gate_call(vm, network=True, canary=self.config.canary == "live")
+        name = _run_name(vm.slot)
+        entries = {
+            "ANTHROPIC_BASE_URL": f"http://{vm.gateway}:{vm.proxy_port}",
+            "ANTHROPIC_AUTH_TOKEN": vm.slot_token,
+            **caller,
+        }
+        full = self._worker_argv(vm, name, vm.network, argv, entries)
+        try:
+            result = self._execute(vm, name, full, timeout)
+        except IsolationError as exc:
+            self._trace(
+                "run", vm.slot, outcome="error", reason=exc.reason,
+                network=vm.network, volume=vm.volume, image=vm.image_tag,
+                image_digest=gate.image_digest, elapsed=time.monotonic() - started,
+                detail=exc.detail, secret=vm.slot_token,
+            )
+            raise
+        self._trace(
+            "run", vm.slot, outcome="ok", network=vm.network, volume=vm.volume,
+            image=vm.image_tag, image_digest=gate.image_digest,
+            elapsed=time.monotonic() - started, exit_code=result.exit_code,
+            secret=vm.slot_token,
+        )
+        return result
+
+    def verify(
+        self, vm: VmSlot, argv: Sequence[str], *, env: Mapping[str, str] | None = None,
+        timeout: float | None = None,
+    ) -> RunResult:
+        started = time.monotonic()
+        caller = dict(env or {})
+        try:
+            self._check_env(caller)
+        except SpawnRefused as exc:
+            self._trace(
+                "verify", vm.slot, outcome="refused", reason=exc.reason,
+                network=vm.network, volume=vm.volume, image=vm.image_tag,
+                elapsed=time.monotonic() - started, detail=exc.detail,
+                secret=vm.slot_token,
+            )
+            raise
+        gate = self._gate_call(vm, network=False, canary=False)
+        name = _verify_name(vm.slot)
+        full = self._worker_argv(vm, name, "none", argv, caller)
+        try:
+            result = self._execute(vm, name, full, timeout)
+        except IsolationError as exc:
+            self._trace(
+                "verify", vm.slot, outcome="error", reason=exc.reason,
+                network=vm.network, volume=vm.volume, image=vm.image_tag,
+                image_digest=gate.image_digest, elapsed=time.monotonic() - started,
+                detail=exc.detail, secret=vm.slot_token,
+            )
+            raise
+        self._trace(
+            "verify", vm.slot, outcome="ok", network=vm.network, volume=vm.volume,
+            image=vm.image_tag, image_digest=gate.image_digest,
+            elapsed=time.monotonic() - started, exit_code=result.exit_code,
+            secret=vm.slot_token,
+        )
+        return result
+
+    # --- transfers --------------------------------------------------------
+
+    def _temp_dir(self) -> Path:
+        base = self.config.state_dir
+        if base is None:
+            return Path(tempfile.mkdtemp(prefix="subagent-vm-"))
+        path = Path(base)
+        path.mkdir(parents=True, exist_ok=True)
+        return Path(tempfile.mkdtemp(prefix="subagent-vm-", dir=path))
+
+    def _start_helper(self, vm: VmSlot, name: str) -> None:
+        argv = [
+            "run", "-d", "--name", name, "--network", "none",
+            "--cpus", str(self.config.cpus), "-m", self.config.memory,
+            "--read-only",
+            "-v", f"{vm.volume}:/workspace", vm.image_tag,
+            "sh", "-c", "sleep 3600",
+        ]
+        self._checked(argv, "helper_failed")
+
+    def _remove_container(self, name: str) -> None:
+        try:
+            code, _, _ = self._run_cli(["rm", "-f", name])
+        except Exception:  # noqa: BLE001 - cleanup is best effort
+            return
+        if code != 0:
+            self._stop_by_name(name)
+            with contextlib.suppress(Exception):
+                self._run_cli(["rm", "-f", name])
+
+    def copy_in(self, vm: VmSlot) -> staging.Manifest:
+        started = time.monotonic()
+        stage: Path | None = None
+        helper = _xfer_name(vm.slot)
+        try:
+            stage = self._temp_dir()
+            manifest = staging.copy_in(vm.worktree, stage)
+            gate = self._gate(vm, network=False, canary=False)
+            try:
+                self._start_helper(vm, helper)
+                self._checked(
+                    ["exec", helper, "find", "/workspace", "-mindepth", "1", "-delete"],
+                    "copy_in_failed",
+                )
+                self._checked(
+                    ["exec", "-i", helper, "tar", "-xf", "-", "-C", "/workspace"],
+                    "copy_in_failed",
+                    data=_tar_dir(stage),
+                )
+                self._checked(
+                    ["exec", helper, "chown", "-R", self.config.user, "/workspace"],
+                    "copy_in_failed",
+                )
+            finally:
+                self._remove_container(helper)
+            vm.baseline = manifest
+        except SpawnRefused as exc:
+            self._trace(
+                "copy_in", vm.slot, outcome="refused", reason=exc.reason,
+                network=vm.network, volume=vm.volume, image=vm.image_tag,
+                elapsed=time.monotonic() - started, detail=exc.detail,
+                secret=vm.slot_token,
+            )
+            raise
+        except IsolationError as exc:
+            self._trace(
+                "copy_in", vm.slot, outcome="error", reason=exc.reason,
+                network=vm.network, volume=vm.volume, image=vm.image_tag,
+                elapsed=time.monotonic() - started, detail=exc.detail,
+                secret=vm.slot_token,
+            )
+            raise
+        except Exception as exc:
+            self._trace(
+                "copy_in", vm.slot, outcome="error", reason="copy_in_failed",
+                network=vm.network, volume=vm.volume, image=vm.image_tag,
+                elapsed=time.monotonic() - started, detail=str(exc),
+                secret=vm.slot_token,
+            )
+            raise
+        finally:
+            if stage is not None:
+                shutil.rmtree(stage, ignore_errors=True)
+        self._trace(
+            "copy_in", vm.slot, outcome="ok", network=vm.network, volume=vm.volume,
+            image=vm.image_tag, image_digest=gate.image_digest,
+            elapsed=time.monotonic() - started, secret=vm.slot_token,
+        )
+        return manifest
+
+    def copy_out(
+        self, vm: VmSlot, *, allowed_write_paths: Sequence[str],
+        allow_agent_files: bool = False,
+    ) -> staging.CopyOutReport:
+        started = time.monotonic()
+        if vm.baseline is None:
+            exc = IsolationError("no_baseline", "copy_out needs a completed copy_in")
+            self._trace(
+                "copy_out", vm.slot, outcome="refused", reason=exc.reason,
+                network=vm.network, volume=vm.volume, image=vm.image_tag,
+                elapsed=time.monotonic() - started, detail=exc.detail,
+                secret=vm.slot_token,
+            )
+            raise exc
+        if (vm.worktree / ".git").is_dir():
+            exc = IsolationError(
+                "worktree_is_main_checkout",
+                f"{vm.worktree} became a main checkout after create",
+            )
+            self._trace(
+                "copy_out", vm.slot, outcome="refused", reason=exc.reason,
+                network=vm.network, volume=vm.volume, image=vm.image_tag,
+                elapsed=time.monotonic() - started, detail=exc.detail,
+                secret=vm.slot_token,
+            )
+            raise exc
+        stage_root: Path | None = None
+        helper = _xfer_name(vm.slot)
+        try:
+            stage_root = self._temp_dir()
+            stage = stage_root / "stage"
+            archive = stage_root / "copy-out.tar"
+            gate = self._gate(vm, network=False, canary=False)
+            try:
+                self._start_helper(vm, helper)
+                code, err = self._run_cli_to_file(
+                    ["exec", helper, "tar", "-cf", "-", "-C", "/workspace", "."],
+                    archive,
+                    cap=self.config.copy_out_max_bytes,
+                )
+                if code != 0:
+                    raise IsolationError(
+                        "copy_out_failed", _decode(err).strip() or f"exit {code}"
+                    )
+                refused = _extract_host_tar(
+                    archive,
+                    stage,
+                    max_member_bytes=staging.DEFAULT_MAX_FILE_BYTES,
+                    max_total_bytes=self.config.copy_out_max_bytes,
+                    baseline=vm.baseline,
+                )
+            finally:
+                self._remove_container(helper)
+            report = staging.copy_out(
+                stage,
+                vm.worktree,
+                vm.baseline,
+                allowed_write_paths=allowed_write_paths,
+                allow_agent_files=allow_agent_files,
+                refused=refused,
+            )
+        except SpawnRefused as exc:
+            self._trace(
+                "copy_out", vm.slot, outcome="refused", reason=exc.reason,
+                network=vm.network, volume=vm.volume, image=vm.image_tag,
+                elapsed=time.monotonic() - started, detail=exc.detail,
+                secret=vm.slot_token,
+            )
+            raise
+        except IsolationError as exc:
+            self._trace(
+                "copy_out", vm.slot, outcome="error", reason=exc.reason,
+                network=vm.network, volume=vm.volume, image=vm.image_tag,
+                elapsed=time.monotonic() - started, detail=exc.detail,
+                secret=vm.slot_token,
+            )
+            raise
+        except Exception as exc:
+            self._trace(
+                "copy_out", vm.slot, outcome="error", reason="copy_out_failed",
+                network=vm.network, volume=vm.volume, image=vm.image_tag,
+                elapsed=time.monotonic() - started, detail=str(exc),
+                secret=vm.slot_token,
+            )
+            raise
+        finally:
+            if stage_root is not None:
+                shutil.rmtree(stage_root, ignore_errors=True)
+        self._trace(
+            "copy_out", vm.slot, outcome="ok", network=vm.network, volume=vm.volume,
+            image=vm.image_tag, image_digest=gate.image_digest,
+            elapsed=time.monotonic() - started, secret=vm.slot_token,
+        )
+        return report
+
+    def bridge_proxy(
+        self,
+        vm: VmSlot,
+        routes: Sequence[Route],
+        *,
+        max_request_bytes: int,
+        max_response_bytes: int,
+        max_requests: int,
+        max_tokens: int,
+        **extra: Any,
+    ) -> BridgeProxy:
+        route_list = list(routes)
+        options = dict(extra)
+        options["bearer_auth"] = True
+        if "default_route" not in options:
+            options["default_route"] = (
+                route_list[0].name if len(route_list) == 1 else None
+            )
+        return BridgeProxy(
+            route_list,
+            bind_host=vm.gateway,
+            bind_port=vm.proxy_port,
+            slot_token=vm.slot_token,
+            allowed_sources=[vm.subnet],
+            max_request_bytes=max_request_bytes,
+            max_response_bytes=max_response_bytes,
+            max_requests=max_requests,
+            max_tokens=max_tokens,
+            **options,
+        )

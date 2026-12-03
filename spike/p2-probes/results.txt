@@ -1,0 +1,83 @@
+== version
+container CLI version 1.7.1 (build: release, commit: a15b460)
+== M-02a cpus and memory (--cpus 1 -m 512M)
+[0/6] [0s]
+[1/6] Fetching image [0s]
+[2/6] Unpacking image [0s]
+[3/6] Fetching kernel [0s]
+[4/6] Fetching init image [0s]
+[5/6] Unpacking init image [0s]
+[6/6] Starting container [0s]
+[6/6] Starting container [0s]
+2
+MemTotal:         615424 kB
+== M-02b memory cap enforced: allocate 900 MB in a 512M VM
+[0/6] [0s]
+[1/6] Fetching image [0s]
+[2/6] Unpacking image [0s]
+[3/6] Fetching kernel [0s]
+[4/6] Fetching init image [0s]
+[5/6] Unpacking init image [0s]
+[6/6] Starting container [0s]
+[6/6] Starting container [0s]
+exit=137
+== M-02c PID limit: --ulimit nproc=64 as uid 1000, try 200 background sleeps
+[0/6] [0s]
+[1/6] Fetching image [0s]
+[2/6] Unpacking image [0s]
+[3/6] Fetching kernel [0s]
+[4/6] Fetching init image [0s]
+[5/6] Unpacking init image [0s]
+[6/6] Starting container [0s]
+[6/6] Starting container [0s]
+== M-02d root disk: default size of / and a 3 GiB write
+[0/6] [0s]
+[1/6] Fetching image [0s]
+[2/6] Unpacking image [0s]
+[3/6] Fetching kernel [0s]
+[4/6] Fetching init image [0s]
+[5/6] Unpacking init image [0s]
+[6/6] Starting container [0s]
+[6/6] Starting container [0s]
+/dev/vdb        504G  251M  504G   1% /
+3221225472 bytes (3.2 GB, 3.0 GiB) copied, 2.69789 s, 1.2 GB/s
+/dev/vdb        504G  3.3G  501G   1% /
+== M-02e tmpfs with size cap 2g, write 3 GiB
+[0/6] [0s]
+[1/6] Fetching image [0s]
+[2/6] Unpacking image [0s]
+[3/6] Fetching kernel [0s]
+[4/6] Fetching init image [0s]
+[5/6] Unpacking init image [0s]
+[6/6] Starting container [0s]
+[6/6] Starting container [0s]
+tmpfs           2.0G     0  2.0G   0% /work
+2122002432 bytes (2.1 GB, 2.0 GiB) copied, 0.353202 s, 6.0 GB/s
+== M-03a --network none accepted, no route out
+[0/6] [0s]
+[1/6] Fetching image [0s]
+[2/6] Unpacking image [0s]
+[3/6] Fetching kernel [0s]
+[4/6] Fetching init image [0s]
+[5/6] Unpacking init image [0s]
+[6/6] Starting container [0s]
+[6/6] Starting container [0s]
+1
+lo
+blocked EAI_AGAIN
+== M-03b run by digest of a local-only image (no registry has it)
+[0/6] [0s]
+[0/6] [1s]
+[0/6] [2s]
+[0/6] [3s]
+[0/6] [3s]
+Error: HTTP request to https://registry-1.docker.io/v2/library/p0-claude/manifests/sha256:b382a823eb111a88d93674b98be1ac9aaaf89bb21d43dacb4f1a9881298962e6 failed with response: 401 Unauthorized. Reason: Unknown, no credentials found for host registry-1.docker.io
+exit=1
+== M-03c wrong digest is refused
+[0/6] [0s]
+[0/6] [1s]
+[0/6] [2s]
+[0/6] [3s]
+[0/6] [3s]
+Error: HTTP request to https://registry-1.docker.io/v2/library/p0-claude/manifests/sha256:0000000000000000000000000000000000000000000000000000000000000000 failed with response: 401 Unauthorized. Reason: Unknown, no credentials found for host registry-1.docker.io
+exit=1

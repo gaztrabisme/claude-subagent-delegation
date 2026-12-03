@@ -1,0 +1,640 @@
+#!/usr/bin/env python3
+"""A fake Apple `container` 1.7.1 CLI for the P2 tests. Offline, no VM, no root.
+
+State lives in the directory named by FAKE_CONTAINER_STATE (the tests' PATH
+shim sets it): state.json, calls.jsonl (one record per invocation), scenario.json
+(knobs the tests set) and volumes/<name>/ (the contents of each fake volume).
+
+Output shapes follow the real CLI (spike/p2-probes and the live checks of
+2026-12-03): `network inspect` prints a one-element JSON list with
+`configuration.mode` ("hostOnly" for --internal) and `status.ipv4Gateway`;
+`image inspect` prints `configuration.descriptor.digest` and
+`configuration.name` (docker.io/library/<tag>); `volume inspect` prints
+`configuration.sizeInBytes`. Deleting something absent exits 1 with a generic
+message, as the real CLI does, so a caller must check existence itself.
+
+Only these `exec` commands are understood (the contract in
+wiki/status/p2/CONTRACT.md): `tar` with `-C <dir>` and a create (`c`) or
+extract (`x`) mode flag, and `chown -R <owner> <dir>`.
+"""
+from __future__ import annotations
+
+import io
+import json
+import os
+import re
+import shutil
+import signal
+import sys
+import tarfile
+import time
+from pathlib import Path
+
+STATE = Path(os.environ["FAKE_CONTAINER_STATE"])
+VALUE_FLAGS = {
+    "--name", "--network", "--cpus", "-c", "-m", "--memory", "-u", "--user", "--uid", "--gid",
+    "--ulimit", "-e", "--env", "--env-file", "-v", "--volume", "--mount", "--tmpfs", "-w",
+    "--workdir", "--cwd", "--entrypoint", "--cap-add", "--cap-drop", "-p", "--publish",
+    "--publish-socket", "--dns", "-l", "--label", "--platform", "-a", "--arch", "--cidfile",
+    "--shm-size", "--runtime", "--os", "-k", "--kernel", "--init-image", "--dns-domain",
+    "--dns-option", "--dns-search", "--kernel-arg", "--masked-path", "--read-only-path",
+    "--scheme", "--progress",
+}
+BOOL_FLAGS = {
+    "--rm", "--remove", "-d", "--detach", "--read-only", "-i", "--interactive", "-t", "--tty",
+    "--init", "--ssh", "--rosetta", "--virtualization", "--no-dns", "--debug",
+}
+
+
+def load() -> dict:
+    path = STATE / "state.json"
+    if path.exists():
+        return json.loads(path.read_text())
+    return {"networks": {}, "volumes": {}, "containers": {}, "images": {}, "chown": []}
+
+
+def save(state: dict) -> None:
+    (STATE / "state.json").write_text(json.dumps(state, indent=1))
+
+
+def scenario() -> dict:
+    path = STATE / "scenario.json"
+    return json.loads(path.read_text()) if path.exists() else {}
+
+
+def fail(message: str, code: int = 1) -> None:
+    sys.stderr.write(f"Error: {message}\n")
+    sys.exit(code)
+
+
+def split_flags(args: list[str]) -> tuple[dict, list[str]]:
+    """Flags and the positionals after the first one for `run`/`create`/`exec`."""
+    parsed: dict = {
+        "env": [], "volumes": [], "mounts": [], "tmpfs": [], "ulimits": [], "cap_drop": [],
+        "cap_add": [], "publish": [], "env_files": [], "bools": [], "other": {},
+    }
+    i = 0
+    while i < len(args):
+        arg = args[i]
+        if not arg.startswith("-") or arg == "-":
+            break
+        name, eq, inline = arg.partition("=")
+        if name in VALUE_FLAGS:
+            if eq:
+                value = inline
+            else:
+                i += 1
+                if i >= len(args):
+                    fail(f"missing value for {name}", 2)
+                value = args[i]
+            key = {"-c": "--cpus", "-m": "--memory", "-u": "--user", "-e": "--env",
+                   "-v": "--volume", "-w": "--workdir", "--cwd": "--workdir",
+                   "-p": "--publish", "-l": "--label"}.get(name, name)
+            if key == "--env":
+                parsed["env"].append(value)
+            elif key == "--env-file":
+                parsed["env_files"].append(value)
+            elif key == "--volume":
+                parsed["volumes"].append(value)
+            elif key == "--mount":
+                parsed["mounts"].append(value)
+            elif key == "--tmpfs":
+                parsed["tmpfs"].append(value)
+            elif key == "--ulimit":
+                parsed["ulimits"].append(value)
+            elif key == "--cap-drop":
+                parsed["cap_drop"].append(value)
+            elif key == "--cap-add":
+                parsed["cap_add"].append(value)
+            elif key == "--publish":
+                parsed["publish"].append(value)
+            else:
+                parsed["other"][key.lstrip("-")] = value
+        elif name in BOOL_FLAGS:
+            parsed["bools"].append({"--remove": "--rm", "--detach": "-d",
+                                    "--interactive": "-i", "--tty": "-t"}.get(name, name))
+        else:
+            fail(f"unknown flag {name}", 2)
+        i += 1
+    return parsed, args[i:]
+
+
+def record_call(argv: list[str], extra: dict) -> None:
+    rec = {"argv": argv, "env": dict(os.environ), "cwd": os.getcwd(), **extra}
+    with open(STATE / "calls.jsonl", "a") as handle:
+        handle.write(json.dumps(rec) + "\n")
+
+
+def image_digest(state: dict, ref: str) -> tuple[str, str] | None:
+    sc = scenario()
+    for tag, info in state["images"].items():
+        names = {tag, f"docker.io/library/{tag}"}
+        if ref in names:
+            digest = sc.get("image_digest", {}).get(tag, info["digest"])
+            return f"docker.io/library/{tag}", digest
+    return None
+
+
+def volume_dir(name: str) -> Path:
+    return STATE / "volumes" / name
+
+
+def resolve_path(state: dict, cname: str, path: str) -> Path:
+    cont = state["containers"][cname]
+    for vol, dest in cont.get("volumes", []):
+        if path == dest or path.startswith(dest.rstrip("/") + "/"):
+            rest = path[len(dest):].lstrip("/")
+            return volume_dir(vol) / rest
+    return STATE / "rootfs" / cname / path.lstrip("/")
+
+
+def safe_extract(data: bytes, target: Path) -> None:
+    target.mkdir(parents=True, exist_ok=True)
+    root = target.resolve()
+    with tarfile.open(fileobj=io.BytesIO(data), mode="r:") as tar:
+        for member in tar:
+            name = member.name
+            if name.startswith("/") or ".." in Path(name).parts:
+                continue
+            dest = (root / name).resolve()
+            if root not in dest.parents and dest != root:
+                continue
+            if member.isdir():
+                dest.mkdir(parents=True, exist_ok=True)
+            elif member.isreg():
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                dest.write_bytes(tar.extractfile(member).read())
+                os.chmod(dest, member.mode & 0o777)
+
+
+def real_tar(src: Path) -> bytes:
+    """The archive production would get: `tar -cf - -C <dir> .` by the real bsdtar."""
+    import subprocess
+
+    env = {"PATH": "/usr/bin:/bin", "COPYFILE_DISABLE": "1"}
+    done = subprocess.run(["/usr/bin/tar", "-cf", "-", "--no-xattrs", "-C", str(src), "."],
+                          capture_output=True, env=env, check=True)
+    return done.stdout
+
+
+def make_tar(src: Path, extra: list[dict]) -> bytes:
+    style = scenario().get("tar_style", "bare")
+    if style == "real":
+        return real_tar(src)
+    buf = io.BytesIO()
+    omit = set(scenario().get("omit_members", []))
+    with tarfile.open(fileobj=buf, mode="w:") as tar:
+        if style == "dot":
+            # Real tar names every member ./path, directories end in a slash, and the
+            # archive starts with a root entry.
+            root = tarfile.TarInfo("./")
+            root.type = tarfile.DIRTYPE
+            root.mode = 0o755
+            tar.addfile(root)
+        if src.is_dir():
+            for path in sorted(src.rglob("*")):
+                rel = str(path.relative_to(src))
+                if rel in omit:
+                    continue
+                tar.add(path, arcname=("./" + rel) if style == "dot" else rel, recursive=False)
+        for item in extra:
+            info = tarfile.TarInfo(item["name"])
+            if item.get("type") == "symlink":
+                info.type = tarfile.SYMTYPE
+                info.linkname = item["linkname"]
+                tar.addfile(info)
+            elif item.get("type") == "fifo":
+                info.type = tarfile.FIFOTYPE
+                tar.addfile(info)
+            elif item.get("type") == "dir":
+                info.type = tarfile.DIRTYPE
+                info.mode = 0o755
+                tar.addfile(info)
+            elif item.get("type") == "hardlink":
+                info.type = tarfile.LNKTYPE
+                info.linkname = item["linkname"]
+                tar.addfile(info)
+            elif item.get("type") == "chr":
+                info.type = tarfile.CHRTYPE
+                info.devmajor, info.devminor = 1, 3
+                tar.addfile(info)
+            else:
+                data = item.get("data", "x").encode()
+                info.size = len(data)
+                info.mode = item.get("mode", 0o644)
+                tar.addfile(info, io.BytesIO(data))
+    return buf.getvalue()
+
+
+def cmd_run(args: list[str], argv: list[str], create_only: bool = False) -> None:
+    state = load()
+    sc = scenario()
+    parsed, rest = split_flags(args)
+    if not rest:
+        record_call(argv, {"sub": "run", "parsed": parsed})
+        fail("image required", 2)
+    image, command = rest[0], rest[1:]
+    parsed["image"], parsed["command"] = image, command
+    record_call(argv, {"sub": "create" if create_only else "run", "parsed": parsed})
+    if "@" in image or re.fullmatch(r"(sha256:)?[0-9a-f]{64}", image):
+        fail("failed to fetch image: 401 Unauthorized registry-1.docker.io")
+    if image_digest(state, image) is None:
+        fail(f"image not found: {image}")
+    net = parsed["other"].get("network", "default")
+    if net not in ("none", "default") and net not in state["networks"]:
+        fail(f"network not found: {net}")
+    mounts: list[list[str]] = []
+    for spec in parsed["volumes"]:
+        src, _, dest = spec.partition(":")
+        dest = dest.split(":")[0]
+        if "/" in src or src.startswith((".", "~")):
+            mounts.append(["HOST:" + src, dest])
+        elif src not in state["volumes"]:
+            fail(f"volume not found: {src}")
+        else:
+            mounts.append([src, dest])
+    name = parsed["other"].get("name") or f"fake-{len(state['containers']) + 1}"
+    if name in state["containers"]:
+        fail(f"container {name} already exists")
+    if sc.get("run_error_before_start") and not name.startswith("subagent-canary"):
+        fail("failed to start container: simulated")
+    detach = "-d" in parsed["bools"]
+    rm = "--rm" in parsed["bools"]
+    state["containers"][name] = {
+        "image": image, "network": net, "volumes": mounts, "rm": rm,
+        "state": "running" if detach else ("created" if create_only else "stopped"),
+        "env": parsed["env"], "user": parsed["other"].get("user"),
+    }
+    save(state)
+    if create_only or detach:
+        print(name)
+        return
+    if name.startswith("subagent-canary"):
+        ok = sc.get("canary", "ok") == "ok"
+        if sc.get("canary_hang"):
+            time.sleep(60)
+        if ok and "--block" in command:
+            # r2 probe: --allow HOST:PORT once, --block HOST:PORT many, --block-udp HOST:PORT,
+            # --block-v6. A target listed in scenario canary_leaks "answers" and is reported.
+            leaks = set(sc.get("canary_leaks", []))
+            targets = []
+            for i, tok in enumerate(command):
+                if tok in ("--block", "--block-udp") and i + 1 < len(command):
+                    targets.append(command[i + 1])
+                if tok == "--block-v6":
+                    targets.append("v6")
+            hit = [t for t in targets if t in leaks]
+            allow = [command[i + 1] for i, tok in enumerate(command)
+                     if tok == "--allow" and i + 1 < len(command)]
+            if sc.get("canary_no_allowed_path") and allow:
+                ok = False
+                text = f"CANARY_NOPATH {allow[0]}"
+            elif hit:
+                ok = False
+                text = f"CANARY_LEAK {hit[0]}"
+            else:
+                text = "CANARY_OK"
+            if rm:
+                state["containers"].pop(name, None)
+            save(state)
+            print(text)
+            sys.exit(0 if ok else 1)
+        if rm:
+            state["containers"].pop(name, None)
+        save(state)
+        print("CANARY_OK" if ok else "CANARY_FAIL: reached 1.1.1.1:443")
+        sys.exit(0 if ok else 1)
+    if sc.get("run_hang"):
+        state["containers"][name]["state"] = "running"
+        save(state)
+        time.sleep(60)
+        sys.exit(1)
+    leave = sc.get("run_leave_container", False)
+    if rm and not leave:
+        state["containers"].pop(name, None)
+    else:
+        state["containers"][name]["state"] = "stopped"
+    save(state)
+    sys.stdout.write(sc.get("run_stdout", "ok\n"))
+    sys.stderr.write(sc.get("run_stderr", ""))
+    sys.exit(int(sc.get("run_exit", 0)))
+
+
+def cmd_exec(args: list[str], argv: list[str]) -> None:
+    state = load()
+    parsed, rest = split_flags(args)
+    if not rest:
+        fail("container id required", 2)
+    cname, command = rest[0], rest[1:]
+    stdin = sys.stdin.buffer.read() if "-i" in parsed["bools"] else b""
+    record_call(argv, {"sub": "exec", "parsed": parsed, "container": cname, "command": command,
+                       "stdin_bytes": len(stdin)})
+    cont = state["containers"].get(cname)
+    if cont is None:
+        fail(f'notFound: "container with ID {cname} not found"')
+    if cont["state"] != "running":
+        fail(f'invalidState: "container {cname} is not running"')
+    if not command:
+        fail("command required", 2)
+    prog = command[0]
+    if prog == "tar":
+        flags = command[1:]
+        if "-C" not in flags:
+            fail("fake: tar needs -C <dir>", 127)
+        target = flags[flags.index("-C") + 1]
+        modes = [f for f in flags if re.fullmatch(r"-?[a-zA-Z]*", f) and f not in ("-C",)]
+        extract = any(re.fullmatch(r"-?[a-zA-Z]*x[a-zA-Z]*", f) or f == "--extract" for f in flags)
+        create = any(re.fullmatch(r"-?[a-zA-Z]*c[a-zA-Z]*", f) or f == "--create" for f in flags)
+        if extract == create:
+            fail(f"fake: ambiguous tar mode {modes}", 127)
+        where = resolve_path(state, cname, target)
+        if extract:
+            safe_extract(stdin, where)
+        else:
+            sys.stdout.buffer.write(make_tar(where, scenario().get("evil_members", [])))
+            sys.stdout.buffer.flush()
+            remaining = int(scenario().get("stream_zero_bytes", 0))
+            chunk = b"\0" * (1 << 20)
+            while remaining > 0:
+                sys.stdout.buffer.write(chunk[: min(len(chunk), remaining)])
+                remaining -= len(chunk)
+            sys.stdout.buffer.flush()
+        return
+    if prog == "find":
+        if "-delete" not in command or "-mindepth" not in command:
+            fail("fake: only `find <dir> -mindepth 1 -delete` is supported", 127)
+        where = resolve_path(state, cname, command[1])
+        if where.is_dir():
+            for entry in list(where.iterdir()):
+                if entry.is_dir() and not entry.is_symlink():
+                    shutil.rmtree(entry)
+                else:
+                    entry.unlink()
+        return
+    if prog == "chown":
+        state["chown"].append({"container": cname, "args": command[1:]})
+        save(state)
+        return
+    fail(f"fake: unsupported exec {prog}", 127)
+
+
+def inspect_network(state: dict, name: str) -> dict | None:
+    info = state["networks"].get(name)
+    if info is None:
+        return None
+    info = {**info, **scenario().get("network_override", {}).get(name, {})}
+    return {
+        "configuration": {"ipv4Subnet": info["subnet"], "mode": info["mode"], "name": name,
+                          "plugin": "container-network-vmnet", "labels": {}, "options": {}},
+        "id": name,
+        "status": {"ipv4Gateway": info["gateway"], "ipv4Subnet": info["subnet"],
+                   "ipv6Subnet": "fd51:eafd:cf08:5f88::/64"},
+    }
+
+
+def cmd_network(args: list[str], argv: list[str]) -> None:
+    state = load()
+    sub, rest = args[0], args[1:]
+    record_call(argv, {"sub": "network " + sub})
+    sc = scenario()
+    if sub == "create":
+        internal = "--internal" in rest
+        subnet = None
+        positional = []
+        i = 0
+        while i < len(rest):
+            if rest[i] == "--subnet":
+                subnet = rest[i + 1]
+                i += 2
+            elif rest[i] in ("--label", "--option", "--plugin", "--subnet-v6"):
+                i += 2
+            elif rest[i].startswith("--subnet="):
+                subnet = rest[i].split("=", 1)[1]
+                i += 1
+            elif rest[i] == "--internal":
+                i += 1
+            else:
+                positional.append(rest[i])
+                i += 1
+        name = positional[0]
+        if sc.get("fail_network_create"):
+            fail("simulated network create failure")
+        if name in state["networks"]:
+            fail(f"network {name} already exists")
+        subnet = subnet or "192.0.2.0/24"
+        gateway = re.sub(r"\.\d+/\d+$", ".1", subnet)
+        shown = sc.get("network_create_subnet_override", subnet)
+        state["networks"][name] = {"subnet": shown, "gateway": re.sub(r"\.\d+/\d+$", ".1", shown),
+                                   "mode": "hostOnly" if internal else "nat"}
+        save(state)
+        if sc.get("network_create_fails_after_creating"):
+            fail("simulated: created but reported failure")
+        print(name)
+    elif sub == "inspect":
+        if "network_inspect_raw" in sc:
+            print(sc["network_inspect_raw"])
+            return
+        found = inspect_network(state, rest[-1])
+        if found is None:
+            fail(f"network not found: {rest[-1]}")
+        print(json.dumps([found], indent=2))
+    elif sub in ("delete", "rm"):
+        code = 0
+        for name in rest:
+            if name in state["networks"] and not sc.get("fail_network_delete"):
+                if any(c["network"] == name for c in state["containers"].values()):
+                    code = 1
+                    continue
+                state["networks"].pop(name)
+                print(name)
+            else:
+                code = 1
+        save(state)
+        if code:
+            fail("failed to delete one or more networks: " + json.dumps(rest))
+    elif sub in ("list", "ls"):
+        print("NETWORK  SUBNET")
+        for name, info in state["networks"].items():
+            print(f"{name}  {info['subnet']}")
+    else:
+        fail(f"fake: unsupported network {sub}", 2)
+
+
+def cmd_volume(args: list[str], argv: list[str]) -> None:
+    state = load()
+    sub, rest = args[0], args[1:]
+    record_call(argv, {"sub": "volume " + sub})
+    sc = scenario()
+    if sub == "create":
+        size, positional, i = None, [], 0
+        while i < len(rest):
+            if rest[i] == "-s":
+                size = rest[i + 1]
+                i += 2
+            elif rest[i] in ("--label", "--opt"):
+                i += 2
+            else:
+                positional.append(rest[i])
+                i += 1
+        name = positional[0]
+        if sc.get("fail_volume_create"):
+            fail("simulated volume create failure")
+        if name in state["volumes"]:
+            fail(f"volume {name} already exists")
+        mult = {"K": 1 << 10, "M": 1 << 20, "G": 1 << 30, "T": 1 << 40}
+        if size is None:
+            nbytes = 512 << 30
+        else:
+            nbytes = int(size[:-1]) * mult[size[-1].upper()] if size[-1].isalpha() else int(size)
+        nbytes = sc.get("volume_size_override", nbytes)
+        state["volumes"][name] = {"size": nbytes}
+        volume_dir(name).mkdir(parents=True, exist_ok=True)
+        save(state)
+        print(name)
+    elif sub == "inspect":
+        info = state["volumes"].get(rest[-1])
+        if info is None:
+            fail(f"volume not found: {rest[-1]}")
+        print(json.dumps([{"configuration": {"name": rest[-1], "format": "ext4",
+                                              "sizeInBytes": info["size"]}}], indent=2))
+    elif sub in ("delete", "rm"):
+        code = 0
+        for name in rest:
+            if name in state["volumes"] and not sc.get("fail_volume_delete"):
+                state["volumes"].pop(name)
+                print(name)
+            else:
+                code = 1
+        save(state)
+        if code:
+            fail("failed to delete one or more volumes: " + json.dumps(rest))
+    elif sub in ("list", "ls"):
+        print("NAME  TYPE  DRIVER  OPTIONS")
+        for name in state["volumes"]:
+            print(f"{name}  block  local")
+    else:
+        fail(f"fake: unsupported volume {sub}", 2)
+
+
+def cmd_image(args: list[str], argv: list[str]) -> None:
+    state = load()
+    sub, rest = args[0], args[1:]
+    record_call(argv, {"sub": "image " + sub})
+    if sub == "inspect":
+        found = image_digest(state, rest[-1])
+        if found is None:
+            fail(f"image not found: {rest[-1]}")
+        name, digest = found
+        print(json.dumps([{"configuration": {"descriptor": {"digest": digest}, "name": name},
+                           "id": digest.split(":")[-1], "variants": []}], indent=2))
+    elif sub in ("list", "ls"):
+        print("NAME  TAG  DIGEST")
+        for tag, info in state["images"].items():
+            print(f"{tag}  {info['digest'][:19]}")
+    else:
+        fail(f"fake: image {sub} is not allowed at run time", 2)
+
+
+def cmd_lifecycle(sub: str, args: list[str], argv: list[str]) -> None:
+    state = load()
+    sc = scenario()
+    record_call(argv, {"sub": sub})
+    names = [a for a in args if not a.startswith("-")]
+    flags = [a for a in args if a.startswith("-")]
+    if sub in ("kill", "stop"):
+        code = 0
+        for name in names:
+            cont = state["containers"].get(name)
+            if cont is None or cont["state"] != "running":
+                code = 1
+                continue
+            cont["state"] = "stopped"
+            if cont["rm"]:
+                state["containers"].pop(name)
+        save(state)
+        sys.exit(code)
+    if sub in ("rm", "delete"):
+        code = 0
+        for name in names:
+            cont = state["containers"].get(name)
+            if cont is None:
+                sys.stderr.write(f'Error: notFound: "container with ID {name} not found"\n')
+                code = 1
+            elif sc.get("fail_container_rm") and not sc.get("_failed_once"):
+                sys.stderr.write("Error: simulated rm failure\n")
+                code = 1
+            elif cont["state"] == "running" and not ({"-f", "--force"} & set(flags)):
+                sys.stderr.write(f"Error: container {name} is running\n")
+                code = 1
+            else:
+                state["containers"].pop(name)
+                print(name)
+        save(state)
+        sys.exit(code)
+    if sub == "inspect":
+        cont = state["containers"].get(names[-1])
+        if cont is None:
+            fail(f'notFound: "container with ID {names[-1]} not found"')
+        print(json.dumps([{"configuration": {"id": names[-1]}, "status": cont["state"]}]))
+        return
+    if sub in ("list", "ls"):
+        rows = [{"configuration": {"id": n, "network": c["network"]}, "status": c["state"]}
+                for n, c in state["containers"].items()
+                if c["state"] == "running" or "-a" in flags or "--all" in flags]
+        if "json" in args:
+            print(json.dumps(rows))
+        else:
+            print("ID  IMAGE  STATE")
+            for n, c in state["containers"].items():
+                print(f"{n}  {c['image']}  {c['state']}")
+        return
+    if sub == "start":
+        for name in names:
+            if name in state["containers"]:
+                state["containers"][name]["state"] = "running"
+        save(state)
+        return
+    fail(f"fake: unsupported {sub}", 2)
+
+
+def main() -> None:
+    argv = sys.argv[1:]
+    args = [a for a in argv if a != "--debug"]
+    STATE.mkdir(parents=True, exist_ok=True)
+    if not args:
+        fail("subcommand required", 2)
+    sub = args[0]
+    hang_key = sub if sub not in ("network", "volume", "image") or len(args) < 2 else f"{sub} {args[1]}"
+    if hang_key in scenario().get("hang_on", []):
+        record_call(argv, {"sub": hang_key})
+        time.sleep(60)
+        sys.exit(1)
+    if sub in ("--version", "-v"):
+        record_call(argv, {"sub": "version"})
+        print("container CLI version 1.7.1 (build: release, commit: fake)")
+        return
+    if sub == "run":
+        cmd_run(args[1:], argv)
+    elif sub == "create":
+        cmd_run(args[1:], argv, create_only=True)
+    elif sub == "exec":
+        cmd_exec(args[1:], argv)
+    elif sub in ("network", "n"):
+        cmd_network(args[1:], argv)
+    elif sub in ("volume", "v"):
+        cmd_volume(args[1:], argv)
+    elif sub in ("image", "i"):
+        cmd_image(args[1:], argv)
+    elif sub in ("kill", "stop", "rm", "delete", "inspect", "list", "ls", "start"):
+        cmd_lifecycle(sub, args[1:], argv)
+    elif sub == "system":
+        record_call(argv, {"sub": "system"})
+        print("status  running")
+    else:
+        record_call(argv, {"sub": sub})
+        fail(f"fake: {sub} is not allowed in these tests", 2)
+
+
+if __name__ == "__main__":
+    signal.signal(signal.SIGPIPE, signal.SIG_DFL)
+    main()

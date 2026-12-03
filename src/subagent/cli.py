@@ -515,6 +515,49 @@ def _print_table(rows: list[dict[str, Any]], args: argparse.Namespace) -> None:
         print("  ".join(cells[header].ljust(widths[header]) for header in headers))
 
 
+def cmd_vm(args: argparse.Namespace) -> int:
+    if args.vm_command != "install-pf":
+        print(f"error: unknown vm command {args.vm_command!r}", file=sys.stderr)
+        return 2
+    from .vm import (
+        PF_ANCHOR_INSTALL_PATH,
+        PF_PLIST_INSTALL_PATH,
+        VmConfig,
+        render_launchd_plist,
+        render_pf_anchor,
+    )
+
+    defaults = VmConfig()
+    slots = defaults.slots if args.slots is None else args.slots
+    port = defaults.proxy_port if args.proxy_port is None else args.proxy_port
+    try:
+        anchor = render_pf_anchor(slots, proxy_port=port)
+    except ValueError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+    out = Path(args.out).expanduser()
+    anchor_path = out / "com.apple.subagent"
+    plist_path = out / "com.subagent.pfanchor.plist"
+    if anchor_path.exists() or plist_path.exists():
+        print(f"error: refusing to overwrite files in {out}", file=sys.stderr)
+        return 1
+    try:
+        out.mkdir(parents=True, exist_ok=True)
+        anchor_path.write_text(anchor, encoding="utf-8")
+        plist_path.write_bytes(render_launchd_plist())
+    except OSError as exc:
+        print(f"error: cannot write the pf artefacts: {exc}", file=sys.stderr)
+        return 1
+    base = out.resolve()
+    print(f"sudo install -m 0644 -o root -g wheel {base}/com.apple.subagent "
+          f"{PF_ANCHOR_INSTALL_PATH}")
+    print(f"sudo install -m 0644 -o root -g wheel {base}/com.subagent.pfanchor.plist "
+          f"{PF_PLIST_INSTALL_PATH}")
+    print(f"sudo launchctl bootstrap system {PF_PLIST_INSTALL_PATH}")
+    print("sudo pfctl -a com.apple/subagent -sr")
+    return 0
+
+
 def cmd_doctor(args: argparse.Namespace) -> int:
     # Before the config is loaded: `load` reports a provider with no key, and a
     # health probe that sends one, from this process's environment.
@@ -1113,6 +1156,18 @@ def _parser() -> argparse.ArgumentParser:
     sub.add_parser("report", help="summarize a trace into tables and an HTML dashboard",
                    add_help=False)
 
+    vm_command = sub.add_parser("vm", help="container isolation helpers")
+    vm_sub = vm_command.add_subparsers(dest="vm_command", required=True)
+    install_pf = vm_sub.add_parser(
+        "install-pf", help="write the static pf anchor and its LaunchDaemon plist"
+    )
+    install_pf.add_argument("--out", metavar="DIR", required=True, type=Path,
+                            help="directory to write the two install artefacts into")
+    install_pf.add_argument("--slots", type=int, default=None,
+                            help="slot count (default: VmConfig.slots)")
+    install_pf.add_argument("--proxy-port", type=int, default=None,
+                            help="proxy port (default: VmConfig.proxy_port)")
+
     providers_command.register(sub)
     install_command.register(sub)
     from .graph.cli import add_graph_parser
@@ -1158,6 +1213,7 @@ def _run_loop_command(command: str, args: argparse.Namespace, raw: list[str],
     # configured shared pathname can be rebound by a respawned child and then
     # removed when the parent exits.
     if command == "run" and getattr(args, "run_id", None):
+        settings = dataclasses.replace(settings, run_id=args.run_id)
         approval_socket = config._approval_socket_path(
             settings.session_root / f"a{os.getpid():x}.sock"
         )
@@ -1220,6 +1276,8 @@ def main(argv: list[str] | None = None) -> int:
         return 2
     if args.command == "exec" and exec_argv is not None:
         args.argv = exec_argv
+    if args.command == "vm":
+        return cmd_vm(args)
     if args.command == "doctor":
         return cmd_doctor(args)
     if args.command == "lanes":

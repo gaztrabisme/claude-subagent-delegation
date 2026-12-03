@@ -7,6 +7,7 @@ import http.client
 import http.server
 import ipaddress
 import json
+import math
 import posixpath
 import re
 import socket
@@ -31,7 +32,72 @@ _STAT_KEYS = (
 _TRAVERSAL_TOKENS = ("..", "%2e", "%2f", "%5c", "\\", "//")
 _HOST_SKIP = {"content-length", "connection", "transfer-encoding", "keep-alive"}
 _MAX_USAGE_TOKENS = 10**9
+_MAX_JSON_INT = 1 << 64
+_MAX_JSON_INT_CHARS = len(str(_MAX_JSON_INT)) + 1
+_CAP_FIELDS = ("max_tokens", "max_completion_tokens", "max_output_tokens")
 _READ_CHUNK_BYTES = 64 * 1024
+
+
+def _has_unsupported_content_encoding(headers: Any) -> bool:
+    for name, value in headers.items():
+        if name.lower() != "content-encoding":
+            continue
+        for part in value.split(","):
+            coding = part.strip().lower()
+            if coding and coding != "identity":
+                return True
+    return False
+
+
+def _no_duplicate_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    obj: dict[str, Any] = {}
+    for key, value in pairs:
+        if key in obj:
+            raise ValueError(f"duplicate key: {key!r}")
+        obj[key] = value
+    return obj
+
+
+def _reject_json_constant(token: str) -> Any:
+    raise ValueError(f"invalid JSON constant: {token!r}")
+
+
+def _parse_json_int(token: str) -> int:
+    if len(token) > _MAX_JSON_INT_CHARS:
+        raise ValueError("integer literal too large")
+    val = int(token)
+    if abs(val) > _MAX_JSON_INT:
+        raise ValueError("integer literal out of range")
+    return val
+
+
+def _parse_json_float(token: str) -> float:
+    val = float(token)
+    if not math.isfinite(val):
+        raise ValueError(f"non-finite float: {token!r}")
+    return val
+
+
+def _parse_json_body(body: bytes) -> tuple[dict[str, Any], bytes]:
+    if body.startswith(b"\xef\xbb\xbf"):
+        raise ValueError("UTF-8 BOM is not allowed")
+    text = body.decode("utf-8")
+    payload = json.loads(
+        text,
+        object_pairs_hook=_no_duplicate_keys,
+        parse_constant=_reject_json_constant,
+        parse_int=_parse_json_int,
+        parse_float=_parse_json_float,
+    )
+    if not isinstance(payload, dict):
+        raise ValueError("top-level JSON value must be an object")
+    canonical = json.dumps(
+        payload,
+        separators=(",", ":"),
+        ensure_ascii=False,
+        allow_nan=False,
+    ).encode("utf-8")
+    return payload, canonical
 
 
 def _has_forbidden_path_char(path: str) -> bool:
@@ -44,15 +110,42 @@ def _valid_token_int(value: Any) -> int | None:
     return None
 
 
-def _declared_tokens(method: str, body: bytes, route: Route) -> int | None:
-    if method.upper() != "GET" and body:
-        try:
-            payload = json.loads(body.decode("utf-8"))
-        except (ValueError, RecursionError):
-            payload = None
-        if isinstance(payload, dict) and "max_tokens" in payload:
-            return _valid_token_int(payload["max_tokens"])
-    return _valid_token_int(route.default_max_tokens)
+def _declared_tokens(payload: dict[str, Any] | None, route: Route) -> int | None:
+    if payload is None:
+        return _valid_token_int(route.default_max_tokens)
+    caps: list[int] = []
+    for key in _CAP_FIELDS:
+        if key in payload:
+            val = _valid_token_int(payload[key])
+            if val is None:
+                return None
+            caps.append(val)
+    mult = 1
+    if "n" in payload:
+        n_val = _valid_token_int(payload["n"])
+        if n_val is None:
+            return None
+        if n_val > mult:
+            mult = n_val
+    if "generationConfig" in payload:
+        gen_cfg = payload["generationConfig"]
+        if not isinstance(gen_cfg, dict):
+            return None
+        if "maxOutputTokens" in gen_cfg:
+            val = _valid_token_int(gen_cfg["maxOutputTokens"])
+            if val is None:
+                return None
+            caps.append(val)
+        if "candidateCount" in gen_cfg:
+            c_val = _valid_token_int(gen_cfg["candidateCount"])
+            if c_val is None:
+                return None
+            if c_val > mult:
+                mult = c_val
+    base = max(caps) if caps else _valid_token_int(route.default_max_tokens)
+    if base is None:
+        return None
+    return base * mult
 
 
 def _usage_tokens(usage: Any) -> int | None:
@@ -405,6 +498,10 @@ class _BridgeHandler(http.server.BaseHTTPRequestHandler):
             self._deny(proxy, 403)
             return
 
+        if _has_unsupported_content_encoding(self.headers):
+            self._deny(proxy, 415)
+            return
+
         length = self._content_length()
         if length > proxy.max_request_bytes:
             self._oversized(proxy)
@@ -414,12 +511,16 @@ class _BridgeHandler(http.server.BaseHTTPRequestHandler):
             self._oversized(proxy)
             return
 
-        if not proxy._check_request_cap():
-            self.close_connection = True
-            self.send_error(429)
-            return
+        if body:
+            try:
+                payload, forward_body = _parse_json_body(body)
+            except (ValueError, RecursionError):
+                self._deny(proxy, 400)
+                return
+        else:
+            payload, forward_body = None, b""
 
-        declared = _declared_tokens(self.command, body, route)
+        declared = _declared_tokens(payload, route)
         if declared is None:
             self._deny(proxy, 400)
             return
@@ -429,7 +530,9 @@ class _BridgeHandler(http.server.BaseHTTPRequestHandler):
             self.send_error(429)
             return
 
-        self._forward(proxy, route, rel_path, parts.query, body, reserved=declared)
+        self._forward(
+            proxy, route, rel_path, parts.query, forward_body, reserved=declared
+        )
 
     def _deny(self, proxy: BridgeProxy, status: int) -> None:
         proxy._bump("requests_denied")
@@ -546,6 +649,8 @@ class _BridgeHandler(http.server.BaseHTTPRequestHandler):
             else:
                 conn = http.client.HTTPConnection(host, port, timeout=30)
             headers = self._filtered_request_headers(route, parts.netloc)
+            if body:
+                headers["Content-Length"] = str(len(body))
             conn.request(self.command, path, body=body, headers=headers)
             response = conn.getresponse()
             resp_headers = list(response.headers.items())

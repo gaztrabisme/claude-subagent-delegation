@@ -57,6 +57,9 @@ _SECRET_PATTERNS: tuple[re.Pattern[bytes], ...] = (
 _NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
 _DIR_FLAGS = os.O_RDONLY | os.O_DIRECTORY | _NOFOLLOW
 
+# Exactly the temp names _stage_write creates: "." + pid + "." + 16 hex + ".tmp".
+_STALE_TEMP_RE = re.compile(r"^\.\d+\.[0-9a-f]{16}\.tmp$")
+
 
 class StagingError(Exception):
     pass
@@ -509,6 +512,29 @@ def _stage_write(root_fd: int, item: _Item, parts: Sequence[str]) -> tuple[int, 
         os.close(source_fd)
 
 
+def _sweep_stale_temps(root_fd: int, parts: Sequence[str]) -> None:
+    """Remove only our own stale temp files from the target's dst directory.
+
+    The name must match _stage_write's exact pattern; every look-alike
+    (``.env.tmp``, ``.cache.tmp``, a different pid/hex shape, ...) is left alone.
+    ``unlink`` never follows symlinks and only removes non-directories.
+    """
+    try:
+        parent_fd = _open_parent(root_fd, parts, create=False)
+    except OSError:
+        return
+    try:
+        with os.scandir(parent_fd) as scanned:
+            stale = [
+                entry.name for entry in scanned if _STALE_TEMP_RE.fullmatch(entry.name)
+            ]
+        for name in stale:
+            with suppress(OSError):
+                os.unlink(name, dir_fd=parent_fd)
+    finally:
+        os.close(parent_fd)
+
+
 def _refuse_unsafe_target(root_fd: int, parts: Sequence[str]) -> None:
     try:
         parent_fd = _open_parent(root_fd, parts, create=False)
@@ -883,12 +909,18 @@ def copy_out(
         except OSError:
             return False
 
+    # Sweep our own stale temps before writing, only in the directories a write
+    # will land in. Nothing else in dst is touched.
+    for parent in sorted({tuple(rel.split("/")) for rel in writes}):
+        _sweep_stale_temps(root_fd, parent)
+
     try:
         for rel in early:
             run_delete(rel)
         for rel in writes:
             parts = rel.split("/")
             old_rel = paired_old.get(rel)
+            new_file = old_rel is None and rel not in known
             try:
                 parent_fd, temp_name = _stage_write(root_fd, current[rel], parts)
             except OSError as exc:
@@ -900,13 +932,27 @@ def copy_out(
                 _refuse_unsafe_target(root_fd, parts)
                 if old_rel is not None:
                     renamed = _rename_fold(root_fd, old_rel.split("/"), parts)
-                os.replace(
-                    temp_name,
-                    parts[-1],
-                    src_dir_fd=parent_fd,
-                    dst_dir_fd=parent_fd,
-                )
-                committed = True
+                if new_file:
+                    # Atomic no-replace move: EEXIST means a host file appeared
+                    # in the window, so refuse and leave it untouched.
+                    os.link(
+                        temp_name,
+                        parts[-1],
+                        src_dir_fd=parent_fd,
+                        dst_dir_fd=parent_fd,
+                        follow_symlinks=False,
+                    )
+                    committed = True
+                    with suppress(OSError):
+                        os.unlink(temp_name, dir_fd=parent_fd)
+                else:
+                    os.replace(
+                        temp_name,
+                        parts[-1],
+                        src_dir_fd=parent_fd,
+                        dst_dir_fd=parent_fd,
+                    )
+                    committed = True
             except OSError as exc:
                 if not committed:
                     restored = (

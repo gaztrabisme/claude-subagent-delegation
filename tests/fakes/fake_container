@@ -167,15 +167,36 @@ def safe_extract(data: bytes, target: Path) -> None:
                 os.chmod(dest, member.mode & 0o777)
 
 
+def real_tar(src: Path) -> bytes:
+    """The archive production would get: `tar -cf - -C <dir> .` by the real bsdtar."""
+    import subprocess
+
+    env = {"PATH": "/usr/bin:/bin", "COPYFILE_DISABLE": "1"}
+    done = subprocess.run(["/usr/bin/tar", "-cf", "-", "--no-xattrs", "-C", str(src), "."],
+                          capture_output=True, env=env, check=True)
+    return done.stdout
+
+
 def make_tar(src: Path, extra: list[dict]) -> bytes:
+    style = scenario().get("tar_style", "bare")
+    if style == "real":
+        return real_tar(src)
     buf = io.BytesIO()
     omit = set(scenario().get("omit_members", []))
     with tarfile.open(fileobj=buf, mode="w:") as tar:
+        if style == "dot":
+            # Real tar names every member ./path, directories end in a slash, and the
+            # archive starts with a root entry.
+            root = tarfile.TarInfo("./")
+            root.type = tarfile.DIRTYPE
+            root.mode = 0o755
+            tar.addfile(root)
         if src.is_dir():
             for path in sorted(src.rglob("*")):
-                if str(path.relative_to(src)) in omit:
+                rel = str(path.relative_to(src))
+                if rel in omit:
                     continue
-                tar.add(path, arcname=str(path.relative_to(src)), recursive=False)
+                tar.add(path, arcname=("./" + rel) if style == "dot" else rel, recursive=False)
         for item in extra:
             info = tarfile.TarInfo(item["name"])
             if item.get("type") == "symlink":
@@ -184,6 +205,10 @@ def make_tar(src: Path, extra: list[dict]) -> bytes:
                 tar.addfile(info)
             elif item.get("type") == "fifo":
                 info.type = tarfile.FIFOTYPE
+                tar.addfile(info)
+            elif item.get("type") == "dir":
+                info.type = tarfile.DIRTYPE
+                info.mode = 0o755
                 tar.addfile(info)
             elif item.get("type") == "hardlink":
                 info.type = tarfile.LNKTYPE

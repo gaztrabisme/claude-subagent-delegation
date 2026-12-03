@@ -59,9 +59,13 @@ _DIR_FLAGS = os.O_RDONLY | os.O_DIRECTORY | _NOFOLLOW
 
 # Exactly the temp names _stage_write creates: "." + pid + "." + 16 hex + ".tmp".
 _STALE_TEMP_RE = re.compile(r"^\.\d+\.[0-9a-f]{16}\.tmp$")
+# Hard-link probes. They are extra links to data we already own, so a crash-left
+# one is safe to sweep; _own_entry_name also keeps copy_in from staging one.
+_PROBE_RE = re.compile(r"^\.\d+\.[0-9a-f]{16}\.(?:linkprobe|probe)$")
 # Moved-aside baseline data. Deliberately distinct from _STALE_TEMP_RE: these
 # hold host data, so a crash leaving one must never be swept automatically.
 _HOLD_RE = re.compile(r"^\.\d+\.[0-9a-f]{16}\.hold$")
+_SWEEP_RE = re.compile(r"^\.\d+\.[0-9a-f]{16}\.(?:tmp|linkprobe|probe)$")
 
 _HOST_CHANGED = "changed on host since copy_in"
 
@@ -74,8 +78,12 @@ _NO_HARDLINK_ERRNOS = {
 
 
 def _own_entry_name(name: str) -> bool:
-    """Whether *name* is one of our own crash-left temp/hold names."""
-    return bool(_STALE_TEMP_RE.fullmatch(name) or _HOLD_RE.fullmatch(name))
+    """Whether *name* is one of our own crash-left temp/hold/probe names."""
+    return bool(
+        _STALE_TEMP_RE.fullmatch(name)
+        or _PROBE_RE.fullmatch(name)
+        or _HOLD_RE.fullmatch(name)
+    )
 
 
 class StagingError(Exception):
@@ -760,6 +768,38 @@ def _held_matches(held: _Held, base: ManifestEntry) -> bool:
     return digest == base.sha256
 
 
+def _held_still_matches(held: _Held, base: ManifestEntry) -> bool:
+    """Re-check the held inode immediately before the hold is dropped.
+
+    A host process may keep a writable descriptor to the baseline inode open
+    and append through it after the manifest hash. A fresh hash detects those
+    bytes; the fstat pair rejects a hash that raced a concurrent write.
+    """
+    if base.kind != "file":
+        return False
+    try:
+        fd = os.open(
+            held.name,
+            os.O_RDONLY | _NOFOLLOW | os.O_NONBLOCK,
+            dir_fd=held.parent_fd,
+        )
+    except OSError:
+        return False
+    try:
+        before = os.fstat(fd)
+        if not stat.S_ISREG(before.st_mode):
+            return False
+        digest, _ = _hash_fd(fd)
+        after = os.fstat(fd)
+    except OSError:
+        return False
+    finally:
+        os.close(fd)
+    identity_before = (before.st_dev, before.st_ino, before.st_size, before.st_mtime_ns)
+    identity_after = (after.st_dev, after.st_ino, after.st_size, after.st_mtime_ns)
+    return identity_before == identity_after and digest == base.sha256
+
+
 def _restore_conflict(
     held: _Held, target: str
 ) -> tuple[bool, list[str]]:
@@ -815,10 +855,39 @@ def _restore_held(
     return True, []
 
 
+def _finish_held(
+    held: _Held, parts: Sequence[str], base: ManifestEntry
+) -> tuple[bool, list[str]]:
+    """Drop an unchanged hold; if it changed, keep its late bytes visible.
+
+    Returns ``(unchanged, leftovers)``. When the held inode still matches the
+    copy_in hash it is unlinked and ``(True, [])`` is returned. If late bytes
+    landed through a host descriptor, the hold is never unlinked: it goes back
+    to its own name when that is free, otherwise to a reported
+    ``<name>.subagent-conflict-<hex>`` name.
+    """
+    if _held_still_matches(held, base):
+        try:
+            os.unlink(held.name, dir_fd=held.parent_fd)
+        except OSError:
+            return True, [held.name]
+        return True, []
+    _, leftovers = _restore_held(held, parts)
+    return False, leftovers
+
+
 def _host_changed_reason(exc: _HostChanged) -> str:
     if not exc.leftovers:
         return _HOST_CHANGED
     return f"{_HOST_CHANGED}; previous content kept as {', '.join(exc.leftovers)}"
+
+
+def _refusal_with_leftovers(exc: OSError, leftovers: Sequence[str]) -> str:
+    """The real refusal reason, plus the names where previous content was kept."""
+    reason = _refusal_reason(exc)
+    if leftovers:
+        return f"{reason}; previous content kept as {', '.join(leftovers)}"
+    return reason
 
 
 def _leftover_rel(rel: str, name: str) -> str:
@@ -848,8 +917,14 @@ def _hold_baseline(root_fd: int, rel: str, base: ManifestEntry) -> _Held:
     raise _HostChanged(leftovers)
 
 
-def _delete_baseline(root_fd: int, rel: str, base: ManifestEntry) -> bool:
-    """Delete a baseline file only after proving it is still the baseline one."""
+def _delete_baseline(
+    root_fd: int, rel: str, base: ManifestEntry
+) -> tuple[bool, list[str]]:
+    """Delete a baseline file only after proving it is still the baseline one.
+
+    Returns ``(deleted, leftover_names)``. Any hold that changed while it was
+    held is put back or copied to a reported conflict name, never unlinked.
+    """
     parts = rel.split("/")
     try:
         held = _hold_target(root_fd, parts)
@@ -858,7 +933,7 @@ def _delete_baseline(root_fd: int, rel: str, base: ManifestEntry) -> bool:
             raise _HostChanged() from exc
         raise
     if held is None:
-        return False
+        return False, []
     try:
         if not _held_matches(held, base):
             _, leftovers = _restore_held(held, parts)
@@ -867,33 +942,34 @@ def _delete_baseline(root_fd: int, rel: str, base: ManifestEntry) -> bool:
         # host save that landed after the hold and lets a test/observer see the
         # target operation, without ever unlinking the target by name.
         try:
-            _link_no_replace(held.name, parts[-1], held.parent_fd)
+            leftover_first = _link_no_replace(held.name, parts[-1], held.parent_fd)
         except FileExistsError:
             # A host file now owns the target name; keep it and drop the old
-            # baseline copy we had moved aside.
-            with suppress(OSError):
-                os.unlink(held.name, dir_fd=held.parent_fd)
-            raise _HostChanged() from None
+            # baseline copy we had moved aside, unless late bytes changed it.
+            _, leftovers = _finish_held(held, parts, base)
+            raise _HostChanged(leftovers) from None
         except (NotImplementedError, OSError):
             # No hard links: remove the held baseline directly, after checking
             # that no host file has reappeared at the target name.
             if _stat_target(root_fd, parts) is not None:
-                with suppress(OSError):
-                    os.unlink(held.name, dir_fd=held.parent_fd)
-                raise _HostChanged() from None
-            os.unlink(held.name, dir_fd=held.parent_fd)
-            return True
+                _, leftovers = _finish_held(held, parts, base)
+                raise _HostChanged(leftovers) from None
+            unchanged, leftovers = _finish_held(held, parts, base)
+            if not unchanged:
+                raise _HostChanged(leftovers) from None
+            return True, leftovers
         # The target names the baseline again. Remove it with a second atomic
         # hold so a host save cannot be deleted by name.
         held_again = _hold_target(root_fd, parts)
         if held_again is None:
-            return True
+            return True, [leftover_first] if leftover_first is not None else []
         try:
-            if not _held_matches(held_again, base):
-                _, leftovers = _restore_held(held_again, parts)
+            unchanged, leftovers = _finish_held(held_again, parts, base)
+            if leftover_first is not None:
+                leftovers.append(leftover_first)
+            if not unchanged:
                 raise _HostChanged(leftovers)
-            os.unlink(held_again.name, dir_fd=held_again.parent_fd)
-            return True
+            return True, leftovers
         finally:
             os.close(held_again.parent_fd)
     finally:
@@ -920,25 +996,27 @@ def _report_previous_holds(root_fd: int, parts: Sequence[str]) -> list[str]:
     return found
 
 
-def _sweep_stale_temps(root_fd: int, parts: Sequence[str]) -> None:
-    """Remove only our own stale temp files from the target's dst directory.
+def _sweep_stale_temps(root_fd: int, parts: Sequence[str]) -> list[str]:
+    """Remove only our own stale temp/probe names from the target's directory.
 
-    The name must match _stage_write's exact pattern; every look-alike
+    The name must match a private shape we create exactly; every look-alike
     (``.env.tmp``, ``.cache.tmp``, a different pid/hex shape, ...) is left alone.
-    ``unlink`` never follows symlinks and only removes non-directories.
+    ``unlink`` never follows symlinks and only removes non-directories. Returns
+    the names that were present, for the caller's hard-stop reporting.
     """
     try:
         parent_fd = _open_parent(root_fd, parts, create=False)
     except OSError:
-        return
+        return []
     try:
         with os.scandir(parent_fd) as scanned:
             stale = [
-                entry.name for entry in scanned if _STALE_TEMP_RE.fullmatch(entry.name)
+                entry.name for entry in scanned if _SWEEP_RE.fullmatch(entry.name)
             ]
         for name in stale:
             with suppress(OSError):
                 os.unlink(name, dir_fd=parent_fd)
+        return stale
     finally:
         os.close(parent_fd)
 
@@ -1253,7 +1331,9 @@ def copy_out(
 
     def run_delete(rel: str) -> None:
         try:
-            if _delete_baseline(root_fd, rel, known[rel]):
+            deleted, leftovers = _delete_baseline(root_fd, rel, known[rel])
+            note_leftovers(rel, leftovers)
+            if deleted:
                 report.applied.append(rel)
         except _HostChanged as exc:
             note_leftovers(rel, exc.leftovers)
@@ -1286,17 +1366,22 @@ def copy_out(
         return leftovers
 
     # Report held-aside host data from an earlier crash and sweep only our own
-    # stale .tmp files. Nothing else in dst is touched.
+    # stale .tmp/probe names. Nothing else in dst is touched. A directory that
+    # held a stale .tmp is remembered: if a new-file commit is then refused at
+    # an existing name, that file is reported as a possible hard-stop partial.
     parents = sorted(
         {tuple(rel.split("/")) for rel in writes}
         | {tuple(rel.split("/")) for rel in deletes}
         | {tuple(rel.split("/")) for rel in paired_old.values()}
     )
+    stale_tmp_dirs: set[tuple[str, ...]] = set()
     for parent in parents:
         for leftover in _report_previous_holds(root_fd, parent):
             if leftover not in report.leftovers:
                 report.leftovers.append(leftover)
-        _sweep_stale_temps(root_fd, parent)
+        swept = _sweep_stale_temps(root_fd, parent)
+        if any(_STALE_TEMP_RE.fullmatch(name) for name in swept):
+            stale_tmp_dirs.add(tuple(parent[:-1]))
 
     try:
         for rel in early:
@@ -1326,12 +1411,7 @@ def copy_out(
                     if held is not None and baseline_rel is not None:
                         _, leftovers = _restore_held(held, baseline_rel.split("/"))
                     note_leftovers(baseline_rel or rel, leftovers)
-                    refuse_write(
-                        rel,
-                        _host_changed_reason(_HostChanged(leftovers))
-                        if leftovers
-                        else _refusal_reason(exc),
-                    )
+                    refuse_write(rel, _refusal_with_leftovers(exc, leftovers))
                     continue
                 except BaseException:
                     if held is not None and baseline_rel is not None:
@@ -1373,11 +1453,18 @@ def copy_out(
                         # name; report it and leave whatever is there.
                         if created[0]:
                             note_path(rel)
+                        # A new name that already exists in a directory holding
+                        # a stale .tmp may be a hard-stop partial of ours: keep
+                        # it untouched and report it, never delete or replace it.
+                        if (
+                            baseline_rel is None
+                            and exc.errno == errno.EEXIST
+                            and tuple(parts[:-1]) in stale_tmp_dirs
+                        ):
+                            note_path(rel)
                         if leftovers:
                             note_leftovers(baseline_rel or rel, leftovers)
-                            refuse_write(
-                                rel, _host_changed_reason(_HostChanged(leftovers))
-                            )
+                            refuse_write(rel, _refusal_with_leftovers(exc, leftovers))
                         elif held is not None and exc.errno == errno.EEXIST:
                             refuse_write(rel, _HOST_CHANGED)
                         else:
@@ -1394,11 +1481,19 @@ def copy_out(
                     raise
                 finally:
                     os.close(parent_fd)
-                if held is not None:
-                    try:
-                        os.unlink(held.name, dir_fd=held.parent_fd)
-                    except OSError:
-                        note_leftover(baseline_rel or rel, held.name)
+                if held is not None and baseline_rel is not None:
+                    # Re-check the held inode immediately before dropping it: a
+                    # host descriptor opened before the hold can still append
+                    # in place. If it did, keep those bytes visible at a
+                    # reported conflict name instead of unlinking them.
+                    unchanged, leftovers = _finish_held(
+                        held, baseline_rel.split("/"), known[baseline_rel]
+                    )
+                    if not unchanged and not leftovers:
+                        # The late bytes went back to their own free name; name
+                        # that path so the change is reported, not silent.
+                        leftovers = [baseline_rel.rsplit("/", 1)[-1]]
+                    note_leftovers(baseline_rel or rel, leftovers)
                 if old_rel is not None:
                     report.applied.append(old_rel)
                 report.applied.append(rel)

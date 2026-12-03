@@ -86,6 +86,11 @@ REQUIRED["vm"] = {
     "elapsed_seconds",
 }
 
+# PROBE-1: every lane probe attempt writes one record (additive, schema 3).
+REQUIRED["probe"] = {
+    "lane", "mode", "outcome", "tokens", "cost", "reason", "elapsed_seconds",
+}
+
 UAT_KEYS = {"row", "label", "kind", "command", "passed", "output_tail"}
 
 

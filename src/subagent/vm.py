@@ -658,6 +658,9 @@ class AppleContainerBackend:
         self.worktrees = worktrees
         self._active_process: subprocess.Popen[bytes] | None = None
         self._active_name: str | None = None
+        # Set by cancel(): a container operation that has not spawned yet must
+        # not start, and one already running is killed by _active_process.
+        self._cancelled = threading.Event()
 
     # --- process plumbing -------------------------------------------------
 
@@ -1116,13 +1119,22 @@ class AppleContainerBackend:
         return GateResult(digest, probe.subnet, probe.gateway)
 
     def cancel(self) -> None:
-        """Kill the container run this backend currently has attached, if any."""
+        """Kill the container run this backend currently has attached, if any.
+
+        The flag also makes a later ``run``/``verify``/copy refuse to spawn:
+        cancel can land between the caller's check and the process start.
+        """
+        self._cancelled.set()
         process, name = self._active_process, self._active_name
         if process is not None and process.poll() is None:
             with contextlib.suppress(OSError):
                 process.kill()
         if name is not None:
             self._stop_by_name(name)
+
+    def _check_cancelled(self) -> None:
+        if self._cancelled.is_set():
+            raise IsolationError("cancelled", "container operation was cancelled")
 
     def _gate_call(self, vm: VmSlot, *, network: bool, canary: bool) -> GateResult:
         started = time.monotonic()
@@ -1337,6 +1349,7 @@ class AppleContainerBackend:
     def _execute(
         self, vm: VmSlot, name: str, argv: Sequence[str], timeout: float | None
     ) -> RunResult:
+        self._check_cancelled()
         path = self._cli_path()
         try:
             process = subprocess.Popen(
@@ -1389,6 +1402,7 @@ class AppleContainerBackend:
         timeout: float | None = None,
     ) -> RunResult:
         started = time.monotonic()
+        self._check_cancelled()
         caller = dict(env or {})
         try:
             self._check_env(caller)
@@ -1431,6 +1445,7 @@ class AppleContainerBackend:
         timeout: float | None = None,
     ) -> RunResult:
         started = time.monotonic()
+        self._check_cancelled()
         caller = dict(env or {})
         try:
             self._check_env(caller)
@@ -1495,12 +1510,14 @@ class AppleContainerBackend:
 
     def copy_in(self, vm: VmSlot) -> staging.Manifest:
         started = time.monotonic()
+        self._check_cancelled()
         stage: Path | None = None
         helper = _xfer_name(vm.slot)
         try:
             stage = self._temp_dir()
             manifest = staging.copy_in(vm.worktree, stage)
             gate = self._gate(vm, network=False, canary=False)
+            self._check_cancelled()
             try:
                 self._start_helper(vm, helper)
                 self._checked(
@@ -1559,6 +1576,7 @@ class AppleContainerBackend:
         protected: Sequence[str] = (),
     ) -> staging.CopyOutReport:
         started = time.monotonic()
+        self._check_cancelled()
 
         def refuse(exc: IsolationError) -> None:
             self._trace(
@@ -1609,10 +1627,18 @@ class AppleContainerBackend:
             finally:
                 self._remove_container(helper)
             if protected:
+                # Every baseline path matching a protected pattern is refused,
+                # whether or not it still exists in the volume. Otherwise a
+                # worker's delete/rename would arrive as a delete of the host
+                # file (r1 finding 2).
+                for rel in vm.baseline:
+                    if any(staging._glob_match(rel, pattern) for pattern in protected):
+                        refused.setdefault(rel, "path is protected by the loop")
                 for entry in sorted(stage.rglob("*")):
                     rel = entry.relative_to(stage).as_posix()
                     if any(staging._glob_match(rel, pattern) for pattern in protected):
                         refused.setdefault(rel, "path is protected by the loop")
+            self._check_cancelled()
             report = staging.copy_out(
                 stage,
                 vm.worktree,
@@ -1654,6 +1680,118 @@ class AppleContainerBackend:
             elapsed=time.monotonic() - started, secret=vm.slot_token,
         )
         return report
+
+    # --- verification against the host's locked files (P3 r2) -------------
+
+    def restore_protected(
+        self, vm: VmSlot, protected: Sequence[str]
+    ) -> None:
+        """Replace the volume's protected paths with the host worktree's copies.
+
+        A worker may rewrite, delete, rename or add a protected file inside the
+        volume. Verification must still read the locked files as they are on
+        the host, so the volume is staged on the host, every protected path is
+        pruned and refilled from the current host worktree, and the volume is
+        replaced from that stage. Unprotected worker work is preserved and is
+        therefore still what the acceptance command tests.
+        """
+        if not protected:
+            return
+        self._check_cancelled()
+        stage_root = self._temp_dir()
+        helper = _xfer_name(vm.slot)
+        try:
+            stage = stage_root / "stage"
+            archive = stage_root / "volume.tar"
+            self._gate(vm, network=False, canary=False)
+            self._check_cancelled()
+            try:
+                self._start_helper(vm, helper)
+                code, err = self._run_cli_to_file(
+                    ["exec", helper, "tar", "-cf", "-", "-C", "/workspace", "."],
+                    archive,
+                    cap=self.config.copy_out_max_bytes,
+                )
+                if code != 0:
+                    raise IsolationError(
+                        "copy_out_failed", _decode(err).strip() or f"exit {code}"
+                    )
+                _extract_host_tar(
+                    archive,
+                    stage,
+                    max_member_bytes=staging.DEFAULT_MAX_FILE_BYTES,
+                    max_total_bytes=self.config.copy_out_max_bytes,
+                    baseline=vm.baseline,
+                )
+                self._prune_protected(stage, protected)
+                self._overlay_protected(vm.worktree, stage, vm.baseline, protected)
+                self._check_cancelled()
+                self._checked(
+                    ["exec", helper, "find", "/workspace", "-mindepth", "1", "-delete"],
+                    "copy_in_failed",
+                )
+                self._checked(
+                    ["exec", "-i", helper, "tar", "-xf", "-", "-C", "/workspace"],
+                    "copy_in_failed",
+                    data=_tar_dir(stage),
+                )
+                self._checked(
+                    ["exec", helper, "chown", "-R", self.config.user, "/workspace"],
+                    "copy_in_failed",
+                )
+            finally:
+                self._remove_container(helper)
+        finally:
+            shutil.rmtree(stage_root, ignore_errors=True)
+
+    @staticmethod
+    def _prune_protected(stage: Path, protected: Sequence[str]) -> None:
+        """Drop every protected path (files, directories, worker additions)."""
+        for entry in sorted(stage.rglob("*"), key=lambda p: len(p.parts), reverse=True):
+            rel = entry.relative_to(stage).as_posix()
+            if not any(staging._glob_match(rel, pattern) for pattern in protected):
+                continue
+            if entry.is_dir() and not entry.is_symlink():
+                shutil.rmtree(entry, ignore_errors=True)
+            else:
+                with contextlib.suppress(OSError):
+                    entry.unlink()
+
+    @staticmethod
+    def _overlay_protected(
+        source: Path,
+        stage: Path,
+        baseline: staging.Manifest | None,
+        protected: Sequence[str],
+    ) -> None:
+        """Copy the host's protected files over the staged volume."""
+        if baseline is None:
+            return
+        try:
+            root = Path(source).resolve()
+        except OSError as exc:
+            raise IsolationError(
+                "copy_in_failed", f"cannot resolve the worktree: {exc}"
+            ) from exc
+        for rel in baseline:
+            if not any(staging._glob_match(rel, pattern) for pattern in protected):
+                continue
+            candidate = root / rel
+            try:
+                if candidate.is_symlink():
+                    continue
+                resolved = candidate.resolve()
+                if resolved != root and root not in resolved.parents:
+                    continue
+                if not resolved.is_file():
+                    continue
+                target = stage / rel
+                target.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(resolved, target)
+            except OSError as exc:
+                raise IsolationError(
+                    "copy_in_failed", f"cannot restore {rel}: {exc}"
+                ) from exc
 
     def bridge_proxy(
         self,

@@ -1037,6 +1037,7 @@ class Agent:
         released_agents: list[str] | None = None,
         on_close: Callable[[str], None] | None = None,
         adapter_owner: Any = None,
+        worktrees: Any = None,
     ):
         # Holder of the adapter relays this agent takes; released by its Registry.
         self.adapter_owner = adapter_owner
@@ -1082,6 +1083,9 @@ class Agent:
         self.workspace = workspace
         self.model = model
         self.settings = settings
+        # Caller-owned package-worktree registry for a container copy_out. When
+        # None, the driver keeps the r1 linked-worktree heuristic.
+        self.worktrees = worktrees
         self._on_close = on_close
         self._egress_proxy: EgressProxy | None = None
         self._egress_port: int | None = None
@@ -2042,6 +2046,13 @@ class Agent:
     def _remaining_seconds(run: Run) -> float | None:
         return None if run.deadline is None else max(0.0, run.deadline - _now())
 
+    def _verification_timeout(self, run: Run) -> float:
+        """The same cap the host verifier uses: verify_timeout or the budget."""
+        remaining = self._remaining_seconds(run)
+        if remaining is None or remaining <= 0:
+            return self.settings.verify_timeout
+        return max(0.0, min(self.settings.verify_timeout, remaining))
+
     def _execute_container(self, run: Run) -> None:
         """One container-lane run: gate, worker, offline verify, registered copy_out.
 
@@ -2070,10 +2081,24 @@ class Agent:
             self._run_pre_verify(run)
             self._finish(run)
 
-        refused = self._container_worktree_refusal()
-        if refused is not None:
-            fail(*refused)
-            return
+        caller_registry = self.worktrees
+        if caller_registry is not None:
+            # The caller (whatever creates package worktrees) owns the
+            # registry. A run may only read it; it never registers itself.
+            if self.workspace not in caller_registry:
+                fail(
+                    "worktree_not_registered",
+                    f"{self.workspace} is not a registered package worktree",
+                )
+                return
+            registry = caller_registry
+        else:
+            refused = self._container_worktree_refusal()
+            if refused is not None:
+                fail(*refused)
+                return
+            registry = WorktreeRegistry()
+            registry.register(self.workspace)
         if not cfg.base_url:
             fail("no_base_url", "container lanes need a provider base URL")
             return
@@ -2087,10 +2112,6 @@ class Agent:
             self._finish(run)
             return
 
-        registry = getattr(self, "_worktree_registry", None)
-        if registry is None:
-            registry = self._worktree_registry = WorktreeRegistry()
-        registry.register(self.workspace)
         backend = AppleContainerBackend(
             self.settings.vm, trace=self.trace, worktrees=registry
         )
@@ -2112,29 +2133,32 @@ class Agent:
                     raise
             if vm is None:
                 raise IsolationError("slot_in_use", "every slot is in use")
+            # Hold the slot for the whole lifetime (copy_in, worker, verify,
+            # copy_out) so close() reaches every phase, not only the worker.
+            with self._dispatch_lock:
+                if self._closing:
+                    return
+                self._current = container_driver.ContainerRun(backend)
             backend.check_spawn(vm)
             backend.copy_in(vm)
+            if self._closing:
+                return
             route = container_driver.worker_route(cfg)
             proxy = backend.bridge_proxy(
                 vm, [route], **container_driver.PROXY_CAPS
             )
             proxy.start()
+            if self._closing:
+                return
             argv = container_driver.worker_argv(
                 cfg, self.settings, run.prompt, self.model,
                 resume=self.session_id,
                 max_steps=self._step_limit_for(run, cfg),
             )
             env = container_driver.worker_env(cfg, self.settings)
-            with self._dispatch_lock:
-                if self._closing:
-                    return
-                self._current = container_driver.ContainerRun(backend)
-            try:
-                result = backend.run(
-                    vm, argv, env=env, timeout=self._remaining_seconds(run)
-                )
-            finally:
-                self._current = None
+            result = backend.run(
+                vm, argv, env=env, timeout=self._remaining_seconds(run)
+            )
             meter = _Meter(0, _now())
             for event in container_driver.parse_events(result):
                 meter.see(event, _now())
@@ -2145,13 +2169,24 @@ class Agent:
                 return
 
             run.phase = PHASE_VERIFYING
+            protected: list[str] = []
+            try:
+                profile = detect_tests(self.workspace, self.settings.loop)
+                protected = list(dict.fromkeys(profile.get("test_globs") or ()))
+            except Exception:  # noqa: BLE001 - protection falls back to config
+                protected = list(self.settings.loop.extra_protected)
             command = run.verification or self.delegate_verification or ""
             if command:
+                # Verification is against the locked files as they are on the
+                # host, never the worker's copies (r1 finding 1).
+                backend.restore_protected(vm, protected)
+                if self._closing or run.trip or run.state in TERMINAL_STATES:
+                    return
                 started = time.time()
                 checked = backend.verify(
                     dataclasses.replace(vm, image_tag=verify_tag),
                     ["sh", "-c", command],
-                    timeout=self._remaining_seconds(run),
+                    timeout=self._verification_timeout(run),
                 )
                 output = (checked.stdout + checked.stderr).strip()
                 passed = checked.exit_code == 0
@@ -2171,12 +2206,10 @@ class Agent:
                     "", False, "no verification command was given"
                 )
 
-            protected: list[str] = []
-            try:
-                profile = detect_tests(self.workspace, self.settings.loop)
-                protected = list(dict.fromkeys(profile.get("test_globs") or ()))
-            except Exception:  # noqa: BLE001 - protection falls back to config
-                protected = list(self.settings.loop.extra_protected)
+            # A cancel before this point must never write the worker's files to
+            # the host (r1 note 3 / r2 requirement 3).
+            if self._closing or run.trip or run.state in TERMINAL_STATES:
+                return
             backend.copy_out(vm, allowed_write_paths=["**"], protected=protected)
             if run.state == WORKING:
                 run.state = (
@@ -3166,9 +3199,13 @@ class Registry:
         trace: Trace | None = None,
         telemetry: Telemetry | None = None,
         entry: str = "mcp",
+        worktrees: Any = None,
     ):
         self.settings = settings
         self.entry = entry
+        # Owned by whatever creates package worktrees. Container runs only read
+        # it (membership), so that a run cannot authorise its own copy_out.
+        self.worktrees = worktrees
         self.trace = trace if trace is not None else open_trace(
             settings.trace, settings.session_root
         )
@@ -3523,6 +3560,7 @@ class Registry:
                         released_agents=released,
                         on_close=self._agent_closed,
                         adapter_owner=self._adapter_owner,
+                        worktrees=self.worktrees,
                     )
                     self._agents[claimed] = agent
                     return agent
@@ -3649,6 +3687,7 @@ class Registry:
                 entry=self.entry,
                 on_close=self._agent_closed,
                 adapter_owner=self._adapter_owner,
+                worktrees=self.worktrees,
             )
             session_id = record.get("session_id")
             if session_id:

@@ -375,6 +375,16 @@ def _glob_match(path: str, pattern: str) -> bool:
     return walk(0, 0)
 
 
+def _glob_match_folded(path: str, pattern: str) -> bool:
+    """`_glob_match` on the host's fold model: NFC then casefold.
+
+    Protected paths must match the way the host filesystem would: a worker
+    that adds ``CONFTEST.PY`` or an NFD spelling of a protected name must
+    still be refused on a case- and normalisation-insensitive volume.
+    """
+    return _glob_match(_casefolded_name(path), _casefolded_name(pattern))
+
+
 def _valid_rel(path: str) -> bool:
     if not path or path.startswith("/"):
         return False

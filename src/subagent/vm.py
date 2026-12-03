@@ -1725,7 +1725,7 @@ class AppleContainerBackend:
                 # refusal, so a run that restored it reports nothing (r3 item 1).
                 for rel, entry in vm.baseline.entries.items():
                     if not any(
-                        staging._glob_match(rel, pattern) for pattern in protected
+                        staging._glob_match_folded(rel, pattern) for pattern in protected
                     ):
                         continue
                     if rel in unchanged:
@@ -1741,7 +1741,7 @@ class AppleContainerBackend:
                     if rel in vm.baseline.entries:
                         continue
                     if any(
-                        staging._glob_match(rel, pattern) for pattern in protected
+                        staging._glob_match_folded(rel, pattern) for pattern in protected
                     ):
                         refused.setdefault(rel, "path is protected by the loop")
             self._check_cancelled()
@@ -1880,7 +1880,7 @@ class AppleContainerBackend:
                 f"cannot resolve the worktree: {exc}",
             ) from exc
         for rel in baseline:
-            if not any(staging._glob_match(rel, pattern) for pattern in protected):
+            if not any(staging._glob_match_folded(rel, pattern) for pattern in protected):
                 continue
             candidate = root / rel
             if candidate.is_symlink():
@@ -1932,7 +1932,7 @@ class AppleContainerBackend:
         if baseline is not None:
             for rel in baseline:
                 if not any(
-                    staging._glob_match(rel, pattern) for pattern in protected
+                    staging._glob_match_folded(rel, pattern) for pattern in protected
                 ):
                     continue
                 _, parts = _split_member_name(rel)
@@ -1945,7 +1945,7 @@ class AppleContainerBackend:
                 if not parts:
                     continue
                 if any(
-                    staging._glob_match(normalised, pattern) for pattern in protected
+                    staging._glob_match_folded(normalised, pattern) for pattern in protected
                 ) or (normalised in ancestors and not member.isdir()):
                     paths.add("/workspace/" + normalised)
         return sorted(paths)

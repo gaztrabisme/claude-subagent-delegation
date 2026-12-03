@@ -38,6 +38,7 @@ from .config import (
     log,
     prepare_private_directory,
 )
+from .container_driver import is_container_lane
 from .egress import EgressProxy
 from .goal import Goal
 from .goal_runtime import GoalReviewer, evaluate_goal, pending_uat
@@ -1553,6 +1554,11 @@ class Agent:
     def _boot_driver(self, driver: Any, cfg: ProviderConfig) -> str | None:
         """Boot `driver` for this agent once; the reason it cannot run, or None."""
         if cfg.name not in self._booted:
+            if is_container_lane(cfg):
+                # A container lane's worker runs in the image: the host binary
+                # need not exist and no host guard hook may be written.
+                self._booted[cfg.name] = None
+                return None
             try:
                 with adapter.holding(self.adapter_owner):
                     error, session = driver.boot(self.settings, self.agent_id, cfg)
@@ -1922,7 +1928,6 @@ class Agent:
             return
         if run.pre_run is not None:
             run.pre_run()
-        from .container_driver import is_container_lane
 
         if is_container_lane(self.cfg):
             self._execute_container(run)
@@ -2375,6 +2380,11 @@ class Agent:
         override = self.delegate_options.get("override_envelope")
         override = override.strip() if isinstance(override, str) and override.strip() else None
         explicitly_named = bool(self.delegate_options.get("provider_explicit"))
+        # `_execute` only routes a host primary here; a container primary runs
+        # entirely through `_execute_container`. No hop may cross that boundary:
+        # a container lane would otherwise run on the host through the fallback
+        # walk, without its spawn gate.
+        primary_container = is_container_lane(self.chain[0] if self.chain else self.cfg)
         for index, cfg in enumerate(self.chain):
             if self._closing:
                 return False
@@ -2382,6 +2392,15 @@ class Agent:
             driver = providers.for_driver(cfg.driver)
             hop = router.Hop(index, cfg.name, cfg.vendor, model, router.HOP_UNAVAILABLE,
                              driver=driver.name, guard=driver.guard(self.settings, cfg))
+            if is_container_lane(cfg) != primary_container:
+                hop.outcome = router.HOP_SKIPPED_ISOLATION
+                hop.code = "isolation_boundary"
+                hop.message = (
+                    f"provider {cfg.name!r} has a different isolation from the "
+                    f"primary lane; a hop never crosses the container boundary"
+                )
+                self._hop(run, hop)
+                continue
             harness_state = harness_status.get(cfg.name, {}).get("harness_state")
             explicit_primary = index == 0 and explicitly_named
             if router.skip_unverified_harness(harness_state, explicit=explicit_primary):

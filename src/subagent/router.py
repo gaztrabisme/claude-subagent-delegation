@@ -88,6 +88,7 @@ def code_evidence(stderr: str, event: dict | None) -> str:
 HOP_RAN = "ran"
 HOP_REFUSED = "refused"
 HOP_SKIPPED_CLOSED = "skipped_closed"
+HOP_SKIPPED_ISOLATION = "skipped_isolation"
 HOP_HEALTH_FAILED = "health_failed"
 HOP_UNAVAILABLE = "unavailable"
 

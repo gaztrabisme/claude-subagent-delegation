@@ -239,7 +239,7 @@ async def run_registry_worker(settings: Settings, gsettings: GraphSettings,
         # to the short private one instead of ending the worker at start.
         settings = dataclasses.replace(
             settings, approval_socket=config._approval_socket_path(settings.approval_socket))
-    registry = Registry(settings, entry="graph")
+    registry = Registry.from_settings(settings, entry="graph")
     supervisor = Supervisor(settings, registry, trace=registry.trace)
     supervisor.bind(NoClientSession())
     try:

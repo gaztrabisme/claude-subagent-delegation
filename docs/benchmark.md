@@ -212,7 +212,8 @@ bench output. The cell's outputs — `results.csv`, `summary.md`, `providers.csv
 
 ## Results before the fusion (2026-09-19)
 
-Everything below was measured with the pre-fusion tool: Claude Code as the
+These runs used the Copilot worker driver, which has since been removed; their credit figures
+are historical. Everything below was measured with the pre-fusion tool: Claude Code as the
 only orchestrator, `/delegate` as the only way in, Copilot as the only worker
 pool. The matrix above replaced the runner, not the tasks; treat these as the
 baseline the first matrix runs are compared against.

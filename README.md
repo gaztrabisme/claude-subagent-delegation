@@ -39,7 +39,7 @@ usual.
 
 A provider is a worker configuration: a driver plus a model endpoint or CLI login. There are no
 built-in worker accounts; `subagent init` starts from the examples in this checkout and detects
-installed `claude`, `codex`, `copilot`, `gemini`, and `grok` CLIs by checking whether their
+installed `claude`, `codex`, and `grok` CLIs by checking whether their
 executables are on `PATH`. Detection does not launch a CLI or contact a service. The wizard lets
 you choose detected CLIs and example providers. `--yes` writes without prompts and includes all
 detected CLIs; `--from EXAMPLE` selects a seed, `--path PATH` changes the config destination, and
@@ -141,7 +141,7 @@ subagent use local
 ```
 
 Local discovery makes bounded read-only requests to the supplied URL to identify a model and
-health endpoint. It does not start or wake the server. The new provider uses the `omp` driver.
+health endpoint. It does not start or wake the server. The new provider uses the `claude` driver.
 
 Configuration layers merge in this order: the user config selected by `XDG_CONFIG_HOME` (or the
 standard config directory when unset), `.subagent/config.toml` in the project, then the file named
@@ -192,7 +192,7 @@ usual path; individual loop commands are available for manual workflows.
 `deny_read=[str(session_folder)]` for its `~/.autoresearch/<session>/` scoring scripts
 and validation data. Children never call autoresearch.
 
-On macOS, every `claude`, `codex`, `omp`, and `dsh` child and its descendants run
+On macOS, every `claude`, `codex`, and `dsh` child and its descendants run
 inside `sandbox-exec`. Writes are confined to the workspace, that agent's state,
 temporary files, and the driver's runtime directories; the approval socket
 directory is write-denied, and an agent cannot read another agent's state.
@@ -293,9 +293,8 @@ The main loop settings live in `[loop]`:
 
 `[core].compact_window` and `[providers.NAME].compact_window` are token counts for Claude context
 compaction. The default is 1,000,000 tokens; a provider value overrides the core value. Provider
-`thinking` accepts `off` or `low`, but support depends on the driver: `omp` supports both; `codex`
-and `antigravity` support `low`. Unsupported combinations use the driver's default and produce a
-doctor warning. `[core].chars_per_token` defaults to `3.5` and controls source-token estimates.
+`thinking` accepts `off` or `low`, but support depends on the driver: `codex` and `antigravity`
+support `low`. Unsupported combinations use the driver's default and produce a doctor warning. `[core].chars_per_token` defaults to `3.5` and controls source-token estimates.
 
 Lane health and recent usage are persisted under the configured session root and included in the
 MCP `list` provider entries. `[core].lane_status_ttl_seconds` defaults to `1800`; the server
@@ -347,7 +346,8 @@ harnesses and self-hosted providers described in [docs/benchmark.md](docs/benchm
 
 ## Benchmark results (these numbers predate the fusion)
 
-Each task was run 3 times by Claude alone (`"Implement TASK.md"`) and 3 times with `/delegate`,
+These runs used the Copilot worker driver, which has since been removed; their credit figures
+are historical. Each task was run 3 times by Claude alone (`"Implement TASK.md"`) and 3 times with `/delegate`,
 using the same Claude model (Opus 5) and tools. Quality was measured with **hidden acceptance tests**
 that neither side saw. Values are means over the 3 runs (2026-09-19).
 
@@ -592,11 +592,8 @@ subagent graph worker --dispatcher fake --fake-script examples/graph/fake-script
   |---|---|
   | Claude (`claude`) | PreToolUse hook with the subagent classifier. |
   | Codex (`codex`) | Classifier hook inside the macOS filesystem and egress profile; Codex uses full access only inside that outer boundary. |
-  | Copilot (`copilot`) | No guard hook. Direct MCP worker use requires `[guard].allow_unguarded = true`. |
   | Grok (`grok`) | Built-in sandbox by default; uses Grok's native hook path when configured. |
   | DeepSeek Harness (`dsh`) | Packaged pre-execute bridge to the subagent approval hook; fails closed. |
-  | Oh My Pi (`omp`) | Packaged tool-call hook reaches the subagent classifier. |
-  | Gemini (`gemini`) | No tool-call guard; runs with `--yolo` and is experimental. |
   | Antigravity (`antigravity`) | No installed approval hook; relies on its CLI sandbox and is experimental. |
 
   With `[guard].supervisor = "off"`, Codex's hook is disabled but its macOS

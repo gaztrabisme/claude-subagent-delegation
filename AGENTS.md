@@ -13,16 +13,16 @@ in rounds; the tool runs the tests, asks a reviewer of a different model family 
 the diff, and reports tokens and cost per provider.
 
 A **provider** is one configured worker backend: a command-line coding agent (Claude Code,
-Codex, Copilot, Grok, Gemini) pointed at a model endpoint (Anthropic, DeepSeek, z.ai GLM,
-a local llama.cpp, vLLM or oMLX server). There are no built-in providers. Every provider
-comes from the user's config file.
+Codex, DeepSeek Harness, Grok, Antigravity) pointed at a model endpoint (Anthropic, DeepSeek,
+z.ai GLM, a local llama.cpp, vLLM or oMLX server). There are no built-in providers. Every
+provider comes from the user's config file.
 
 ## Layout
 
 | Path | What lives there |
 |---|---|
 | `src/subagent/config.py` | TOML config loading and layering, `Settings`, the child-process environment allowlist |
-| `src/subagent/providers/` | One module per driver (`claude`, `codex`, `copilot`, `grok`, `gemini`, `antigravity`, `omp`, `epi`, `dsh`); `base.py` holds the `Provider` protocol and `ProviderConfig` |
+| `src/subagent/providers/` | One module per driver (`claude`, `codex`, `dsh`, `grok`, `antigravity`); `base.py` holds the `Provider` protocol and `ProviderConfig` |
 | `integrations/dsh-guard/` | The DeepSeek Harness plugin that forwards every DSH tool call to the guard (the `dsh` driver's bridge) |
 | `src/subagent/runs.py` | `Registry` and `Agent`: spawning a worker, collecting its events, verification, cost at run end |
 | `src/subagent/router.py`, `health.py`, `lane_state.py` | Provider choice, endpoint health, throttle/closure memory |
@@ -40,7 +40,7 @@ comes from the user's config file.
 | `examples/config.*.toml` | One working config per provider kind; the only place machine-specific values are allowed |
 | `bench/` | The benchmark matrix (orchestrator × config × task), the meeting-scribe task and the business-case model |
 | `scripts/` | Hand-run harnesses (smokes, lanes) and operator tools: `coord_meter.py` (coordination tokens per role), `owner_dashboard.py` (owner dashboard datasets from `wiki/status/registers.md`, git and lane status) |
-| `tests/` | pytest; `tests/loop/` are ported unittest suites; `tests/fakes/` are fake CLIs (`fake_claude`, `fake_copilot`, ...) |
+| `tests/` | pytest; `tests/loop/` are ported unittest suites; `tests/fakes/` are fake CLIs (`fake_claude`, `fake_dsh`, ...) |
 | `docs/` | Reader-facing documents (benchmark, business case) |
 | `wiki/` | Internal notes: decisions, run ledger, review findings, goal files. Not reader documentation |
 

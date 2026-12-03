@@ -47,7 +47,6 @@ from types import SimpleNamespace
 from ..amounts import checked_sum, read_amount, read_part
 from ..goal import GoalError, GoalRow, parse_goal
 from ..goal_runtime import GoalReviewer, evaluate_goal, goal_error_messages, pending_uat
-from ..providers import copilot as copilot_driver
 from ..secrets import redact_secrets
 from ..verify import run_verification
 from . import checkpoint, session
@@ -76,15 +75,8 @@ FALLBACK_REASONS = {"no_lane", "refused", "auth", "cli_error"}
 
 
 def _new_loop_agent_id() -> str:
-    """A fresh agent id, registered as this loop's own.
-
-    Drivers with an unguarded-child gate (copilot) admit exactly these ids:
-    the loop wraps its children in its own test-file and checkpoint
-    protection, so it may run them where a plain MCP delegation may not.
-    """
-    agent_id = f"loop-{uuid.uuid4()}"
-    copilot_driver.allow_loop_agent(agent_id)
-    return agent_id
+    """A fresh agent id for one of this loop's worker agents."""
+    return f"loop-{uuid.uuid4()}"
 
 
 # ---------------------------------------------------------------- tiers and prompts
@@ -279,7 +271,6 @@ class Worker:
             self.live.write(f"=== model: {self.model or 'default'}")
         # adopt validates the recorded id first; only then is it the loop's own.
         self.agent = self.registry.adopt(record, workspace=self.root, on_event=self._on_event())
-        copilot_driver.allow_loop_agent(self.agent.agent_id)
         self.agent.guard_context.update(self._guard_context())
         self.run = self.agent.follow_up(
             prompt, verification=self.test_cmd, pre_verify=self._release,
@@ -1257,7 +1248,6 @@ found by the
     agent = None
     if previous_record and previous_record.get("agent_id"):
         agent = server.registry.adopt(previous_record, workspace=root, on_event=live.feed)
-        copilot_driver.allow_loop_agent(agent.agent_id)
     else:
         agent = server.registry.create_agent(
             None, root, provider=target.provider, model=target.model, fallback="none",

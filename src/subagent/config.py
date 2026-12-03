@@ -37,7 +37,6 @@ from .providers.base import (
     DRIVER_CLAUDE,
     DRIVER_DSH,
     DRIVER_GROK,
-    DRIVER_OMP,
     DRIVERS,
     HealthSpec,
     PricingSpec,
@@ -617,7 +616,6 @@ class Settings:
     supervisor: str = "auto"
     supervisor_cmd: str | None = None
     supervisor_timeout: float = 120.0
-    allow_unguarded: bool = False
     approval_socket: str = ""
     # The background run this process serves (`subagent run --run-id`); None: no run.
     run_id: str | None = None
@@ -722,8 +720,6 @@ class Settings:
             names.add("ANTHROPIC_AUTH_TOKEN")
         if DRIVER_GROK in drivers:
             names.add("XAI_API_KEY")
-        if DRIVER_OMP in drivers:
-            names.add("SUBAGENT_OMP_API_KEY")
         return tuple(sorted(names))
 
     def base_child_env(self) -> dict[str, str]:
@@ -1020,7 +1016,6 @@ def load(project_root: Path | None = None, extra: Path | None = None) -> Setting
         supervisor=_str(guard, "supervisor", "auto") or "auto",
         supervisor_cmd=_str(guard, "supervisor_cmd", None),
         supervisor_timeout=float(_num(guard, "supervisor_timeout", 120.0)),
-        allow_unguarded=_bool(guard, "allow_unguarded", False),
         approval_socket=approval_socket,
         log_level=_str(core, "log_level", "info") or "info",
         max_steps=int(defaults["max_steps"]),

@@ -1,7 +1,7 @@
 # Every provider this project can run on, in one file: the two cloud plans
-# (glm, deepseek), the two CLIs that own their own connection (codex, copilot),
-# and three local servers (llama.cpp, oMLX, vLLM). Loadable as-is; the key
-# values themselves live in the environment, never here.
+# (glm, deepseek), the CLI that owns its own connection (codex), and three
+# local servers (llama.cpp, oMLX, vLLM). Loadable as-is; the key values
+# themselves live in the environment, never here.
 
 [core]
 default_provider = "glm"
@@ -16,7 +16,6 @@ supervisor = "auto"
 # For supervisor = "agent", uncomment and point it at your reviewer model:
 # supervisor = "agent"
 # supervisor_cmd = "claude -p --model sonnet"
-allow_unguarded = false
 
 [fallback]
 # The order a delegation walks when one provider refuses before doing work.
@@ -79,15 +78,6 @@ network_allow = ["api.openai.com", "auth.openai.com", "chatgpt.com"]
 [providers.codex.pricing]
 kind = "flat_plan"
 # monthly_usd = 0   # the plan price is unknown, so it is left absent
-
-[providers.copilot]
-driver = "copilot"
-model = "claude-sonnet-5"
-network_allow = ["api.github.com", "github.com", "copilot-proxy.githubusercontent.com"]
-
-[providers.copilot.pricing]
-kind = "credits"
-usd_per_credit = 0.01
 
 [providers.llamacpp]
 driver = "claude"

@@ -794,7 +794,7 @@ def probe_stale_lanes(
 
 def _probe_allowed(cfg: Any) -> bool:
     """Keep automatic probes away from unavailable, login, or unknown-driver lanes."""
-    if cfg.driver == "epi" or cfg.extra.get("auth") == "login":
+    if cfg.extra.get("auth") == "login":
         return False
     if cfg.unavailable() is not None:
         return False

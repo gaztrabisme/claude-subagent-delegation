@@ -17,7 +17,7 @@ SANDBOX_EXEC = "/usr/bin/sandbox-exec"
 # Drivers whose child the server confines with its own macOS Seatbelt profile.
 # `doctor` reports this as `os_boundary`: true only where the profile can be
 # applied (macOS), never for a driver that runs without one.
-OS_SANDBOX_DRIVERS = frozenset({"claude", "codex", "dsh", "omp", "antigravity"})
+OS_SANDBOX_DRIVERS = frozenset({"claude", "codex", "dsh", "antigravity"})
 
 # Character devices an ordinary process opens for writing (shell redirects,
 # subprocess DEVNULL, terminal probes, dtrace helpers, /dev/stdout aliases).
@@ -55,7 +55,6 @@ IPC_ESCAPE_EXECUTABLES = (
 OWNER_HOME_EXCEPTIONS: dict[str, list[tuple[str, str]]] = {
     "claude": [],
     "codex": [],
-    "omp": [],
     "dsh": [],
     "antigravity": [(
         "~/.gemini/antigravity-cli",

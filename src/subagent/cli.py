@@ -57,8 +57,6 @@ EXAMPLES = Path(__file__).resolve().parents[2] / "examples"
 DRIVER_BINARY = {
     "claude": "claude",
     "codex": "codex",
-    "copilot": "copilot",
-    "gemini": "gemini",
     "grok": "grok",
     "antigravity": "agy",
 }
@@ -265,22 +263,11 @@ def _prompt_turn(
 
     from .core import InProcessServer
 
-    epi_workspace = None
-    if cfg.driver == "epi":
-        from .providers.epi import EPI_PROVIDER, _project
-
-        probe = EPI_PROVIDER.doctor(settings, cfg)
-        if not probe["health_ok"]:
-            return {"ok": False, "state": "refused", "error": probe["health"],
-                    "input_tokens": 0, "cost": None}
-        epi_workspace = _project(cfg)
-
     # A short prefix leaves room for the per-probe Unix socket on macOS, even
     # when TMPDIR points inside a deeply nested worktree.
     tmp = Path(tempfile.mkdtemp(prefix="d-"))
-    workspace = epi_workspace or tmp / "workspace"
-    if epi_workspace is None:
-        workspace.mkdir()
+    workspace = tmp / "workspace"
+    workspace.mkdir()
     probe_settings = dataclasses.replace(settings, trace="off")
     server = InProcessServer(tmp / "sessions", probe_settings)
     stopped = False
@@ -420,16 +407,6 @@ def _doctor_row(settings: Settings, cfg: ProviderConfig, args: argparse.Namespac
         row["warning"] = warning
     elif row.get("network_warning"):
         row["warning"] = row["network_warning"]
-    if cfg.driver == "epi" and not args.no_probe:
-        from .providers.epi import EPI_PROVIDER
-
-        row.update(EPI_PROVIDER.doctor(settings, cfg))
-        row["adapter"] = None
-        row["prompt"] = None
-        if args.prompt:
-            row["prompt"] = (_prompt_turn(settings, cfg) if row["health_ok"] else
-                             {"ok": False, "state": "refused", "error": row["health"]})
-        return row, not row["health_ok"] or bool(row["prompt"] and not row["prompt"]["ok"])
     if not args.no_probe:
         if path is None:
             hard = True
@@ -459,10 +436,7 @@ def _thinking_warning(cfg: ProviderConfig) -> str | None:
     thinking = cfg.thinking
     if thinking is None:
         return None
-    supported = (
-        (cfg.driver == "omp" and thinking in ("off", "low"))
-        or (cfg.driver in ("codex", "antigravity") and thinking == "low")
-    )
+    supported = cfg.driver in ("codex", "antigravity") and thinking == "low"
     if supported:
         return None
     return (

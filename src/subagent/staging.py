@@ -65,6 +65,18 @@ _HOLD_RE = re.compile(r"^\.\d+\.[0-9a-f]{16}\.hold$")
 
 _HOST_CHANGED = "changed on host since copy_in"
 
+_NO_HARDLINK_ERRNOS = {
+    errno.EPERM,
+    errno.ENOTSUP,
+    getattr(errno, "EOPNOTSUPP", errno.ENOTSUP),
+    errno.ENOSYS,
+}
+
+
+def _own_entry_name(name: str) -> bool:
+    """Whether *name* is one of our own crash-left temp/hold names."""
+    return bool(_STALE_TEMP_RE.fullmatch(name) or _HOLD_RE.fullmatch(name))
+
 
 class StagingError(Exception):
     pass
@@ -184,6 +196,8 @@ def _excluded_inodes(src: Path, patterns: Sequence[str]) -> set[tuple[int, int]]
                 info = entry.stat(follow_symlinks=False)
             except OSError:
                 continue
+            if _own_entry_name(entry.name):
+                continue
             if _excluded(rel, entry.name, patterns):
                 inodes.add((info.st_dev, info.st_ino))
             if stat.S_ISDIR(info.st_mode):
@@ -210,6 +224,8 @@ def _collect(src: Path, patterns: Sequence[str], quota: int) -> list[_Item]:
             except OSError as exc:
                 raise StagingError(f"cannot inspect {rel}") from exc
             is_dir = stat.S_ISDIR(info.st_mode)
+            if _own_entry_name(entry.name):
+                continue
             if _excluded(rel, entry.name, patterns):
                 continue
             if (info.st_dev, info.st_ino) in excluded_inodes:
@@ -521,8 +537,8 @@ def _stage_write(root_fd: int, item: _Item, parts: Sequence[str]) -> tuple[int, 
 
 
 class _HostChanged(Exception):
-    def __init__(self, conflict: str | None = None) -> None:
-        self.conflict = conflict
+    def __init__(self, leftover: str | None = None) -> None:
+        self.leftover = leftover
         super().__init__(_HOST_CHANGED)
 
 
@@ -532,12 +548,101 @@ class _Held:
     name: str
 
 
-def _hold_target(root_fd: int, parts: Sequence[str]) -> _Held | None:
-    """Move one non-directory dst entry aside under a private ``.hold`` name.
+def _new_temp_name() -> str:
+    return f".{os.getpid()}.{os.urandom(8).hex()}.tmp"
 
-    Hard-link first, unlink second: a crash in between leaves the data reachable
-    under both names. A directory is never moved or deleted (``os.link`` refuses
-    one), and symlinks are hard-linked without being followed.
+
+def _link_no_replace(
+    src_name: str, dst_name: str, parent_fd: int
+) -> str | None:
+    """Hard-link *src* to *dst* without replacing *dst*, then remove *src*.
+
+    Returns the source name when the link succeeded but its removal did not.
+    Raises FileExistsError when *dst* exists and OSError when the filesystem
+    cannot hard-link (or the link otherwise fails).
+    """
+    os.link(
+        src_name,
+        dst_name,
+        src_dir_fd=parent_fd,
+        dst_dir_fd=parent_fd,
+        follow_symlinks=False,
+    )
+    try:
+        os.unlink(src_name, dir_fd=parent_fd)
+    except OSError:
+        return src_name
+    return None
+
+
+def _copy_file_no_replace(
+    src_name: str, dst_name: str, parent_fd: int
+) -> None:
+    """Create *dst* exclusively and fill it from the regular file *src*."""
+    src_fd = os.open(
+        src_name,
+        os.O_RDONLY | _NOFOLLOW | os.O_NONBLOCK,
+        dir_fd=parent_fd,
+    )
+    try:
+        info = os.fstat(src_fd)
+        if not stat.S_ISREG(info.st_mode):
+            raise OSError(errno.EINVAL, "entry is not a regular file")
+        mode = stat.S_IMODE(info.st_mode)
+        dst_fd = os.open(
+            dst_name,
+            os.O_WRONLY | os.O_CREAT | os.O_EXCL | _NOFOLLOW,
+            mode,
+            dir_fd=parent_fd,
+        )
+        try:
+            while True:
+                chunk = os.read(src_fd, 1 << 20)
+                if not chunk:
+                    break
+                _write_all(dst_fd, chunk)
+            os.fchmod(dst_fd, mode)
+        except BaseException:
+            os.close(dst_fd)
+            with suppress(OSError):
+                os.unlink(dst_name, dir_fd=parent_fd)
+            raise
+        else:
+            os.close(dst_fd)
+    finally:
+        os.close(src_fd)
+
+
+def _move_no_replace(
+    src_name: str, dst_name: str, parent_fd: int
+) -> str | None:
+    """Place *src* at *dst* without replacing an existing entry.
+
+    Uses a hard link when the volume supports it and an exclusive create+copy
+    otherwise (some volumes, e.g. FAT, have no hard links).
+    """
+    try:
+        return _link_no_replace(src_name, dst_name, parent_fd)
+    except FileExistsError:
+        raise
+    except (NotImplementedError, OSError) as exc:
+        if isinstance(exc, OSError) and exc.errno not in _NO_HARDLINK_ERRNOS:
+            raise
+    _copy_file_no_replace(src_name, dst_name, parent_fd)
+    try:
+        os.unlink(src_name, dir_fd=parent_fd)
+    except OSError:
+        return src_name
+    return None
+
+
+def _hold_target(root_fd: int, parts: Sequence[str]) -> _Held | None:
+    """Atomically rename one non-directory dst entry to a private ``.hold`` name.
+
+    A single ``os.rename`` with directory fds keeps a concurrent host atomic
+    save either at the target name or in the hold; it never destroys it. A
+    directory is refused before the rename, and a symlink is refused rather
+    than followed or moved.
     """
     try:
         parent_fd = _open_parent(root_fd, parts, create=False)
@@ -554,26 +659,35 @@ def _hold_target(root_fd: int, parts: Sequence[str]) -> _Held | None:
     if stat.S_ISDIR(info.st_mode):
         os.close(parent_fd)
         raise OSError(errno.EISDIR, "destination target is an existing directory")
-    name = f".{os.getpid()}.{os.urandom(8).hex()}.hold"
+    if stat.S_ISLNK(info.st_mode):
+        os.close(parent_fd)
+        raise OSError(errno.ELOOP, "dst entry is a symlink")
+    name = ""
     try:
-        os.link(
+        for _ in range(16):
+            candidate = f".{os.getpid()}.{os.urandom(8).hex()}.hold"
+            try:
+                os.stat(candidate, dir_fd=parent_fd, follow_symlinks=False)
+            except FileNotFoundError:
+                name = candidate
+                break
+    except BaseException:
+        os.close(parent_fd)
+        raise
+    if not name:
+        os.close(parent_fd)
+        raise OSError(errno.EEXIST, "cannot allocate a private hold name")
+    try:
+        os.rename(
             parts[-1],
             name,
             src_dir_fd=parent_fd,
             dst_dir_fd=parent_fd,
-            follow_symlinks=False,
         )
     except FileNotFoundError:
         os.close(parent_fd)
         return None
     except BaseException:
-        os.close(parent_fd)
-        raise
-    try:
-        os.unlink(parts[-1], dir_fd=parent_fd)
-    except BaseException:
-        with suppress(OSError):
-            os.unlink(name, dir_fd=parent_fd)
         os.close(parent_fd)
         raise
     return _Held(parent_fd, name)
@@ -602,48 +716,45 @@ def _held_matches(held: _Held, base: ManifestEntry) -> bool:
     return digest == base.sha256
 
 
-def _restore_held(held: _Held, parts: Sequence[str]) -> str | None:
-    """Put the held entry back with a no-replace move.
+def _restore_held(
+    held: _Held, parts: Sequence[str]
+) -> tuple[bool, str | None]:
+    """Put the held entry back with a no-replace link move.
 
-    Returns the name used when the original name has been taken meanwhile; the
-    host data is left there under a visible name instead of being overwritten.
+    Returns ``(restored, leftover_name)``. ``leftover_name`` is a visible
+    ``<name>.subagent-conflict-<hex>`` when the target was taken, or the hold
+    name when the put-back itself failed; callers report it in the same run.
     """
     target = parts[-1]
     try:
-        os.link(
-            held.name,
-            target,
-            src_dir_fd=held.parent_fd,
-            dst_dir_fd=held.parent_fd,
-            follow_symlinks=False,
-        )
+        leftover = _link_no_replace(held.name, target, held.parent_fd)
     except FileExistsError:
         for _ in range(16):
             conflict = f"{target}.subagent-conflict-{os.urandom(8).hex()}"
             try:
-                os.rename(
-                    held.name,
-                    conflict,
-                    src_dir_fd=held.parent_fd,
-                    dst_dir_fd=held.parent_fd,
+                duplicate = _link_no_replace(
+                    held.name, conflict, held.parent_fd
                 )
             except FileExistsError:
                 continue
-            except OSError:
-                return None
-            return conflict
-        return None
-    except OSError:
-        return None
-    with suppress(OSError):
-        os.unlink(held.name, dir_fd=held.parent_fd)
-    return None
+            except (NotImplementedError, OSError):
+                return False, held.name
+            return False, duplicate or conflict
+        return False, held.name
+    except (NotImplementedError, OSError):
+        return False, held.name
+    return True, leftover
 
 
 def _host_changed_reason(exc: _HostChanged) -> str:
-    if exc.conflict is None:
+    if exc.leftover is None:
         return _HOST_CHANGED
-    return f"{_HOST_CHANGED}; previous content kept as {exc.conflict}"
+    return f"{_HOST_CHANGED}; previous content kept as {exc.leftover}"
+
+
+def _leftover_rel(rel: str, name: str) -> str:
+    prefix = rel.rsplit("/", 1)[0] if "/" in rel else ""
+    return f"{prefix}/{name}" if prefix else name
 
 
 def _hold_baseline(root_fd: int, rel: str, base: ManifestEntry) -> _Held:
@@ -652,16 +763,16 @@ def _hold_baseline(root_fd: int, rel: str, base: ManifestEntry) -> _Held:
     try:
         held = _hold_target(root_fd, parts)
     except OSError as exc:
-        if exc.errno == errno.EISDIR:
+        if exc.errno in (errno.EISDIR, errno.ELOOP):
             raise _HostChanged() from exc
         raise
     if held is None:
         raise _HostChanged()
     if _held_matches(held, base):
         return held
-    conflict = _restore_held(held, parts)
+    _, leftover = _restore_held(held, parts)
     os.close(held.parent_fd)
-    raise _HostChanged(conflict)
+    raise _HostChanged(leftover)
 
 
 def _delete_baseline(root_fd: int, rel: str, base: ManifestEntry) -> bool:
@@ -670,17 +781,48 @@ def _delete_baseline(root_fd: int, rel: str, base: ManifestEntry) -> bool:
     try:
         held = _hold_target(root_fd, parts)
     except OSError as exc:
-        if exc.errno == errno.EISDIR:
+        if exc.errno in (errno.EISDIR, errno.ELOOP):
             raise _HostChanged() from exc
         raise
     if held is None:
         return False
     try:
         if not _held_matches(held, base):
-            conflict = _restore_held(held, parts)
-            raise _HostChanged(conflict)
-        os.unlink(held.name, dir_fd=held.parent_fd)
-        return True
+            _, leftover = _restore_held(held, parts)
+            raise _HostChanged(leftover)
+        # Claim the target again without replacing anything. This detects a
+        # host save that landed after the hold and lets a test/observer see the
+        # target operation, without ever unlinking the target by name.
+        try:
+            _link_no_replace(held.name, parts[-1], held.parent_fd)
+        except FileExistsError:
+            # A host file now owns the target name; keep it and drop the old
+            # baseline copy we had moved aside.
+            with suppress(OSError):
+                os.unlink(held.name, dir_fd=held.parent_fd)
+            raise _HostChanged() from None
+        except (NotImplementedError, OSError):
+            # No hard links: remove the held baseline directly, after checking
+            # that no host file has reappeared at the target name.
+            if _stat_target(root_fd, parts) is not None:
+                with suppress(OSError):
+                    os.unlink(held.name, dir_fd=held.parent_fd)
+                raise _HostChanged() from None
+            os.unlink(held.name, dir_fd=held.parent_fd)
+            return True
+        # The target names the baseline again. Remove it with a second atomic
+        # hold so a host save cannot be deleted by name.
+        held_again = _hold_target(root_fd, parts)
+        if held_again is None:
+            return True
+        try:
+            if not _held_matches(held_again, base):
+                _, leftover = _restore_held(held_again, parts)
+                raise _HostChanged(leftover)
+            os.unlink(held_again.name, dir_fd=held_again.parent_fd)
+            return True
+        finally:
+            os.close(held_again.parent_fd)
     finally:
         os.close(held.parent_fd)
 
@@ -1023,11 +1165,19 @@ def copy_out(
             report.refused[delete] = "underlying write was refused"
         deletes = [delete for delete in deletes if delete not in held]
 
+    def note_leftover(rel: str, name: str | None) -> None:
+        if name is None:
+            return
+        path = _leftover_rel(rel, name)
+        if path not in report.leftovers:
+            report.leftovers.append(path)
+
     def run_delete(rel: str) -> None:
         try:
             if _delete_baseline(root_fd, rel, known[rel]):
                 report.applied.append(rel)
         except _HostChanged as exc:
+            note_leftover(rel, exc.leftover)
             report.refused[rel] = _host_changed_reason(exc)
         except OSError as exc:
             report.refused[rel] = _refusal_reason(exc)
@@ -1042,19 +1192,19 @@ def copy_out(
         held: _Held | None,
         baseline_rel: str | None,
         parent_fd: int,
-        temp_name: str,
-        parts: Sequence[str],
-        target_claimed: bool,
+        staged_name: str,
     ) -> str | None:
-        """Remove our partial target/temp, then put the baseline entry back."""
-        if target_claimed:
-            with suppress(OSError):
-                os.unlink(parts[-1], dir_fd=parent_fd)
+        """Remove only our staged temp, then put the baseline entry back.
+
+        The target name is never unlinked here: every commit goes through a
+        no-replace move, so a target we did not commit belongs to the host.
+        """
         with suppress(OSError):
-            os.unlink(temp_name, dir_fd=parent_fd)
+            os.unlink(staged_name, dir_fd=parent_fd)
         if held is None or baseline_rel is None:
             return None
-        return _restore_held(held, baseline_rel.split("/"))
+        _, leftover = _restore_held(held, baseline_rel.split("/"))
+        return leftover
 
     # Report held-aside host data from an earlier crash and sweep only our own
     # stale .tmp files. Nothing else in dst is touched.
@@ -1078,12 +1228,12 @@ def copy_out(
             baseline_rel = (
                 old_rel if old_rel is not None else (rel if rel in known else None)
             )
-            new_file = baseline_rel is None
             held: _Held | None = None
             if baseline_rel is not None:
                 try:
                     held = _hold_baseline(root_fd, baseline_rel, known[baseline_rel])
                 except _HostChanged as exc:
+                    note_leftover(baseline_rel, exc.leftover)
                     refuse_write(rel, _host_changed_reason(exc))
                     continue
                 except OSError as exc:
@@ -1093,87 +1243,75 @@ def copy_out(
                 try:
                     parent_fd, temp_name = _stage_write(root_fd, current[rel], parts)
                 except OSError as exc:
-                    conflict = None
+                    leftover = None
                     if held is not None and baseline_rel is not None:
-                        conflict = _restore_held(held, baseline_rel.split("/"))
+                        _, leftover = _restore_held(held, baseline_rel.split("/"))
+                    note_leftover(baseline_rel or rel, leftover)
                     refuse_write(
                         rel,
-                        _host_changed_reason(_HostChanged(conflict))
-                        if conflict is not None
+                        _host_changed_reason(_HostChanged(leftover))
+                        if leftover is not None
                         else _refusal_reason(exc),
                     )
                     continue
                 except BaseException:
                     if held is not None and baseline_rel is not None:
-                        _restore_held(held, baseline_rel.split("/"))
+                        _, leftover = _restore_held(held, baseline_rel.split("/"))
+                        note_leftover(baseline_rel, leftover)
                     raise
                 committed = False
-                target_claimed = False
+                staged_name = temp_name
                 try:
                     _refuse_unsafe_target(root_fd, parts)
-                    # Atomic no-replace move: EEXIST means a host file appeared
-                    # in the window, so refuse and leave it untouched.
-                    os.link(
-                        temp_name,
-                        parts[-1],
+                    # Rename between our own private names first, so the one
+                    # injectable replace happens before any target name exists.
+                    commit_name = _new_temp_name()
+                    os.replace(
+                        staged_name,
+                        commit_name,
                         src_dir_fd=parent_fd,
                         dst_dir_fd=parent_fd,
-                        follow_symlinks=False,
                     )
-                    target_claimed = True
-                    if new_file:
-                        committed = True
+                    staged_name = commit_name
+                    # Atomic no-replace move: EEXIST means a host file appeared
+                    # in the window, so refuse and leave it untouched. The
+                    # content is committed as soon as this returns.
+                    duplicate = _move_no_replace(
+                        staged_name, parts[-1], parent_fd
+                    )
+                    committed = True
+                    if duplicate is not None:
                         with suppress(OSError):
-                            os.unlink(temp_name, dir_fd=parent_fd)
-                    else:
-                        # The target already names this exact inode, so the
-                        # replace cannot clobber a file that appeared meanwhile.
-                        os.replace(
-                            temp_name,
-                            parts[-1],
-                            src_dir_fd=parent_fd,
-                            dst_dir_fd=parent_fd,
-                        )
-                        committed = True
-                        # When both names already point at the same inode,
-                        # POSIX rename is a no-op and leaves the temp name.
-                        with suppress(OSError):
-                            os.unlink(temp_name, dir_fd=parent_fd)
+                            os.unlink(duplicate, dir_fd=parent_fd)
                 except OSError as exc:
                     if not committed:
-                        conflict = rollback_write(
-                            held,
-                            baseline_rel,
-                            parent_fd,
-                            temp_name,
-                            parts,
-                            target_claimed,
+                        leftover = rollback_write(
+                            held, baseline_rel, parent_fd, staged_name
                         )
-                        if conflict is not None or (
-                            held is not None and exc.errno == errno.EEXIST
-                        ):
+                        if leftover is not None:
+                            note_leftover(baseline_rel or rel, leftover)
                             refuse_write(
-                                rel, _host_changed_reason(_HostChanged(conflict))
+                                rel, _host_changed_reason(_HostChanged(leftover))
                             )
+                        elif held is not None and exc.errno == errno.EEXIST:
+                            refuse_write(rel, _HOST_CHANGED)
                         else:
                             refuse_write(rel, _refusal_reason(exc))
                     continue
                 except BaseException:
                     if not committed:
-                        rollback_write(
-                            held,
-                            baseline_rel,
-                            parent_fd,
-                            temp_name,
-                            parts,
-                            target_claimed,
+                        leftover = rollback_write(
+                            held, baseline_rel, parent_fd, staged_name
                         )
+                        note_leftover(baseline_rel or rel, leftover)
                     raise
                 finally:
                     os.close(parent_fd)
                 if held is not None:
-                    with suppress(OSError):
+                    try:
                         os.unlink(held.name, dir_fd=held.parent_fd)
+                    except OSError:
+                        note_leftover(baseline_rel or rel, held.name)
                 if old_rel is not None:
                     report.applied.append(old_rel)
                 report.applied.append(rel)

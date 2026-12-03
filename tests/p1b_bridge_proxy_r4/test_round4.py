@@ -234,12 +234,21 @@ def test_b_reservation_stands_without_valid_usage(make_proxy, upstream, kind):
 BAD_BODIES = [b"", b"not json", b"\xff\xfe\x00"]
 
 
-@pytest.mark.parametrize("body", BAD_BODIES)
-def test_c_unparseable_body_uses_route_default(make_proxy, upstream, body):
+@pytest.mark.parametrize("body", [b""])
+def test_c_empty_body_uses_route_default(make_proxy, upstream, body):
     upstream.state.responder = RESPONSES["no_usage"]
     p = make_proxy(default=20)
     assert call(p, "/llm/messages", body=body)[0] == 200
     assert p.stats()["tokens_used"] == 20
+
+
+@pytest.mark.parametrize("body", [b"not json", b"\xff\xfe\x00"])
+def test_c_nonempty_unparseable_body_refused_even_with_default(make_proxy, upstream, body):
+    p = make_proxy(default=20)
+    status, _ = call(p, "/llm/messages", body=body)
+    assert 400 <= status < 500, status
+    assert upstream.state.requests == []
+    assert p.stats()["tokens_used"] == 0
 
 
 @pytest.mark.parametrize("body", BAD_BODIES)

@@ -293,7 +293,7 @@ def test_rule6_request_and_response_byte_caps(upstream) -> None:
     proxy.start()
     try:
         hdrs = {"X-Slot-Token": SLOT_TOKEN}
-        ok_status, _, _ = _request(proxy.port, "POST", "/llm/v1/messages", headers=hdrs, body=b"a" * 64)
+        ok_status, _, _ = _request(proxy.port, "POST", "/llm/v1/messages", headers=hdrs, body=b'{"p":"' + b"a" * 56 + b'"}')
         assert ok_status == 200
         assert len(upstream.state.requests) == 1
 

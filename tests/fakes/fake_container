@@ -304,6 +304,8 @@ def cmd_run(args: list[str], argv: list[str], create_only: bool = False) -> None
         save(state)
         print("CANARY_OK" if ok else "CANARY_FAIL: reached 1.1.1.1:443")
         sys.exit(0 if ok else 1)
+    if sc.get("execute"):
+        execute_command(state, name, command, parsed, rm, sc)
     if sc.get("run_hang"):
         state["containers"][name]["state"] = "running"
         save(state)
@@ -318,6 +320,46 @@ def cmd_run(args: list[str], argv: list[str], create_only: bool = False) -> None
     sys.stdout.write(sc.get("run_stdout", "ok\n"))
     sys.stderr.write(sc.get("run_stderr", ""))
     sys.exit(int(sc.get("run_exit", 0)))
+
+
+def execute_command(state: dict, name: str, command: list[str], parsed: dict, rm: bool,
+                    sc: dict) -> None:
+    """P3 knob `execute`: really run the container command on the host.
+
+    The command runs with the volume mounted at /workspace as its working directory and an
+    environment of PATH plus the `-e` entries only (the host environment is not inherited).
+    `claude` stands for tests/fakes/fake_claude.py, driven by scenario `claude_script`
+    with FAKE_NO_HOOK_OK=1; anything else runs as given. The exit code, stdout and stderr
+    are the command's own. Every execution is appended to exec.jsonl.
+    """
+    import subprocess
+
+    mounts = state["containers"][name]["volumes"]
+    work = next((m[0] for m in mounts if m[1] == "/workspace"), None)
+    cwd = STATE / "volumes" / work if work else STATE
+    env = {"PATH": "/usr/bin:/bin"}
+    for entry in parsed["env"]:
+        key, _, value = entry.partition("=")
+        env[key] = value
+    argv = list(command)
+    if argv and argv[0] == "claude":
+        argv = [sys.executable, str(Path(__file__).resolve().parent / "fake_claude.py"), *argv[1:]]
+        env["FAKE_NO_HOOK_OK"] = "1"
+        if sc.get("claude_script"):
+            env["FAKE_SCRIPT"] = sc["claude_script"]
+    with open(STATE / "exec.jsonl", "a") as log:
+        log.write(json.dumps({"name": name, "command": command, "env_keys": sorted(env),
+                              "network": state["containers"][name]["network"],
+                              "image": state["containers"][name]["image"]}) + "\n")
+    proc = subprocess.run(argv, cwd=cwd, env=env, capture_output=True)
+    if rm:
+        state["containers"].pop(name, None)
+    else:
+        state["containers"][name]["state"] = "stopped"
+    save(state)
+    sys.stdout.buffer.write(proc.stdout)
+    sys.stderr.buffer.write(proc.stderr)
+    sys.exit(proc.returncode)
 
 
 def cmd_exec(args: list[str], argv: list[str]) -> None:

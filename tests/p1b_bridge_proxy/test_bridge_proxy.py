@@ -101,7 +101,7 @@ def _request(
         conn.close()
 
 
-def _make_route(port: int, *, local: bool = True) -> Route:
+def _make_route(port: int, *, local: bool = True, default_max_tokens: int = 1) -> Route:
     return Route(
         name="llm",
         upstream_base=f"http://127.0.0.1:{port}",
@@ -111,6 +111,7 @@ def _make_route(port: int, *, local: bool = True) -> Route:
         ],
         inject_headers={"x-api-key": API_SECRET, "Authorization": BEARER_SECRET},
         local=local,
+        default_max_tokens=default_max_tokens,
     )
 
 
@@ -208,6 +209,7 @@ def test_rule4_header_injection_and_stripping(upstream) -> None:
             "X-Custom-Auth": custom_secret,
         },
         local=True,
+        default_max_tokens=1,
     )
     proxy = _make_proxy(upstream.server_port, routes=[route])
     proxy.start()
@@ -373,6 +375,7 @@ def test_rule8_dns_resolved_once_at_start_and_pinned(upstream) -> None:
         allow=[("POST", r"/v1/messages", set())],
         inject_headers={"x-api-key": API_SECRET},
         local=True,
+        default_max_tokens=1,
     )
     proxy = _make_proxy(upstream.server_port, routes=[route], resolver=resolver)
     proxy.start()

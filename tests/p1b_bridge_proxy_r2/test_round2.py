@@ -110,7 +110,7 @@ def _request(
         conn.close()
 
 
-def _make_route(port: int, *, local: bool = True) -> Route:
+def _make_route(port: int, *, local: bool = True, default_max_tokens: int = 1) -> Route:
     return Route(
         name="llm",
         upstream_base=f"http://127.0.0.1:{port}",
@@ -120,6 +120,7 @@ def _make_route(port: int, *, local: bool = True) -> Route:
         ],
         inject_headers={"x-api-key": API_SECRET, "Authorization": BEARER_SECRET},
         local=local,
+        default_max_tokens=default_max_tokens,
     )
 
 
@@ -134,10 +135,11 @@ def _make_proxy(
     routes: list[Route] | None = None,
     resolver: Callable[[str], list[str]] | None = None,
     upstream_opener: Callable[..., Any] | None = None,
+    default_max_tokens: int = 1,
     **extra_kwargs: Any,
 ) -> BridgeProxy:
     return BridgeProxy(
-        routes if routes is not None else [_make_route(upstream_port)],
+        routes if routes is not None else [_make_route(upstream_port, default_max_tokens=default_max_tokens)],
         bind_host="127.0.0.1",
         bind_port=0,
         slot_token=SLOT_TOKEN,
@@ -197,6 +199,7 @@ def test_b2_redacts_bare_auth_secrets_sse_split_and_forward_exceptions(
             "X-Basic-Auth": BASIC_SECRET,
         },
         local=True,
+        default_max_tokens=1,
     )
 
     def echo_401(handler: http.server.BaseHTTPRequestHandler, _body: bytes) -> None:
@@ -389,7 +392,7 @@ def test_b5_invalid_usage_values_ignored(upstream) -> None:
         handler.wfile.write(payload)
 
     upstream.state.responder = usage_responder
-    proxy = _make_proxy(upstream.server_port, max_requests=50, max_tokens=100)
+    proxy = _make_proxy(upstream.server_port, max_requests=50, max_tokens=100, default_max_tokens=0)
     proxy.start()
     try:
         hdrs = {"X-Slot-Token": SLOT_TOKEN}
@@ -539,6 +542,7 @@ def test_b8_upstream_base_prefix_and_path_query_normalization(upstream) -> None:
         ],
         inject_headers={"x-api-key": API_SECRET},
         local=True,
+        default_max_tokens=1,
     )
     proxy = _make_proxy(upstream.server_port, routes=[route])
     proxy.start()

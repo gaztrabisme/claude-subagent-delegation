@@ -12,7 +12,7 @@ trusting a summary.
 import re
 import sys
 
-OWNER = re.compile(r"\bthe owner\b")
+OWNER = re.compile(r"\b(the owner|Gary)\b")  # early entries call the owner Gary
 
 
 def entries(text):
@@ -30,14 +30,14 @@ def entries(text):
 
 def main(path):
     items = list(entries(open(path, encoding="utf-8").read()))
-    owner = [e for e in items if "the owner" in e["head"] or any(OWNER.search(l) for l in e["body"])]
+    owner = [e for e in items if OWNER.search(e["head"]) or any(OWNER.search(l) for l in e["body"])]
     print(f"# Decision extract from {path}\n")
     print(f"Entries: {len(items)}. With the owner's own words or calls: {len(owner)}.\n")
     print("## Owner entries (lines naming the owner, verbatim)\n")
     for e in owner:
         print(f"### {e['head']}\n")
         for l in e["body"]:
-            if "the owner" in l:
+            if OWNER.search(l):
                 print(l)
         print()
     print("## All entries (headings)\n")

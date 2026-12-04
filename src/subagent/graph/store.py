@@ -11,7 +11,9 @@ import contextlib
 import logging
 import os
 import sqlite3
+import tempfile
 import threading
+import time
 from collections.abc import Iterator
 from pathlib import Path
 
@@ -77,6 +79,28 @@ def usd(micros: int | None) -> float:
     return round((micros or 0) / 1_000_000, 6)
 
 
+def _create_database(path: Path) -> None:
+    """Create a valid empty SQLite file at `path` (0600) atomically.
+
+    A zero-byte file is not safe to race: the first WAL conversion of one can show a
+    second opener "file is not a database".  Link a complete template into place instead.
+    """
+    conn = sqlite3.connect(":memory:")
+    try:
+        template = conn.serialize()
+    finally:
+        conn.close()
+    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(template)
+        with contextlib.suppress(FileExistsError):
+            os.link(tmp, path)
+    finally:
+        with contextlib.suppress(FileNotFoundError):
+            os.unlink(tmp)
+
+
 class Store:
     """The SQLite file. Every write is a `BEGIN IMMEDIATE` transaction on a fresh connection."""
 
@@ -87,8 +111,7 @@ class Store:
             parent.mkdir(parents=True, exist_ok=True)
             os.chmod(parent, 0o700)
         if not self.path.exists():
-            with contextlib.suppress(FileExistsError):
-                os.close(os.open(self.path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600))
+            _create_database(self.path)
         self._local = threading.local()
         self._migrate()
         self._secure_sidecars()
@@ -108,10 +131,37 @@ class Store:
         conn.row_factory = sqlite3.Row
         return conn
 
+    def _ensure_wal(self, conn: sqlite3.Connection) -> None:
+        """Switch to WAL only when needed, retrying a raced switch within BUSY_TIMEOUT_S."""
+        row = conn.execute("PRAGMA journal_mode").fetchone()
+        if row and str(row[0]).lower() == "wal":
+            return
+        deadline = time.monotonic() + BUSY_TIMEOUT_S
+        delay = 0.05
+        while True:
+            try:
+                conn.execute("PRAGMA journal_mode=WAL")
+                return
+            except sqlite3.OperationalError as exc:
+                if "locked" not in str(exc).lower() and "busy" not in str(exc).lower():
+                    raise
+                # Another opener may have won the race while this one was blocked.
+                try:
+                    row = conn.execute("PRAGMA journal_mode").fetchone()
+                except sqlite3.OperationalError:
+                    row = None
+                if row and str(row[0]).lower() == "wal":
+                    return
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise
+                time.sleep(min(delay, remaining))
+                delay = min(delay * 2, 0.5)
+
     def _migrate(self) -> None:
         conn = self._connect()
         try:
-            conn.execute("PRAGMA journal_mode=WAL")
+            self._ensure_wal(conn)
             conn.execute("BEGIN IMMEDIATE")
             try:
                 conn.execute("CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT)")

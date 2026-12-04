@@ -56,6 +56,7 @@ from .providers.base import (
     Session,
     capabilities,
     os_boundary_refusal,
+    uncontained_refusal,
 )
 
 # classify_exit and exit_event are re-exported: they were part of this
@@ -1681,6 +1682,12 @@ class Agent:
         boundary = os_boundary_refusal(self.cfg.driver)
         if boundary:
             raise RuntimeError(boundary)
+        # CG-1: backstop for a refused driver that reached an agent anyway
+        # (e.g. adopted while the refusal was switched off). Read through the
+        # function so base.UNCONTAINED_REFUSED is consulted at call time.
+        uncontained = uncontained_refusal(self.cfg.driver)
+        if uncontained:
+            raise RuntimeError(uncontained)
         self._egress_run_id = run.run_id
         if self.cfg.driver in _PROFILE_DRIVERS:
             self._start_egress_proxy()
@@ -3301,6 +3308,13 @@ class Registry:
         boundary = os_boundary_refusal(chosen.driver)
         if boundary:
             raise RegistryError(boundary)
+        # CG-1: a refused driver is never adopted, whatever the record's
+        # fallback says, and before any directory or approval key is written.
+        # Read through the function so base.UNCONTAINED_REFUSED is consulted
+        # at call time.
+        uncontained = uncontained_refusal(chosen.driver)
+        if uncontained:
+            raise RegistryError(uncontained)
         agent_id = record.get("agent_id")
         if not isinstance(agent_id, str) or not agent_id.startswith("loop-"):
             raise RegistryError("session record agent_id must match loop-<uuid4>")

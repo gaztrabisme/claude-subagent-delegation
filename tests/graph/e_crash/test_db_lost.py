@@ -10,11 +10,11 @@ from ._cluster import pid_alive, task_node, wait_for
 
 def waiting_graph():
     return {"schema": "subagent.graph/1", "id": "waiter", "version": 1,
-            "defaults": {"provider": "codex", "reserve_usd": 0.5},
-            "body": [task_node("w1", "codex"),
+            "defaults": {"provider": "deepseek", "reserve_usd": 0.5},
+            "body": [task_node("w1", "deepseek"),
                      {"id": "ask", "kind": "owner_decision", "question": "Continue?",
                       "options": ["yes", "no"]},
-                     task_node("w2", "codex")]}
+                     task_node("w2", "deepseek")]}
 
 
 def test_lost_temporal_db_marks_root_dead_and_raises_run_dead(make_cluster):

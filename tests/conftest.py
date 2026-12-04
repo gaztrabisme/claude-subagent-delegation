@@ -34,6 +34,24 @@ GPU_CMD = [
 ]
 
 
+def pytest_configure(config):
+    config.addinivalue_line(
+        "markers",
+        "uncontained_refusal: runs with the codex/grok refusal (CG-1) in force; every other test "
+        "runs with UNCONTAINED_REFUSED emptied",
+    )
+
+
+@pytest.fixture(autouse=True)
+def _uncontained_refusal_off(request, monkeypatch):
+    """CG-1 (TCR-CG-1-1): until codex and grok run in a container lane, `unavailable()` refuses
+    them. The codex and grok sandbox, egress and watchdog tests still need those drivers to run, so
+    they get the refusal switched off; tests/cg1 (marked) pin it on the production value."""
+    if request.node.get_closest_marker("uncontained_refusal"):
+        return
+    monkeypatch.setattr("subagent.providers.base.UNCONTAINED_REFUSED", frozenset(), raising=False)
+
+
 @pytest.fixture(autouse=True)
 def _provider_keys(monkeypatch, tmp_path_factory):
     """The glm provider (the default) gets a fake key; every other is unset.

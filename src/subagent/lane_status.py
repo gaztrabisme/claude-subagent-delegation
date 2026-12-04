@@ -28,7 +28,7 @@ from typing import Any
 from . import envelope, health
 from .config import log
 from .lane_state import LaneState
-from .providers.base import os_boundary_refusal
+from .providers.base import os_boundary_refusal, uncontained_refusal
 from .router import clip
 from .secrets import redact_secrets
 from .telemetry.trace import Trace, open_trace
@@ -517,11 +517,13 @@ class LaneStatusStore:
                 until = closure.get("closed_until")
                 closed_until = until.isoformat() if isinstance(until, datetime) else None
                 reason = _reason(closure.get("code"), closure.get("message"), "lane is closed")
-            refusal = os_boundary_refusal(getattr(cfg, "driver", "") or "")
+            driver = getattr(cfg, "driver", "") or ""
+            refusal = os_boundary_refusal(driver) or uncontained_refusal(driver)
             if refusal is not None:
-                # RR-17: this driver cannot run on this platform, so the lane
-                # is closed here whatever the stored record says. The refusal
-                # is computed at read time and never written back.
+                # RR-17 or CG-1: this driver cannot run here, so the lane is
+                # closed at read time whatever the stored record says. The
+                # refusal is never written back. Only the driver's own name
+                # feeds this: a lane whose only gap is "no base URL" stays.
                 state = "closed"
                 reason = refusal
             if state not in ("open", "closed", "unknown"):

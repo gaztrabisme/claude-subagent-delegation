@@ -46,7 +46,7 @@ from .goal import Goal, GoalError, parse_goal
 from .health import check as health_check
 from .lane_status import LaneStatusStore, probe_stale_lanes
 from .loop import loop
-from .providers.base import ProviderConfig, os_boundary_refusal
+from .providers.base import ProviderConfig, os_boundary_refusal, uncontained_refusal
 from .sandbox import OS_SANDBOX_DRIVERS
 
 # The examples `init` offers, one per file.
@@ -359,10 +359,12 @@ def _doctor_row(settings: Settings, cfg: ProviderConfig, args: argparse.Namespac
         # actually used for this driver's child.
         "os_boundary": sys.platform == "darwin" and cfg.driver in OS_SANDBOX_DRIVERS,
     }
-    boundary_refusal = os_boundary_refusal(cfg.driver)
-    if boundary_refusal:
+    # RR-17 (wrong platform) or CG-1 (no container lane yet): a refused
+    # driver reports unavailable and is never probed. RR-17 speaks first.
+    refusal = os_boundary_refusal(cfg.driver) or uncontained_refusal(cfg.driver)
+    if refusal:
         row["available"] = False
-        row["reason"] = boundary_refusal
+        row["reason"] = refusal
     network_allow = list(cfg.network_allow)
     parsed_base = urlsplit(cfg.base_url or "")
     if parsed_base.hostname:
@@ -414,7 +416,7 @@ def _doctor_row(settings: Settings, cfg: ProviderConfig, args: argparse.Namespac
     if not args.no_probe:
         if path is None:
             hard = True
-        if boundary_refusal:
+        if refusal:
             # A refused lane is never probed: no health check, no prompt turn.
             # The missing binary above still counts; the refusal does not.
             row["health_ok"] = False

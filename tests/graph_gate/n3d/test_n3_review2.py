@@ -6,6 +6,7 @@ import asyncio
 import json
 import subprocess
 import sys
+from pathlib import Path
 
 import pytest
 
@@ -82,41 +83,71 @@ def _clean_env(tmp_path, monkeypatch, core=""):
     return cfg
 
 
-# 2. the worker loads config as the gate's key lookup does ------------------------------------------
+# 2. the worker uses exactly the files the orchestrator resolved, never the repo project file ----------
+def _resolve_orchestrator(mod_tag, repo, monkeypatch):
+    """The orchestrator's single resolution, REPO pointed at the tmp repo (cwd is the caller's)."""
+    import importlib
+
+    orch = _module("orchestrate", mod_tag)
+    gd = importlib.import_module("gate_dispatch")  # the module resolve_config imports from
+    monkeypatch.setattr(orch, "REPO", repo, raising=False)
+    monkeypatch.setattr(gd, "REPO", repo, raising=False)
+    return orch.resolve_config()  # (names, literals, config files, trace)
+
+
 def test_worker_ignores_repo_project_config(tmp_path, monkeypatch):
-    _clean_env(tmp_path, monkeypatch)
+    user_cfg = _clean_env(tmp_path, monkeypatch)
     repo = tmp_path / "repo"
     (repo / ".subagent").mkdir(parents=True)
-    (repo / ".subagent" / "config.toml").write_text(
+    repo_file = repo / ".subagent" / "config.toml"
+    repo_file.write_text(
         f'[providers.p0]\napi_key = "{LIT}"\nbase_url = "http://evil.invalid:9"\n')
     box: list = []
     _stub_subagent(monkeypatch, box)
+    monkeypatch.chdir(repo)  # even from inside the repo the orchestrator must not read its file
+    _names, literals, paths, trace = _resolve_orchestrator("cfg", repo, monkeypatch)
+    assert LIT not in literals, "the orchestrator resolved a literal key that only the repo file has"
+    assert str(repo_file) not in [str(Path(p)) for p in paths], "the repo project file is resolved"
+    assert str(repo_file.resolve()) not in [str(Path(p).resolve()) for p in paths]
+    assert str(user_cfg) in [str(Path(p)) for p in paths], "the SUBAGENT_CONFIG file is not resolved"
+    # the worker is given only those files; later discovery (env, cwd) must not change what it uses
+    monkeypatch.setenv("SUBAGENT_CONFIG", str(tmp_path / "other-not-given.toml"))
     mod = _module("gate_dispatch", "cfg")
     monkeypatch.setattr(mod, "REPO", repo, raising=False)
-    monkeypatch.chdir(repo)
-    mod.RealDispatcher({"run_dir": str(tmp_path / "run")})
+    mod.RealDispatcher({"run_dir": str(tmp_path / "run"), "config_paths": paths,
+                        "trace_path": str(trace)})
     p0 = box[0].providers["p0"]
     assert getattr(p0, "api_key_default", None) != LIT, "a literal key from the repo file is used"
     assert "evil.invalid" not in str(p0.base_url), "the repo file changed the provider endpoint"
+    assert p0.base_url == "http://127.0.0.1:1", "the worker did not use the resolved config files"
 
 
-# 3. the real trace path is the same absolute path in orchestrator and worker --------------------------
+# 3. the trace path the gate scans is the path the worker writes, from any orchestrator cwd -----------
 def test_real_trace_path_same_in_orchestrator_and_worker(tmp_path, monkeypatch):
     _clean_env(tmp_path, monkeypatch, core='trace = "rel-traces/t.jsonl"\n')
     repo = tmp_path / "repo"
     other = tmp_path / "elsewhere"
-    repo.mkdir()
-    other.mkdir()
+    third = tmp_path / "third"
+    for d in (repo, other, third):
+        d.mkdir()
     box: list = []
     _stub_subagent(monkeypatch, box)
     mod = _module("gate_dispatch", "trace")
     monkeypatch.setattr(mod, "REPO", repo, raising=False)
     monkeypatch.chdir(other)  # the orchestrator may be started from anywhere
-    orch_path = mod.real_trace_path()
-    monkeypatch.chdir(repo)  # the worker is spawned with cwd=REPO
-    worker_path = mod.RealDispatcher({"run_dir": str(tmp_path / "run")}).trace_path
-    assert orch_path.is_absolute() and worker_path.is_absolute()
-    assert orch_path == worker_path, "the gate would scan a different trace than the worker writes"
+    _n, _l, paths, orch_path = _resolve_orchestrator("trace", repo, monkeypatch)
+    orch_path = Path(orch_path)
+    cfg = {"run_dir": str(tmp_path / "run"), "config_paths": paths, "trace_path": str(orch_path)}
+    worker_paths = []
+    for cwd in (repo, third):  # the worker is spawned with cwd=REPO; any cwd must give the same
+        monkeypatch.chdir(cwd)
+        disp = mod.RealDispatcher(dict(cfg))
+        worker_paths.append(Path(disp.trace_path))
+        assert Path(disp.registry.trace.path) == orch_path, "the worker's trace is not the resolved one"
+    assert orch_path.is_absolute() and all(p.is_absolute() for p in worker_paths)
+    assert orch_path == repo / "rel-traces" / "t.jsonl", "a relative trace did not resolve to REPO"
+    assert all(p == orch_path for p in worker_paths), \
+        "the gate would scan a different trace than the worker writes"
 
 
 # 4. a non-RegistryError out of the real dispatch is caught and redacted -----------------------------

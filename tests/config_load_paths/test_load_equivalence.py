@@ -29,6 +29,11 @@ PROJECT_TABLE = {"core": {"max_agents": 2}, "providers": {"p0": {
 def base_config(tmp_path_factory):
     src = subprocess.run(["git", "show", f"{BASE_COMMIT}:src/subagent/config.py"], cwd=REPO,
                          capture_output=True, text=True, check=True).stdout
+    # The baseline predates DRV-1 (cefbbe8): it imports DRIVER_OMP, which no longer exists. Give it the
+    # removed constant locally so the baseline code runs unchanged; no kept driver is affected.
+    imp, anchor = "    DRIVER_OMP,\n", "from . import adapter\n"
+    assert src.count(imp) == 1 and src.count(anchor) == 1
+    src = src.replace(imp, "").replace(anchor, anchor + 'DRIVER_OMP = "omp"  # removed by DRV-1\n')
     path = tmp_path_factory.mktemp("base") / "config_base.py"
     path.write_text(src)
     spec = importlib.util.spec_from_file_location("subagent._config_base_16fa308", path)
@@ -39,11 +44,43 @@ def base_config(tmp_path_factory):
     return mod
 
 
+# Settings fields that fuse added or removed after the baseline commit 16fa308, in changes unrelated to N3e:
+# run_id (FLK-2), stream_cut_backoff and stream_cut_retries (8f10763), vm (P2 b84839f); allow_unguarded was
+# removed by DRV-1 (4a019e8). They are excluded from the field-by-field comparison; the test below pins
+# that these are the only fields in which the two Settings types differ, so any other drift still fails.
+ADDED_SINCE_BASE = {"run_id", "stream_cut_backoff", "stream_cut_retries", "vm"}
+REMOVED_SINCE_BASE = {"allow_unguarded"}
+
+
 def _view(settings) -> dict:
     """Every field of the Settings, with the per-process approval socket name masked."""
     data = dataclasses.asdict(settings)
     data["approval_socket"] = "<masked>"
-    return {"fields": data, "repr_providers": repr(settings.providers)}
+    for name in ADDED_SINCE_BASE | REMOVED_SINCE_BASE:
+        data.pop(name, None)
+    return {"fields": data, "repr_providers": repr(_norm(settings.providers))}
+
+
+def _norm(node):
+    """Providers as plain data, numbers as floats: G1t (72a5681) coerces config prices to float at load, so
+    `values={'monthly_usd': 80}` in the baseline is `80.0` now. Every other value is compared as is."""
+    if dataclasses.is_dataclass(node) and not isinstance(node, type):
+        return {f.name: _norm(getattr(node, f.name)) for f in dataclasses.fields(node)}
+    if isinstance(node, dict):
+        return {k: _norm(v) for k, v in node.items()}
+    if isinstance(node, (list, tuple)):
+        return [_norm(v) for v in node]
+    if isinstance(node, int) and not isinstance(node, bool):
+        return float(node)
+    return node
+
+
+def test_settings_fields_differ_from_the_baseline_only_by_the_known_drift(base_config, tmp_path, monkeypatch):
+    _isolate(tmp_path, monkeypatch)
+    new = {f.name for f in dataclasses.fields(config.Settings)}
+    old = {f.name for f in dataclasses.fields(base_config.Settings)}
+    assert new - old == ADDED_SINCE_BASE
+    assert old - new == REMOVED_SINCE_BASE
 
 
 def _three(base_config, root, extra):

@@ -87,14 +87,14 @@ def _provider(name, **extra):
 
 
 def _env(tmp_path, monkeypatch, xdg, core=""):
-    """SUBAGENT_CONFIG names p0 (key N3E_KEY). A user config naming p1 with a literal api_key
+    """SUBAGENT_CONFIG names omlx, a gate lane (key N3E_KEY). A user config naming p1 with a literal api_key
     sits where `xdg` says: 'empty' (XDG set to a dir without one, one in HOME), 'unset' (HOME
     one only) or 'with' (XDG one only)."""
     home = tmp_path / "home"
     (home / ".config" / "subagent").mkdir(parents=True, exist_ok=True)
     named = tmp_path / "named.toml"
-    named.write_text(config_text([KEY]).replace('default_provider = "p0"\n',
-                                                'default_provider = "p0"\n' + core))
+    named.write_text(config_text([KEY]).replace('default_provider = "omlx"\n',
+                                                'default_provider = "omlx"\n' + core))
     user = _provider("p1", api_key=LIT)
     monkeypatch.setenv("HOME", str(home))
     monkeypatch.setenv("SUBAGENT_CONFIG", str(named))

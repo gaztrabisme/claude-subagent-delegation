@@ -75,7 +75,7 @@ def _clean_env(tmp_path, monkeypatch, core=""):
     home = tmp_path / "home"
     home.mkdir(exist_ok=True)
     cfg = tmp_path / "user.toml"
-    cfg.write_text(f'[core]\ndefault_provider = "p0"\n{core}\n[providers.p0]\ndriver = "claude"\n'
+    cfg.write_text(f'[core]\ndefault_provider = "omlx"\n{core}\n[providers.omlx]\ndriver = "claude"\n'
                    'base_url = "http://127.0.0.1:1"\nmodel = "m"\napi_key_env = "N3D_KEY"\n')
     monkeypatch.setenv("HOME", str(home))
     monkeypatch.delenv("XDG_CONFIG_HOME", raising=False)
@@ -116,7 +116,7 @@ def test_worker_ignores_repo_project_config(tmp_path, monkeypatch):
     monkeypatch.setattr(mod, "REPO", repo, raising=False)
     mod.RealDispatcher({"run_dir": str(tmp_path / "run"), "config_paths": paths,
                         "trace_path": str(trace)})
-    p0 = box[0].providers["p0"]
+    p0 = box[0].providers["omlx"]
     assert getattr(p0, "api_key_default", None) != LIT, "a literal key from the repo file is used"
     assert "evil.invalid" not in str(p0.base_url), "the repo file changed the provider endpoint"
     assert p0.base_url == "http://127.0.0.1:1", "the worker did not use the resolved config files"

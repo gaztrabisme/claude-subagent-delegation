@@ -23,12 +23,18 @@ LONG_ECHO = (
 )
 
 
-def config_text(names, default="pa"):
+# The gate's lanes (lane_caps); only their providers' api_key_env names are forwarded to the worker (TCR-N3-port r5).
+LANE_NAMES = ("omlx", "deepseek")
+
+
+def config_text(names, default="omlx"):
+    """The first names are declared as the gate's lane providers, the rest under other names."""
     parts = [f'[core]\ndefault_provider = "{default}"\n']
     for i, name in enumerate(names):
-        parts.append(f'\n[providers.p{i}]\ndriver = "claude"\nbase_url = "http://127.0.0.1:1"\n'
+        pname = LANE_NAMES[i] if i < len(LANE_NAMES) else f"p{i}"
+        parts.append(f'\n[providers.{pname}]\ndriver = "claude"\nbase_url = "http://127.0.0.1:1"\n'
                      f'model = "m"\napi_key_env = "{name}"\n')
-    return "".join(parts).replace('"pa"', '"p0"')
+    return "".join(parts)
 
 
 def setup_env(tmp_path, monkeypatch, values, extra_parent=None, name="cfg.toml"):

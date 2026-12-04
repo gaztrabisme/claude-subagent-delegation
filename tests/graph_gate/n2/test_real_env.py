@@ -26,15 +26,15 @@ VAL_A, VAL_B, VAL_O = "sentinel-A-7f3e91c2", "sentinel-B-4d1a88b0", "sentinel-O-
 SENTINELS = (VAL_A, VAL_B, VAL_O)
 CONFIG_TEXT = f"""
 [core]
-default_provider = "pa"
+default_provider = "omlx"
 
-[providers.pa]
+[providers.omlx]
 driver = "claude"
 base_url = "http://127.0.0.1:1"
 model = "m"
 api_key_env = "{KEY_A}"
 
-[providers.pb]
+[providers.deepseek]
 driver = "claude"
 base_url = "http://127.0.0.1:1"
 model = "m"

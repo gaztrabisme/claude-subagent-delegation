@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Fake Claude Code CLI for the test suite.
 
-Same scenario protocol as fake_copilot.py (FAKE_SCRIPT, FAKE_MODEL, FAKE_PROMPT,
+Same scenario protocol as the other fake CLIs (FAKE_SCRIPT, FAKE_MODEL, FAKE_PROMPT,
 FAKE_FAIL_MODEL), but it speaks Claude stream-json and gates the scenario's one
 Bash tool call through the PreToolUse hook named by the `--settings` file, so
 the supervisor's deterministic tier is exercised exactly like the real child.

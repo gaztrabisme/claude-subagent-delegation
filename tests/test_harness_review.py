@@ -407,7 +407,7 @@ def _driver_provider(driver: str) -> dict[str, Any]:
     return {"driver": driver, "binary": driver}
 
 
-@pytest.mark.parametrize("driver", ["claude", "codex", "copilot"])
+@pytest.mark.parametrize("driver", ["claude", "codex"])
 def test_unmodified_conformance_fixtures_pass_for_every_driver(
     tmp_path: Path, driver: str
 ) -> None:
@@ -462,7 +462,7 @@ def test_codex_known_error_and_reasoning_events_do_not_trigger_false_drift(
     assert _field(res, "ok", "passed") is True, res
 
 
-@pytest.mark.parametrize("driver", ["claude", "codex", "copilot"])
+@pytest.mark.parametrize("driver", ["claude", "codex"])
 @pytest.mark.parametrize("position", ["append", "insert"])
 def test_drift_unknown_event_appended_or_inserted_fails_verify(
     tmp_path: Path, driver: str, position: str

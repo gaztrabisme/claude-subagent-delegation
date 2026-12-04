@@ -10,7 +10,7 @@ from subagent.cli import main
 from subagent.commands import init as init_command
 
 NAMES = (
-    "claude", "copilot", "codex", "glm", "deepseek", "llama.cpp", "omlx", "vllm", "full",
+    "claude", "codex", "glm", "deepseek", "llama.cpp", "omlx", "vllm", "full",
 )
 
 
@@ -106,7 +106,7 @@ def test_init_detect_skips_missing_clis(tmp_path: Path, monkeypatch, capsys) -> 
 def test_init_detect_yes_adds_detected_subscription_tables(
     tmp_path: Path, monkeypatch, capsys
 ) -> None:
-    detected = {"claude", "codex", "copilot", "gemini", "grok"}
+    detected = {"claude", "codex", "grok"}
     monkeypatch.setattr(
         init_command.shutil,
         "which",

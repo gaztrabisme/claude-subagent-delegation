@@ -173,8 +173,11 @@ model = "gpt-5.6-sol"
 ```
 
 - `driver` is one of `claude` (any Anthropic-compatible endpoint: DeepSeek, GLM, llama.cpp, vLLM,
-  oMLX), `codex`, `copilot`, `grok`, or `gemini`. `claude` providers need `base_url`, `model` and
-  `api_key_env`; the CLI drivers (`codex`, `copilot`, `grok`, `gemini`) own their own login.
+  oMLX), `codex`, `dsh`, `grok`, or `antigravity`. `claude` providers need `base_url`, `model` and
+  `api_key_env`, or `auth = "login"` to use the owner's Claude login. `dsh` takes `api_key_env`
+  (mapped to `DEEPSEEK_API_KEY`) or `auth = "login"` for the owner's DSH credentials; `grok` takes
+  an optional `api_key_env` (mapped to `XAI_API_KEY`) or the CLI's own OAuth login, while `codex`
+  and `antigravity` use their own login.
   `local = true` marks a provider as local (used by `--fallback local`).
 - `[loop.tiers.normal]` / `[loop.tiers.hard]` map a tier to a `provider` and optional `model`;
   `[loop.review]` and `[loop.test_writer]` name the providers for the two reviews and the test

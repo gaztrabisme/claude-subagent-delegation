@@ -64,7 +64,6 @@ from .providers.claude import (  # noqa: F401
     classify_exit,
     exit_event,
 )
-from .providers.omp_config import OMP_HOOK
 from .router import FALLBACK_MODES
 from .sandbox import (
     agent_profile_kwargs,
@@ -93,11 +92,11 @@ TERMINAL_STATES = frozenset({COMPLETED, COMPLETED_UNVERIFIED, FAILED, CANCELLED}
 
 # Drivers whose child runs the guard hook: each gets an egress proxy (A10) and,
 # on macOS, one Seatbelt profile (A9). codex and dsh build that profile in their
-# own spawn; the server wraps claude and omp here. antigravity has no hook: the
-# same server-built profile and proxy are its only boundary (R1a-agy G1).
-_HOOK_DRIVERS = frozenset({"claude", "codex", "omp", "dsh"})
+# own spawn; the server wraps claude here. antigravity has no hook: the same
+# server-built profile and proxy are its only boundary (R1a-agy G1).
+_HOOK_DRIVERS = frozenset({"claude", "codex", "dsh"})
 _PROFILE_DRIVERS = _HOOK_DRIVERS | {"antigravity"}
-_SERVER_WRAPPED_DRIVERS = frozenset({"claude", "omp", "antigravity"})
+_SERVER_WRAPPED_DRIVERS = frozenset({"claude", "antigravity"})
 
 PHASE_QUEUED = "queued"
 PHASE_RUNNING = "running"
@@ -244,7 +243,7 @@ class Usage:
     reasoning: int = 0
     steps: int = 0  # tool calls
     turns: int = 0  # model turns, as --max-turns counts them
-    credits: float | None = None  # Copilot AI credits (nano-AIU / 1e9)
+    credits: float | None = None  # AI-credit spend (nano-AIU / 1e9)
     # A service's whole-run snapshot. Its wire fields and total are authoritative.
     native: dict[str, Any] | None = None
 
@@ -815,9 +814,6 @@ class Run:
     # MCP waits end at a human gate as well as at a terminal result. `done`
     # continues to mean terminal, for callers that require completion.
     await_ready: threading.Event = field(default_factory=threading.Event)
-    admission_ready: threading.Event = field(default_factory=threading.Event)
-    admission_error: str | None = None
-    cancel_pending: bool = False
     native_outcome: dict[str, Any] | None = None
     native_usage: bool = False
     usage_unreported: list[str] = field(default_factory=list)
@@ -1115,34 +1111,6 @@ class Agent:
             target=self._worker, name=f"sam-agent-{agent_id}", daemon=True
         )
         self._thread.start()
-
-    def wait_admission(self, run: Run, timeout: float = 5.0) -> None:
-        """Opt-in boundary for clients that require synchronous input errors."""
-        if not capabilities(self.driver).admission_barrier:
-            return
-        if not run.admission_ready.wait(timeout):
-            # A serial continuation may still be queued behind a human wait.
-            # Cancel only that unsubmitted run, never the active service job.
-            queued = False
-            finished = False
-            with self._dispatch_lock, self._wake:
-                queued = run.started_at is None
-                if queued:
-                    if run in self._queue:
-                        self._queue.remove(run)
-                    run.trip = (KILL_TIMEOUT, "provider admission timed out before submission")
-                    finished = self._finish_locked(run)
-            if queued:
-                # This run never owned the agent's active lane lease; an
-                # earlier human-waiting run may still be using it. A run that
-                # already had its terminal state was recorded then.
-                if finished:
-                    self._record_lane_status(run, release_active_lane=False)
-                raise RegistryError("provider admission timed out before submission")
-            self.close("provider admission timed out", kind=KILL_TIMEOUT)
-            raise RegistryError("provider admission timed out; cancellation requested")
-        if run.admission_error:
-            raise RegistryError(run.admission_error)
 
     @property
     def closed(self) -> bool:
@@ -1456,8 +1424,6 @@ class Agent:
                 self._cancel_complete.set()
         for run in self.runs():
             if run.state == WORKING:
-                if run.cancel_pending:
-                    continue
                 run.state = FAILED if kind in KILL_IS_FAILURE else CANCELLED
                 run.error = reason
                 run.phase = PHASE_DONE
@@ -1466,7 +1432,7 @@ class Agent:
                 run.await_ready.set()
                 self._record_lane_status(run)
         self._thread.join(timeout=8)
-        self._closed = not any(r.cancel_pending for r in self.runs())
+        self._closed = True
         if self._closed:
             self._stop_egress_proxy()
             key_file = self.settings.session_root / "agents" / self.agent_id / "approval.key"
@@ -1477,10 +1443,10 @@ class Agent:
             if self._on_close is not None:
                 callback, self._on_close = self._on_close, None
                 callback(self.agent_id)
-        # A second close may resolve a previously uncertain native cancel after
-        # the serial worker has stopped. Its retained guard still belongs here.
+        # Finish any run the serial worker left unresolved; its pre-verify
+        # still belongs here (the loop's test-guard release).
         for run in self.runs():
-            if run.pre_verify_result is None and not run.cancel_pending:
+            if run.pre_verify_result is None:
                 self._run_pre_verify(run)
                 if not run.done.is_set():
                     self._finish(run)
@@ -1663,8 +1629,7 @@ class Agent:
         self._boot()
         while True:
             with self._wake:
-                while (not self._queue or any(r.cancel_pending for r in self._runs.values())) \
-                        and not self._closing:
+                while not self._queue and not self._closing:
                     self._wake.wait(timeout=0.5)
                 if self._closing and not self._queue:
                     break
@@ -1758,8 +1723,8 @@ class Agent:
         # Driver processes start lazily in events(), through Process._start().
         # Wrap before publishing or consuming one so all descendants inherit it.
         # codex and dsh build their one profile themselves (they coordinate
-        # their inner sandbox mode with it); claude, omp and antigravity are
-        # wrapped here.
+        # their inner sandbox mode with it); claude and antigravity are wrapped
+        # here.
         if (sys.platform == "darwin" and self.cfg.driver in _SERVER_WRAPPED_DRIVERS
                 and isinstance(getattr(process, "argv", None), list)):
             driver_module = importlib.import_module(f".providers.{self.cfg.driver}", __package__)
@@ -1910,8 +1875,7 @@ class Agent:
                 and self.session_id is None):
             # A queued predecessor may have refused after follow_up was called.
             # A continuation can never turn into a fresh native delegate.
-            run.admission_error = "native agent was never admitted; delegate a new task"
-            run.error = run.admission_error
+            run.error = "native agent was never admitted; delegate a new task"
             run.state = FAILED
             run.finish_reason = "error"
             self._finish(run)
@@ -1937,10 +1901,7 @@ class Agent:
                 return
             self._set_active_lane(self.cfg.name)
             self._turn(run, run.prompt, resume=self.session_id)
-        if (capabilities(self.driver).confirmed_cancel
-                and self.session().data.pop("cancellation_required", False)):
-            self._cancel_provider("native admission could not be determined", "error", run)
-        if run.native_outcome is not None and run.state == WORKING and not run.cancel_pending:
+        if run.native_outcome is not None and run.state == WORKING:
             self._follow_native(run)
         # Release the caller's guard only when all provider work has ended,
         # including service work that outlived the CLI. Exceptions reach the
@@ -2030,8 +1991,6 @@ class Agent:
             with self._dispatch_lock:
                 if self._closing and not self._cancel_complete.is_set():
                     continue
-                if run.cancel_pending:
-                    return
                 self._release_pre_verify(run)
                 return
 
@@ -2441,14 +2400,6 @@ class Agent:
                     proc.kill()
                     return []
                 for event in proc.events():
-                    if capabilities(self.driver).admission_barrier:
-                        if event.get("admission_error"):
-                            run.admission_error = redact_secrets(
-                                str(event["admission_error"]), self.settings.leaked_keys,
-                            )
-                            run.admission_ready.set()
-                        elif event.get("admitted"):
-                            run.admission_ready.set()
                     self.last_activity = _now()
                     if capabilities(self.driver).native_outcome and "outcome" in event:
                         # _collect buffers events until the CLI exits. Pause as
@@ -2701,8 +2652,8 @@ class Agent:
                                     observe_wait=not event.get("_native_wait_observed", False))
                 return
             # Tokens were counted as the events arrived (_Meter, via _account).
-            # Credits are whole-run (Copilot's session.usage_checkpoint), not
-            # per message, so the result event is the only place they arrive.
+            # Credits are whole-run, not per message, so the result event is
+            # the only place they arrive.
             usage = event.get("usage")
             if isinstance(usage, dict):
                 run.usage.add({"credits": usage.get("credits")})
@@ -2821,8 +2772,6 @@ class Agent:
             try:
                 snapshot = self.driver.cancel(self.session(), reason=reason, kind=kind)
                 self._cancelled_requests.add(key)
-                if run is not None:
-                    run.cancel_pending = False
                 if (isinstance(snapshot, dict) and run is not None
                         and (not capabilities(self.driver).run_context
                              or self.session().data.get("request_id") == run.request_id)):
@@ -2841,15 +2790,7 @@ class Agent:
                     snapshot.update(needs_human=False)
                     run.observe_native_wait(snapshot, _now())
                     snapshot.pop("human_action", None)
-                    snapshot.setdefault("extra", {}).update(
-                        cancellation_confirmed=False, cancellation_error=message,
-                    )
                     run.native_outcome = snapshot
-                    if capabilities(self.driver).confirmed_cancel and not run.done.is_set():
-                        run.cancel_pending = True
-                        run.state = WORKING
-                        run.phase = "cancellation_pending"
-                        run.await_ready.set()
                 log.warning("provider cancel failed for %s: %s: %s",
                             self.agent_id, type(exc).__name__, message)
 
@@ -2863,7 +2804,7 @@ class Agent:
                 if self._closing and not self._cancel_complete.is_set():
                     continue
                 wrote = self._finish_locked(run)
-                finished = wrote and run.done.is_set() and not run.cancel_pending
+                finished = wrote and run.done.is_set()
                 break
         if finished:
             self._record_lane_status(run)
@@ -2875,7 +2816,6 @@ class Agent:
         observation. A run `end_run` already finished keeps that outcome, even
         if a later cancel sets `_kill_kind`.
         """
-        run.admission_ready.set()
         if run.trace_written:
             # One `run` record per run. `close()` gives a run its terminal
             # state without writing a trace, so `trace_written`, not
@@ -2883,11 +2823,6 @@ class Agent:
             return False
         if run.done.is_set() and self._kill_kind is None:
             # Something else already gave this run its terminal state.
-            return False
-        if run.cancel_pending:
-            run.state = WORKING
-            run.phase = "cancellation_pending"
-            run.await_ready.set()
             return False
         if self._kill_kind:
             kind = self._kill_kind
@@ -2987,7 +2922,6 @@ class Registry:
         )
         protect(settings.session_root)
         protect(APPROVAL_HOOK)
-        protect(OMP_HOOK)
         self.lane_state = LaneState(settings.session_root)
         self.lane_status = LaneStatusStore(
             settings.session_root, redact_keys=settings.leaked_keys
@@ -3003,8 +2937,6 @@ class Registry:
         # Agent id -> the exceptions its abandoned close thread raised after
         # the pass moved on; the next pass logs them.
         self._reap_errors: dict[str, list[BaseException]] = {}
-        self._requests_lock = threading.RLock()
-        self._requests: dict[tuple[str, ...], tuple[dict[str, Any], Run]] = {}
         self._agent_cleanup_callbacks: list[Callable[[str], None]] = []
         self._counter = itertools.count(1)
         # Agent ids name directories under the shared session root
@@ -3034,25 +2966,6 @@ class Registry:
     # stopped within about this long, plus end_run's own kill window.
     REAP_DEADLINE_STEP = 1.0
 
-    def request_once(self, scope: tuple[str, ...], request_id: str | None,
-                     arguments: dict[str, Any], submit: Callable[[], Run]) -> Run:
-        """Process-local outer identity for a service's caller idempotency key."""
-        if request_id is None:
-            return submit()
-        if not request_id:
-            raise RegistryError("request_id must be a non-empty string")
-        key = (*scope, request_id)
-        with self._requests_lock:
-            previous = self._requests.get(key)
-            if previous is not None:
-                original, run = previous
-                if original != arguments:
-                    raise RegistryError("request_id reused with different arguments")
-                return run
-            run = submit()
-            self._requests[key] = (copy.deepcopy(arguments), run)
-            return run
-
     def register_agent_cleanup(self, callback: Callable[[str], None]) -> None:
         """Register per-agent security state to discard at close/eviction."""
         self._agent_cleanup_callbacks.append(callback)
@@ -3068,18 +2981,6 @@ class Registry:
             key_file.unlink(missing_ok=True)
         except OSError:
             log.warning("could not remove approval key for %s", agent_id, exc_info=True)
-
-    def replay_continue(self, agent_id: str, request_id: str | None,
-                        arguments: dict[str, Any]) -> Run | None:
-        # Archived/closed agents still support a replay of an existing request.
-        if request_id is not None:
-            with self._requests_lock:
-                for key, (original, run) in self._requests.items():
-                    if key[-1] == request_id and run.agent_id == agent_id:
-                        if original != arguments:
-                            raise RegistryError("request_id reused with different arguments")
-                        return run
-        return None
 
     def reap_once(self) -> list[tuple[str, str]]:
         now = _now()

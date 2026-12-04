@@ -19,12 +19,8 @@ _VERSION = re.compile(r"\d+(?:\.\d+)+(?:[-+][A-Za-z0-9][A-Za-z0-9.-]*)?")
 _DEFAULT_BINARIES = {
     "claude": "claude",
     "codex": "codex",
-    "copilot": "copilot",
-    "gemini": "gemini",
     "grok": "grok",
     "antigravity": "agy",
-    "omp": "omp",
-    "epi": "epi",
 }
 Runner = Callable[[list[str], float], tuple[int, str, str]]
 

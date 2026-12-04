@@ -18,8 +18,6 @@ from typing import Any
 from subagent.providers import for_driver
 from subagent.providers.base import Session
 from subagent.providers.codex import prepare_home
-from subagent.providers.omp_config import OMP_HOOK, write_agent_config
-from subagent.providers.omp_config import child_env as omp_child_env
 from subagent.runs import Registry
 from subagent.telemetry.trace import Trace
 from tests.conftest import make_settings
@@ -264,13 +262,6 @@ def _make_driver_settings(
             "api_key_env": "DEEPSEEK_API_KEY",
             "experimental": True,
         },
-        "omp_p": {
-            "driver": "omp",
-            "binary": str(fake_bin),
-            "base_url": "http://127.0.0.1:8000/v1",
-            "model": "qwen-test",
-            "experimental": True,
-        },
     }
     settings = make_settings(
         tmp_path,
@@ -296,7 +287,7 @@ def _assert_cmd_has_key_file(cmd: str, agent_id: str, expected_key_file: Path) -
 def test_q5_guard_hook_command_and_all_hook_drivers_carry_key_file(
     tmp_path: Path, monkeypatch
 ) -> None:
-    """Q5: guard_hook_command and claude/codex/dsh/omp hook setups pass --key-file."""
+    """Q5: guard_hook_command and claude/codex/dsh hook setups pass --key-file."""
     settings, ws = _make_driver_settings(tmp_path, monkeypatch, max_agents=8)
     reg = Registry(settings, start_reaper=False)
     try:
@@ -332,27 +323,6 @@ def test_q5_guard_hook_command_and_all_hook_drivers_carry_key_file(
             settings, a_dsh.agent_id, settings.provider("dsh_p"), Session(provider="dsh_p")
         )
         _assert_cmd_has_key_file(dsh_env["SUBAGENT_GUARD_HOOK"], a_dsh.agent_id, dsh_key_path)
-
-        # 4. OMP env (+ omp_hook.ts forwarding --key-file)
-        a_omp = reg.create_agent("o", ws, provider="omp_p")
-        omp_key_path = settings.session_root / "agents" / a_omp.agent_id / "approval.key"
-        omp_env = omp_child_env(settings, a_omp.agent_id, settings.provider("omp_p"))
-        hook_val = omp_env.get("SUBAGENT_GUARD_HOOK", "")
-        in_hook_cmd = (
-            "--key-file" in hook_val
-            and str(omp_key_path.resolve()) in str(Path(shlex.split(hook_val)[-1]).resolve())
-            if "--key-file" in hook_val
-            else False
-        )
-        key_file_env = omp_env.get("SUBAGENT_GUARD_KEY_FILE")
-        in_env_var = (
-            bool(key_file_env)
-            and Path(key_file_env).resolve() == omp_key_path.resolve()
-            and "--key-file" in OMP_HOOK.read_text(encoding="utf-8")
-        )
-        assert in_hook_cmd or in_env_var, (
-            f"omp env must pass --key-file pointing at {omp_key_path}; got {omp_env!r}"
-        )
     finally:
         reg.shutdown()
 
@@ -368,7 +338,7 @@ def test_q5_approval_key_never_leaks_in_argv_env_files_or_trace(
     argvs: list[list[str]] = []
     envs: list[dict[str, str]] = []
     try:
-        for pname in ("claude_p", "codex_p", "dsh_p", "omp_p"):
+        for pname in ("claude_p", "codex_p", "dsh_p"):
             agent = reg.create_agent(pname, ws, provider=pname)
             key_hex = agent.approval_key.hex()
             key_file = (settings.session_root / "agents" / agent.agent_id / "approval.key").resolve()
@@ -379,8 +349,6 @@ def test_q5_approval_key_never_leaks_in_argv_env_files_or_trace(
             session = Session(provider=pname)
             if cfg.driver == "codex":
                 session.home = prepare_home(settings, agent.agent_id, cfg)
-            elif cfg.driver == "omp":
-                write_agent_config(settings, agent.agent_id, cfg, cfg.model)
 
             argvs.append(driver.argv(cfg, settings, agent.agent_id, "task", ws, session, cfg.model))
             envs.append(driver.env(settings, agent.agent_id, cfg, session))

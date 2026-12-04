@@ -6,9 +6,11 @@ The corpus and baseline actions are from R2's classifier_probe.py against
 
 import os
 from contextlib import contextmanager
+from types import SimpleNamespace
 
 import pytest
 
+from subagent import providers
 from subagent.config import Settings
 from subagent.guard import classify
 from subagent.providers.base import ProviderConfig
@@ -51,10 +53,15 @@ def ordinary_project(tmp_path, monkeypatch):
     token.parent.mkdir()
     token.write_text('test-token-canary\n')
     token.chmod(0o600)
-    cfg = ProviderConfig(name='epi', driver='epi', vendor='epi', experimental=True,
-                         extra={'token_file': str(token)})
+    declaration = SimpleNamespace(secret_files=lambda cfg: (token,))
+    original = providers.for_driver
+    monkeypatch.setattr(
+        providers, 'for_driver',
+        lambda name: declaration if name == 'declared' else original(name),
+    )
+    cfg = ProviderConfig(name='declared', driver='declared', vendor='none')
     settings = Settings(workspace=workspace, session_root=workspace / 'sessions',
-                        providers={'epi': cfg})
+                        providers={'declared': cfg})
     monkeypatch.setattr(classify, '_provider_homes', ())
     monkeypatch.setattr(classify, '_provider_secret_files', ())
     classify.protect_provider_homes(settings)

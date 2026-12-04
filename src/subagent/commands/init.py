@@ -11,7 +11,7 @@ from typing import Any
 from .. import config
 from ..config import ConfigError
 
-SUBSCRIPTION_CLIS = ("claude", "codex", "copilot", "gemini", "grok")
+SUBSCRIPTION_CLIS = ("claude", "codex", "grok")
 
 
 def _cli():

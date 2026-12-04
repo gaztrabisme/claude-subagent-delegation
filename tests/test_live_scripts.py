@@ -241,18 +241,18 @@ def test_proxy_base_url_preserves_configured_path(configured, expected):
     assert smoke._proxy_base_url(proxy, configured) == expected
 
 
-def test_smoke_omp_override_keeps_v1_and_prints_forbidden_fields(
+def test_smoke_omlx_override_keeps_v1_and_prints_forbidden_fields(
         tmp_path, monkeypatch, capsys):
     seen: dict[str, Any] = {}
     _patch_smoke_main(monkeypatch, tmp_path, seen)
-    config = tmp_path / "omp.toml"
+    config = tmp_path / "omlx.toml"
     config.write_text(
         '[core]\ndefault_provider = "omlx"\n\n'
-        '[providers.omlx]\ndriver = "omp"\nmodel = "test-model"\n'
+        '[providers.omlx]\ndriver = "claude"\nmodel = "test-model"\n'
         'base_url = "http://127.0.0.1:8000/v1"\n',
         encoding="utf-8",
     )
-    cfg = SimpleNamespace(name="omlx", driver="omp", model="test-model", effort="low",
+    cfg = SimpleNamespace(name="omlx", driver="claude", model="test-model", effort="low",
                           base_url="http://127.0.0.1:8000/v1", vendor="omlx")
     settings = SimpleNamespace(default_provider="omlx", providers={"omlx": cfg})
     monkeypatch.setattr(smoke.lane_harness, "load_settings", lambda *_args, **_kwargs: settings)

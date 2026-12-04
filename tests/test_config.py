@@ -48,23 +48,19 @@ def test_guard_secret_env_names_include_configured_keys_and_driver_injections(tm
                 name="grok", driver="grok", vendor="grok",
                 api_key_envs=("CUSTOM_GROK_CREDENTIAL",),
             ),
-            "omp": ProviderConfig(
-                name="omp", driver="omp", vendor="omp",
-                api_key_envs=("OMLX_API_KEY",),
-            ),
         },
     )
 
     assert set(settings.guard_secret_env_names) == {
         "ANTHROPIC_AUTH_TOKEN", "CUSTOM_CLAUDE_KEY", "CUSTOM_GROK_CREDENTIAL",
-        "OMLX_API_KEY", "SUBAGENT_OMP_API_KEY", "XAI_API_KEY",
+        "XAI_API_KEY",
     }
 
 
 def test_default_approval_socket_falls_back_when_tmpdir_path_is_too_long(
     tmp_path: Path, monkeypatch
 ):
-    fallback_root = Path(__file__).resolve().parents[1] / ".t"
+    fallback_root = Path.home() / f".subagent-t-{os.urandom(4).hex()}"
     shutil.rmtree(fallback_root, ignore_errors=True)
     monkeypatch.setattr(config, "SHORT_SOCKET_ROOT", fallback_root)
     monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "xdg"))
@@ -180,10 +176,10 @@ def test_config_unknown_driver_is_refused(tmp_path: Path):
 
 
 def test_config_a_ported_cli_driver_is_available(tmp_path: Path):
-    settings = _load(tmp_path, {"providers": {"c": {"driver": "copilot", "model": "m"}}})
+    settings = _load(tmp_path, {"providers": {"c": {"driver": "codex", "model": "m"}}})
     cfg = settings.provider("c")
-    assert cfg.vendor == "copilot"
-    # The Copilot CLI owns its own connection; only its binary is checked, at boot.
+    assert cfg.vendor == "codex"
+    # The Codex CLI owns its own connection; only its binary is checked, at boot.
     assert cfg.unavailable() is None
 
 
@@ -266,7 +262,7 @@ def test_config_a_claude_provider_with_no_declared_key_warns_at_load(tmp_path: P
     }})
     assert any("bare" in w and "api_key" in w for w in settings.warnings)
     # A CLI driver that owns its login needs no key and stays silent.
-    settings = _load(tmp_path, {"providers": {"c": {"driver": "copilot"}}}, name="b.toml")
+    settings = _load(tmp_path, {"providers": {"c": {"driver": "codex"}}}, name="b.toml")
     assert settings.warnings == ()
 
 
@@ -282,7 +278,6 @@ def test_config_api_key_literal_is_used_when_no_variable_is_set(tmp_path: Path):
 
 @pytest.mark.parametrize(("table", "vendor"), [
     ({"driver": "codex"}, "codex"),
-    ({"driver": "copilot"}, "copilot"),
     ({"driver": "grok"}, "grok"),
     ({"driver": "claude", "base_url": "https://api.z.ai/api/anthropic"}, "zai"),
     ({"driver": "claude", "base_url": "https://api.deepseek.com/anthropic"}, "deepseek"),

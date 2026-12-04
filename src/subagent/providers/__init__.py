@@ -8,12 +8,8 @@ from .base import (
     DRIVER_ANTIGRAVITY,
     DRIVER_CLAUDE,
     DRIVER_CODEX,
-    DRIVER_COPILOT,
     DRIVER_DSH,
-    DRIVER_EPI,
-    DRIVER_GEMINI,
     DRIVER_GROK,
-    DRIVER_OMP,
     DRIVERS,
     HealthSpec,
     PricingSpec,
@@ -42,18 +38,10 @@ def for_driver(name: str) -> Any:
         from .codex import CODEX_PROVIDER as provider
     elif name == DRIVER_DSH:
         from .dsh import DSH_PROVIDER as provider
-    elif name == DRIVER_COPILOT:
-        from .copilot import COPILOT_PROVIDER as provider
-    elif name == DRIVER_GEMINI:
-        from .gemini import GEMINI_PROVIDER as provider
     elif name == DRIVER_GROK:
         from .grok import GROK_PROVIDER as provider
-    elif name == DRIVER_OMP:
-        from .omp import OMP_PROVIDER as provider
     elif name == DRIVER_ANTIGRAVITY:
         from .antigravity import ANTIGRAVITY_PROVIDER as provider
-    elif name == DRIVER_EPI:
-        from .epi import EPI_PROVIDER as provider
     else:
         raise KeyError(f"unknown driver {name!r}; expected one of {', '.join(DRIVERS)}")
     _CACHE[name] = provider
@@ -65,7 +53,6 @@ __all__ = [
     "DRIVER_CLAUDE",
     "DRIVER_CODEX",
     "DRIVER_DSH",
-    "DRIVER_OMP",
     "DRIVER_ANTIGRAVITY",
     "HealthSpec",
     "PricingSpec",

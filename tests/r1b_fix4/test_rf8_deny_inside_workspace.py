@@ -75,24 +75,18 @@ def test_rf8_g4a_deny_read_file_inside_workspace_is_unreadable(tmp_path) -> None
     assert data.get("own_write") == "ok", data
 
 
-def test_rf8_g4b_guard_secret_file_inside_workspace_is_unreadable(tmp_path) -> None:
-    """RF8-G4b: an epi token_file (guard secret file) placed inside the workspace is unreadable by a verification command."""
+def test_rf8_g4b_guard_secret_file_inside_workspace_is_unreadable(
+    tmp_path, monkeypatch
+) -> None:
+    """RF8-G4b: a dsh owner-home credential inside the workspace is unreadable by a verification command."""
     ws = tmp_path / "ws"
     (ws / "private").mkdir(parents=True)
-    token = ws / "private" / "caller.token"
+    token = ws / "private" / ".credentials.yaml"
     token.write_text(_SECRET, encoding="utf-8")
     other = ws / "readme.txt"
     other.write_text("plain", encoding="utf-8")
-    providers = {
-        "epi": {
-            "driver": "epi",
-            "binary": "/nonexistent/epi",
-            "token_file": str(token),
-            "project_root": str(tmp_path / "proj"),
-            "experimental": True,
-            "local": True,
-        }
-    }
+    monkeypatch.setenv("DSH_OWNER_HOME", str(ws / "private"))
+    providers = {"deepseek": {"driver": "dsh", "model": "m", "experimental": True}}
     settings = make_settings(tmp_path, providers=providers, verify_timeout=15.0)
     result, data = _run(ws, settings, {"token": str(token), "other": str(other)})
     assert data.get("token", {}).get("err", "").startswith("PermissionError"), (data, result.reason)

@@ -33,7 +33,7 @@ def test_in_process_delegate_passes_deny_read_to_registry(tmp_path: Path):
 def test_in_process_server_uses_short_socket_for_long_session_root(
     tmp_path: Path, monkeypatch
 ):
-    short_socket_root = Path(__file__).resolve().parents[1] / ".t"
+    short_socket_root = Path.home() / f".subagent-t-{os.urandom(4).hex()}"
     shutil.rmtree(short_socket_root, ignore_errors=True)
     monkeypatch.setattr(config, "SHORT_SOCKET_ROOT", short_socket_root)
     session_root = tmp_path / ("sessions-" + "x" * 80)

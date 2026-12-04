@@ -1,7 +1,7 @@
 [project]
 name = "subagent"
 version = "0.1.0"
-description = "Delegate coding work to a cheaper AI worker on any configured provider (Codex, Copilot, DeepSeek, GLM, Grok, Gemini, local llama.cpp/vLLM/oMLX): plan, tests, worker rounds, verification, cross-family review, and per-provider cost."
+description = "Delegate coding work to a cheaper AI worker on any configured provider (Codex, DeepSeek, GLM, Grok, Gemini, local llama.cpp/vLLM/oMLX): plan, tests, worker rounds, verification, cross-family review, and per-provider cost."
 readme = "README.md"
 license = { text = "MIT" }
 requires-python = ">=3.11"

@@ -14,11 +14,10 @@ from typing import Any
 import pytest
 
 from subagent import health, lane_status
-from subagent.runs import FAILED, Registry, RegistryError
+from subagent.runs import FAILED, Registry
 
 from .conftest import make_settings
 from .test_lane_status import FAKE_CLAUDE, _fake_claude_provider
-from .test_lane_status_review import EPI_FAKE_ENV, FAKE_EPI
 from .test_runs import FakeProcess, _wait
 
 
@@ -228,59 +227,3 @@ def test_review_2_fallback_hop_cancel_before_hop_ran_records_lane_status(
 
 
 # --- Finding 3 (minor): wait_admission() bypasses _record_lane_status() ---------
-
-
-def test_review_3_wait_admission_queued_timeout_records_lane_status(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    token = tmp_path / "caller.token"
-    token.write_text("test-review2-epi-canary\n", encoding="utf-8")
-    token.chmod(0o600)
-    (tmp_path / ".pi").mkdir(exist_ok=True)
-    (tmp_path / ".pi" / "board.db").touch()
-
-    record = tmp_path / "epi-calls.jsonl"
-    monkeypatch.setenv("FAKE_EPI_RECORD", str(record))
-    monkeypatch.setenv("FAKE_EPI_SCOPE", str(tmp_path))
-    monkeypatch.setenv("FAKE_EPI_SCENARIO", "awaiting_approval")
-    monkeypatch.setenv("FAKE_EPI_HUMAN_WAIT", "1")
-
-    settings = make_settings(
-        tmp_path,
-        providers={
-            "epi": {
-                "driver": "epi",
-                "binary": str(FAKE_EPI),
-                "token_file": str(token),
-                "project_root": str(tmp_path),
-                "experimental": True,
-                "local": True,
-                "run_timeout": 15,
-                "idle_timeout": 30,
-            }
-        },
-        child_env_passthrough=[*EPI_FAKE_ENV, "FAKE_EPI_HUMAN_WAIT"],
-    )
-    reg = Registry(settings, start_reaper=False)
-    try:
-        agent = reg.create_agent("queued-epi", tmp_path, provider="epi", fallback="none")
-        assert agent.wait_ready(5) is None
-        first = agent.delegate("change", "true")
-        assert first.await_ready.wait(timeout=5)
-        assert first.needs_human
-
-        second = agent.follow_up("another change", "true")
-        with pytest.raises(RegistryError, match="admission"):
-            agent.wait_admission(second, timeout=0.1)
-
-        assert second.status_ready.is_set(), (
-            "wait_admission() left run.status_ready unset on queued timeout"
-        )
-        snap = lane_status.LaneStatusStore(settings.session_root).snapshot(settings)
-        assert (
-            snap["epi"]["reason"]
-            and "provider admission timed out before submission" in snap["epi"]["reason"]
-        ), f"queued admission timeout was omitted from lane_status.json: {snap['epi']}"
-    finally:
-        monkeypatch.delenv("FAKE_EPI_HUMAN_WAIT", raising=False)
-        reg.shutdown()

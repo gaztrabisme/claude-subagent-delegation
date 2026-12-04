@@ -111,7 +111,6 @@ SENSITIVE_HOME = (
 PROVIDER_HOMES = {
     "claude": (".claude",),
     "codex": (".codex",),
-    "copilot": (".copilot",),
     "deepseek": (".dsh",),
     "dsh": (".dsh",),
     "gemini": (".gemini",),

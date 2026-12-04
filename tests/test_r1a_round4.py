@@ -2,7 +2,7 @@
 
 1. claude login: the owner's config directory is writable only for the CLI's own
    state, never for what the owner's sessions load.
-2. claude-home settings.json and omp's config files are write-denied.
+2. claude-home settings.json is write-denied.
 3. A workspace that contains the session root is refused.
 4. Every A9 profile denies Apple Events, LaunchServices, ServiceManagement,
    nsurlsessiond and the tools that drive them.
@@ -24,13 +24,12 @@ import pytest
 from subagent import sandbox
 from subagent.guard.supervisor import Supervisor
 from subagent.providers import claude as claude_driver
-from subagent.providers import omp as omp_driver
 from subagent.runs import Registry, RegistryError
 from tests.conftest import make_settings
 from tests.r1a._helpers import APPROVAL_HOOK, sbpl_allows
 from tests.test_runs import FakeProcess, _result
 
-HOOK_DRIVERS = ("claude", "codex", "omp", "dsh")
+HOOK_DRIVERS = ("claude", "codex", "dsh")
 
 
 def _can_nest() -> bool:
@@ -76,8 +75,6 @@ def _setup(tmp_path: Path, monkeypatch, *, claude_config: Path | None = None):
         "claude_login": {"driver": "claude", "auth": "login", "model": "sonnet",
                          "binary": str(fake_bin), "max_agents": 1},
         "codex": {"driver": "codex", "binary": str(fake_bin)},
-        "omp": {"driver": "omp", "base_url": "http://127.0.0.1:8000/v1", "model": "qwen-test",
-                "binary": str(fake_bin), "experimental": True},
         "dsh": {"driver": "dsh", "vendor": "deepseek", "api_key_env": "DEEPSEEK_API_KEY",
                 "binary": str(fake_bin), "experimental": True},
     }
@@ -182,7 +179,7 @@ def test_login_profile_live_blocks_owner_settings_even_through_a_symlink(tmp_pat
     assert (config / "settings.json").read_text(encoding="utf-8") == "{}\n"
 
 
-# --- 2. claude-home settings.json and omp config ------------------------------------
+# --- 2. claude-home settings.json ---------------------------------------------------
 
 
 def test_claude_home_settings_and_autoloads_are_write_denied(tmp_path, monkeypatch):
@@ -197,19 +194,6 @@ def test_claude_home_settings_and_autoloads_are_write_denied(tmp_path, monkeypat
     assert sbpl_allows(profile, "file-write*", home / ".claude.json")
     assert str(home / "settings.json") in claude_driver.sandbox_write_deny(
         settings, "c1", settings.provider("claude"), ws)
-
-
-def test_omp_config_models_and_extensions_are_write_denied(tmp_path, monkeypatch):
-    ws, settings = _setup(tmp_path, monkeypatch)
-    argv, env = _capture(monkeypatch, settings, ws, "omp", "o1")
-    home = Path(env["PI_CODING_AGENT_DIR"])
-    profile = argv[2]
-    for name in ("config.yml", "models.yml", "extensions/x.ts", "hooks/x.ts", "AGENTS.md"):
-        assert not sbpl_allows(profile, "file-write*", home / name), name
-    assert not sbpl_allows(profile, "file-write*", home)
-    assert sbpl_allows(profile, "file-write*", home / "cache.bin")
-    assert str(home / "config.yml") in omp_driver.sandbox_write_deny(
-        settings, "o1", settings.provider("omp"), ws)
 
 
 # --- 3. workspace containing the session root ---------------------------------------

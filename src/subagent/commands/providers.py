@@ -390,7 +390,7 @@ def _discover(base_url: str) -> tuple[dict[str, Any] | None, str | None]:
     health_kind = "omlx" if is_omlx else "http"
     health_url = urls["status"] if is_omlx else urls["models"]
     provider: dict[str, Any] = {
-        "driver": "omp",
+        "driver": "claude",
         "base_url": base_url,
         "model": model,
         "local": True,

@@ -23,8 +23,6 @@ from .goal_runtime import goal_error_messages
 from .guard.supervisor import Supervisor
 from .lane_status import probe_stale_lanes
 from .promote import served
-from .providers import for_driver
-from .providers.base import capabilities
 from .router import FALLBACK_MODES
 from .runs import TERMINAL_STATES, Agent, Registry, RegistryError, Run
 from .secrets import redact_secrets
@@ -128,7 +126,7 @@ def _lane_probe_loop(stop: threading.Event) -> None:
                     live_by_lane[agent.cfg.name] = live_by_lane.get(agent.cfg.name, 0) + 1
             probe_stale_lanes(
                 settings, registry.lane_status, _prompt_turn,
-                live_by_lane=live_by_lane, stop=stop,
+                live_by_lane=live_by_lane, stop=stop, trace=registry.trace,
             )
         except Exception:  # noqa: BLE001 - an observation must not stop the server
             log.warning("background lane probe failed", exc_info=True)
@@ -306,7 +304,6 @@ async def delegate(
     lane: str | None = None,
     fallback: str | None = None,
     goal: str | None = None,
-    request_id: str | None = None,
     timeout: float | None = None,
     max_steps: int | None = None,
     override_envelope: str | None = None,
@@ -348,9 +345,6 @@ async def delegate(
             continue always stays on that provider.
         goal: Optional inline goal block or workspace-relative GOAL.md path.
             Command rows run on the server; prose rows go to the configured reviewer.
-        request_id: Optional caller key for providers supporting run context.
-            Identical retries return the original run; conflicting work raises.
-            Epi waits up to five seconds for admission even with wait_seconds=0.
         timeout: Optional cap on this run in seconds. Clamped to the provider's
             own run_timeout; a value of zero or less is refused. The result's
             `caps` reports the request and the effective limit.
@@ -416,15 +410,6 @@ async def delegate(
             resolved, SimpleNamespace(settings=settings, registry=registry)
         )
 
-    from .providers import for_driver
-    from .providers.base import capabilities
-
-    caller_key = request_id if capabilities(for_driver(chosen.driver)).run_context else None
-    arguments = {"tool": "delegate", "task": task, "verification": verification,
-                 "workspace": str(resolved), "instructions": instructions, "model": model,
-                 "name": name, "fallback": fallback or "full", "goal": goal,
-                 "timeout": timeout, "max_steps": max_steps,
-                 "override_envelope": override_envelope}
     agent = None
 
     def submit():
@@ -446,7 +431,7 @@ async def delegate(
                 raise RegistryError(f"Claude Code runtime failed to start: {start_error}")
             prompt = f"{instructions.strip()}\n\n---\n\n{task}" if instructions else task
             return agent.delegate(prompt, verification, parent=_parent_context(ctx),
-                                  pre_run=pre_run, pre_verify=pre_verify, request_id=caller_key,
+                                  pre_run=pre_run, pre_verify=pre_verify,
                                   timeout=timeout, max_steps=max_steps)
         except Exception:
             if pre_verify is not None:
@@ -457,23 +442,7 @@ async def delegate(
                 agent.close("delegate failed before the run was accepted")
             raise
 
-    try:
-        if caller_key is None:
-            run = await anyio.to_thread.run_sync(submit)
-        else:
-            run = await anyio.to_thread.run_sync(partial(
-                registry.request_once, (chosen.name, str(resolved)), caller_key, arguments, submit,
-            ))
-            agent = registry.find_agent(run.agent_id)
-        if (agent is not None
-                and capabilities(for_driver(chosen.driver)).admission_barrier):
-            await anyio.to_thread.run_sync(agent.wait_admission, run)
-        elif getattr(run, "admission_error", None):
-            raise RegistryError(run.admission_error)
-    except RegistryError as exc:
-        if caller_key is not None or capabilities(for_driver(chosen.driver)).admission_barrier:
-            raise ToolError(str(exc)) from None
-        raise
+    run = await anyio.to_thread.run_sync(submit)
     await _wait_for(run, wait_seconds, ctx)
     out = _result(run)
     out["workspace"] = str(resolved)
@@ -517,17 +486,13 @@ async def continue_agent(
     message: str,
     verification: str | None = None,
     wait_seconds: float = 0,
-    request_id: str | None = None,
     ctx: Context = None,  # type: ignore[assignment]
 ) -> dict[str, Any]:
     """Send follow-up work to an existing subagent, in its original session.
 
     The child keeps the full context of its earlier turns, so refer to prior
     work directly ("the migration you just wrote"). Work is queued: if the agent
-    is mid-run, this message runs after it. Providers with synchronous admission
-    (epi) must admit within five seconds, even with wait_seconds=0. A queued
-    request that cannot start by then raises a tool error before submission;
-    the active run continues.
+    is mid-run, this message runs after it.
 
     Args:
         agent_id: Agent to continue, from delegate or list.
@@ -538,43 +503,14 @@ async def continue_agent(
             then reports completed_unverified. The same rules as delegate apply:
             leading NAME=value assignments are allowed, "$(...)" is not.
         wait_seconds: Block up to this long for the run to finish. 0 returns at once.
-        request_id: Optional caller key. Repeating it with identical work arguments
-            returns the original run; conflicting arguments raise a tool error.
     """
     _bind_supervisor(ctx)
-    arguments = {"tool": "continue", "agent_id": agent_id, "message": message,
-                 "verification": verification}
-    admission_barrier = False
-    caller_key = None
-    try:
-        run = registry.replay_continue(agent_id, request_id, arguments)
-        if run is None:
-            agent = registry.agent(agent_id)
-            from .providers.base import capabilities
-
-            caller_key = request_id if capabilities(agent.driver).run_context else None
-            admission_barrier = capabilities(agent.driver).admission_barrier
-
-            def submit():
-                pre_run, pre_verify = _goal_guard_hooks(agent)
-                return agent.follow_up(
-                    message, verification, parent=_parent_context(ctx), pre_run=pre_run,
-                    pre_verify=pre_verify, request_id=caller_key,
-                )
-
-            run = await anyio.to_thread.run_sync(partial(
-                registry.request_once, (agent.cfg.name, str(agent.workspace.resolve())),
-                caller_key, arguments, submit,
-            ))
-        agent = registry.find_agent(agent_id)
-        if agent is not None:
-            await anyio.to_thread.run_sync(agent.wait_admission, run)
-        elif run.admission_error:
-            raise RegistryError(run.admission_error)
-    except RegistryError as exc:
-        if request_id is not None or admission_barrier:
-            raise ToolError(str(exc)) from None
-        raise
+    agent = registry.agent(agent_id)
+    pre_run, pre_verify = _goal_guard_hooks(agent)
+    run = await anyio.to_thread.run_sync(partial(
+        agent.follow_up, message, verification, parent=_parent_context(ctx),
+        pre_run=pre_run, pre_verify=pre_verify,
+    ))
     await _wait_for(run, wait_seconds, ctx)
     return _result(run)
 
@@ -605,15 +541,6 @@ async def list_agents(ctx: Context = None) -> dict[str, Any]:  # type: ignore[as
     )
     for cfg in settings.providers.values():
         view = cfg.as_dict()
-        driver = for_driver(cfg.driver)
-        if capabilities(driver).metadata:
-            try:
-                extra = await anyio.to_thread.run_sync(partial(driver.metadata, settings, cfg))
-            except Exception:  # noqa: BLE001 - metadata is optional list decoration
-                log.warning("provider metadata unavailable for %s", cfg.name, exc_info=True)
-            else:
-                if isinstance(extra, dict):
-                    view["extra"] = extra
         view["status"] = statuses[cfg.name]
         provider_views.append(view)
     result = {
@@ -701,27 +628,6 @@ async def transcript(run_id: str, limit: int = 60, raw: bool = False) -> dict[st
             the original text lives.
     """
     run = registry.find_run(run_id)
-    from .providers import for_driver
-    from .providers.base import capabilities
-
-    agent = registry.find_agent(run.agent_id)
-    cfg = settings.providers.get(run.lane)
-    driver = agent.driver if agent is not None else (for_driver(cfg.driver) if cfg else None)
-    if capabilities(driver).transcript and run.native_outcome:
-        native_id = run.native_outcome.get("extra", {}).get("epi", {}).get("run_id")
-        if native_id:
-            if agent is not None:
-                session = agent.session()
-            else:
-                error, session = driver.boot(settings, run.agent_id, cfg)
-                if error:
-                    raise RegistryError(error)
-                session.session_id = run.native_outcome["extra"]["epi"].get("agent_id")
-            native = await anyio.to_thread.run_sync(partial(
-                driver.transcript, session, run_id=native_id, limit=limit, raw=raw,
-            ))
-            return {**native, "run_id": run_id, "agent_id": run.agent_id,
-                    "state": run.state, "phase": run.phase, "usage": run.usage.as_dict()}
     lines = list(run.transcript)
     tail = lines[-limit:] if limit > 0 else lines
     out = {

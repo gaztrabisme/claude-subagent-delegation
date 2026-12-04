@@ -18,8 +18,6 @@ LANES = {
                    "model": "glm-test", "api_key_env": "GLM_API_KEY"},
     "claude-login": {"driver": "claude", "auth": "login", "model": "sonnet"},
     "codex": {"driver": "codex"},
-    "omp": {"driver": "omp", "base_url": "http://127.0.0.1:8000/v1", "model": "qwen-test",
-            "experimental": True},
     "dsh-api": {"driver": "dsh", "vendor": "deepseek", "api_key_env": "DEEPSEEK_API_KEY",
                 "experimental": True},
     "dsh-login": {"driver": "dsh", "vendor": "deepseek", "auth": "login",
@@ -28,7 +26,7 @@ LANES = {
 LANE_IDS = tuple(LANES)
 HOME_ENV = {  # the child env variable that names each driver's CLI home
     "claude-api": "CLAUDE_CONFIG_DIR", "claude-login": "CLAUDE_CONFIG_DIR",
-    "codex": "CODEX_HOME", "omp": "PI_CODING_AGENT_DIR", "dsh-api": "DSH_HOME",
+    "codex": "CODEX_HOME", "dsh-api": "DSH_HOME",
     "dsh-login": "DSH_HOME",
 }
 
@@ -67,7 +65,6 @@ def make_owner_home(tmp_path: Path, monkeypatch) -> Path:
         ".claude.json", ".claude.json.backup",
         ".codex/auth.json", ".codex/config.toml", ".codex/hooks.json",
         ".codex/AGENTS.md", ".codex/skills/s/SKILL.md",
-        ".omp/agent/config.yml", ".omp/agent/models.yml", ".omp/agent/AGENTS.md",
         ".dsh/.credentials.yaml", ".dsh/.env", ".dsh/storages/s.json",
         ".dsh/profiles/p/cordis.yml", ".dsh/sessions/old.json",
         ".zshrc", "owner-notes.txt",
@@ -76,7 +73,7 @@ def make_owner_home(tmp_path: Path, monkeypatch) -> Path:
     monkeypatch.setenv("HOME", str(owner))
     monkeypatch.setattr(Path, "home", classmethod(lambda cls: owner))
     for var in ("CLAUDE_CONFIG_DIR", "CODEX_HOME", "DSH_OWNER_HOME", "DSH_HOME",
-                "PI_CODING_AGENT_DIR", "XDG_CONFIG_HOME"):
+                "XDG_CONFIG_HOME"):
         monkeypatch.delenv(var, raising=False)
     monkeypatch.setenv("GLM_API_KEY", "test-glm")
     monkeypatch.setenv("DEEPSEEK_API_KEY", "test-dsh")

@@ -230,7 +230,7 @@ def test_add_local_reads_openai_models_response(tmp_path, monkeypatch, mock_endp
     )
     path = _local_add(tmp_path, monkeypatch, mock_endpoint)
     provider = tomllib.loads(path.read_text(encoding="utf-8"))["providers"]["local"]
-    assert provider["driver"] == "omp"
+    assert provider["driver"] == "claude"
     assert provider["base_url"] == mock_endpoint.url("endpoint")
     assert provider["model"] == "first-model"
     assert provider["local"] is True

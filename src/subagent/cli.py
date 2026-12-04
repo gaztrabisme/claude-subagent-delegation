@@ -57,8 +57,6 @@ EXAMPLES = Path(__file__).resolve().parents[2] / "examples"
 DRIVER_BINARY = {
     "claude": "claude",
     "codex": "codex",
-    "copilot": "copilot",
-    "gemini": "gemini",
     "grok": "grok",
     "antigravity": "agy",
 }
@@ -265,21 +263,11 @@ def _prompt_turn(
 
     from .core import InProcessServer
 
-    epi_workspace = None
-    if cfg.driver == "epi":
-        from .providers.epi import EPI_PROVIDER, _project
-
-        probe = EPI_PROVIDER.doctor(settings, cfg)
-        if not probe["health_ok"]:
-            return {"ok": False, "state": "refused", "error": probe["health"]}
-        epi_workspace = _project(cfg)
-
     # A short prefix leaves room for the per-probe Unix socket on macOS, even
     # when TMPDIR points inside a deeply nested worktree.
     tmp = Path(tempfile.mkdtemp(prefix="d-"))
-    workspace = epi_workspace or tmp / "workspace"
-    if epi_workspace is None:
-        workspace.mkdir()
+    workspace = tmp / "workspace"
+    workspace.mkdir()
     probe_settings = dataclasses.replace(settings, trace="off")
     server = InProcessServer(tmp / "sessions", probe_settings)
     stopped = False
@@ -303,11 +291,13 @@ def _prompt_turn(
         while not run.done.is_set():
             if stop is not None and stop.is_set():
                 stop_server()
-                return {"ok": False, "state": "cancelled", "error": "probe stopped"}
+                return {"ok": False, "state": "cancelled", "error": "probe stopped",
+                        "input_tokens": 0, "cost": None}
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 stop_server()
-                return {"ok": False, "state": "timeout", "error": "probe timed out"}
+                return {"ok": False, "state": "timeout", "error": "probe timed out",
+                        "input_tokens": 0, "cost": None}
             run.done.wait(timeout=min(0.1, remaining))
         ok = run.state == "completed"
         usage = None
@@ -318,11 +308,20 @@ def _prompt_turn(
                 usage = codex_usage(
                     tmp / "sessions" / "agents" / run.agent_id / "codex-home"
                 )
+        cost = None
+        if isinstance(run.cost, Mapping):
+            amount = run.cost.get("provider_usd")
+            if (isinstance(amount, (int, float)) and not isinstance(amount, bool)
+                    and amount == amount
+                    and amount not in (float("inf"), float("-inf"))):
+                cost = {"provider_usd": float(amount)}
         return {
             "ok": ok,
             "state": run.state,
             "error": run.error,
+            "input_tokens": run.usage.input,
             "output_tokens": run.usage.output,
+            "cost": cost,
             "ttft_seconds": round(run.ttft_seconds, 3) if run.ttft_seconds is not None else None,
             "wall_seconds": round((run.finished_at or 0) - (run.started_at or 0), 3),
             "usage": usage,
@@ -332,6 +331,8 @@ def _prompt_turn(
             "ok": False,
             "state": "error",
             "error": str(exc),
+            "input_tokens": 0,
+            "cost": None,
             "output_tokens": 0,
             "ttft_seconds": None,
             "wall_seconds": 0.0,
@@ -406,16 +407,6 @@ def _doctor_row(settings: Settings, cfg: ProviderConfig, args: argparse.Namespac
         row["warning"] = warning
     elif row.get("network_warning"):
         row["warning"] = row["network_warning"]
-    if cfg.driver == "epi" and not args.no_probe:
-        from .providers.epi import EPI_PROVIDER
-
-        row.update(EPI_PROVIDER.doctor(settings, cfg))
-        row["adapter"] = None
-        row["prompt"] = None
-        if args.prompt:
-            row["prompt"] = (_prompt_turn(settings, cfg) if row["health_ok"] else
-                             {"ok": False, "state": "refused", "error": row["health"]})
-        return row, not row["health_ok"] or bool(row["prompt"] and not row["prompt"]["ok"])
     if not args.no_probe:
         if path is None:
             hard = True
@@ -445,10 +436,7 @@ def _thinking_warning(cfg: ProviderConfig) -> str | None:
     thinking = cfg.thinking
     if thinking is None:
         return None
-    supported = (
-        (cfg.driver == "omp" and thinking in ("off", "low"))
-        or (cfg.driver in ("codex", "antigravity") and thinking == "low")
-    )
+    supported = cfg.driver in ("codex", "antigravity") and thinking == "low"
     if supported:
         return None
     return (

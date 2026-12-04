@@ -25,8 +25,6 @@ class Outline(Sandbox):
         self.assertEqual(r["status"], "test_writer_error")
         self.assertIn("not available", error["message"])
         self.assertIn(error["finish_reason"], {"refused", "cli_error"})
-        if self.DRIVER == "copilot":
-            self.assertEqual(error["refusal_code"], "copilot_model_unavailable")
         logs = sorted((root / ".subagent" / "logs").glob("tests-*.log"))
         self.assertIn("not available", logs[-1].read_text())
 

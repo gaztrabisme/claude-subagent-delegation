@@ -154,13 +154,6 @@ def test_a10_2_child_env_sets_proxy_vars_and_no_proxy(tmp_path: Path, monkeypatc
             "binary": str(fake_bin),
             "network_allow": ["api.openai.com"],
         },
-        "omp": {
-            "driver": "omp",
-            "base_url": "http://127.0.0.1:8000/v1",
-            "model": "qwen-test",
-            "binary": str(fake_bin),
-            "experimental": True,
-        },
         "dsh": {
             "driver": "dsh",
             "vendor": "deepseek",
@@ -171,7 +164,7 @@ def test_a10_2_child_env_sets_proxy_vars_and_no_proxy(tmp_path: Path, monkeypatc
         },
     }
     settings = make_settings(tmp_path, workspace=str(ws), providers=providers, supervisor="off")
-    for pname in ("claude", "codex", "omp", "dsh"):
+    for pname in ("claude", "codex", "dsh"):
         captured_env: list[dict[str, str]] = []
 
         def fake_start(self, *, stdin=False, closed_stdin=False, _cap=captured_env):
@@ -451,7 +444,6 @@ def test_a10_5_doctor_allowlist_cloud_warning_examples_and_vendor_map(
     for name in (
         "config.claude.toml",
         "config.codex.toml",
-        "config.copilot.toml",
         "config.deepseek.toml",
         "config.dsh.toml",
         "config.glm.toml",

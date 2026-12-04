@@ -1,8 +1,8 @@
 """RegistryDispatcher: runs one graph task through the existing `runs.Registry` (spec 8.1).
 
 It uses only public `Registry`/`Agent` calls, the way `mcp_server.delegate` does, with
-`fallback="none"` (a lease is per provider). Journal-before-report, not `request_once`, is the
-cross-process idempotency guarantee.
+`fallback="none"` (a lease is per provider). Journal-before-report, not an in-process request
+cache, is the cross-process idempotency guarantee.
 """
 
 from __future__ import annotations

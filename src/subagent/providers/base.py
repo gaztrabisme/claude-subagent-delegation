@@ -36,19 +36,12 @@ if TYPE_CHECKING:  # pragma: no cover - typing only
 DRIVER_CLAUDE = "claude"
 DRIVER_CODEX = "codex"
 DRIVER_DSH = "dsh"
-DRIVER_COPILOT = "copilot"
-DRIVER_GEMINI = "gemini"
 DRIVER_GROK = "grok"
-DRIVER_OMP = "omp"
-DRIVER_EPI = "epi"
 DRIVER_ANTIGRAVITY = "antigravity"
 
-# Every driver name the config file accepts. The ones with no module yet
-# refuse at boot, not at load: a config naming one is valid, it just cannot
-# run on this build.
+# Every driver name the config file accepts.
 DRIVERS = (
-    DRIVER_CLAUDE, DRIVER_CODEX, DRIVER_DSH, DRIVER_COPILOT, DRIVER_GEMINI, DRIVER_GROK,
-    DRIVER_ANTIGRAVITY, DRIVER_OMP, DRIVER_EPI,
+    DRIVER_CLAUDE, DRIVER_CODEX, DRIVER_DSH, DRIVER_GROK, DRIVER_ANTIGRAVITY,
 )
 
 NOT_PORTED = "driver not yet ported"
@@ -56,12 +49,9 @@ NOT_PORTED = "driver not yet ported"
 # A vendor label groups providers that share a refusal dialect (router keys
 # its refusal codes on it). Derived when the config does not say.
 VENDOR_BY_DRIVER = {
-    DRIVER_EPI: "epi",
     DRIVER_CODEX: "codex",
     DRIVER_DSH: "deepseek",
-    DRIVER_COPILOT: "copilot",
     DRIVER_GROK: "grok",
-    DRIVER_OMP: "omp",
     DRIVER_ANTIGRAVITY: "gemini",
 }
 VENDOR_BY_HOST = {
@@ -166,8 +156,7 @@ class ProviderConfig:
     # value mapping while unsupported values retain its ordinary default.
     thinking: str | None = None
     # Every key in the provider's config table this module does not recognise.
-    # Drivers read their own extras from it: copilot's builtin_mcps, loop and
-    # extra_args, grok's hooks.
+    # Drivers read their own extras from it, such as grok's hooks.
     extra: dict[str, Any] = field(default_factory=dict)
     effort: str | None = None
     # Optional OS-enforced child read/write exclusions, expanded by config.py.
@@ -190,7 +179,7 @@ class ProviderConfig:
         if self.extra.get("auth") == "login":
             return None
         if self.driver != DRIVER_CLAUDE:
-            # codex, copilot, grok and gemini CLIs own their own connection;
+            # codex, grok and antigravity CLIs own their own connection;
             # their drivers check the binary at boot.
             return None
         if not self.base_url and not self.health.candidates and not self.health.resolve_cmd:
@@ -287,7 +276,6 @@ class ProviderCapabilities:
         their own I/O; neither hook may approve a human gate.
     transcript: transcript(session, *, run_id, limit, raw) fetches activity for
         a native run. Native run identities must remain in that run's extra.
-    metadata: metadata(settings, cfg) returns read-only provider extras for list.
     unbracketed_tools: the event stream does not show a tool call's start and
         end (codex reports a command only when it completes), so silence inside
         a tool cannot be told from a stall; the working-run idle watchdog skips
@@ -301,12 +289,7 @@ class ProviderCapabilities:
     cancel: bool = False
     poll: bool = False
     transcript: bool = False
-    metadata: bool = False
     unbracketed_tools: bool = False
-    # MCP waits for admission or a pre-admission argument error, even with
-    # wait_seconds=0. Cancellation must be confirmed before releasing guards.
-    admission_barrier: bool = False
-    confirmed_cancel: bool = False
 
 
 def capabilities(provider: Any) -> ProviderCapabilities:

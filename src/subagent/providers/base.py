@@ -39,6 +39,23 @@ DRIVER_DSH = "dsh"
 DRIVER_GROK = "grok"
 DRIVER_ANTIGRAVITY = "antigravity"
 
+# RR-17: these drivers' only guard is the PreToolUse hook plus the approval
+# socket. Without the server's macOS Seatbelt profile a same-uid worker that
+# reads the approval key can replace the socket and approve its own calls, so
+# they refuse to start anywhere else.
+HOOK_GUARD_DRIVERS = frozenset({"claude", "codex"})
+
+
+def os_boundary_refusal(driver: str) -> str | None:
+    """Why a hook-guard driver cannot run on this platform (RR-17), or None."""
+    if driver not in HOOK_GUARD_DRIVERS or sys.platform == "darwin":
+        return None
+    return (
+        f"the {driver} driver is refused on {sys.platform} (RR-17): its guard relies on the "
+        "server's macOS Seatbelt sandbox as the OS boundary, which does not apply here"
+    )
+
+
 # Every driver name the config file accepts.
 DRIVERS = (
     DRIVER_CLAUDE, DRIVER_CODEX, DRIVER_DSH, DRIVER_GROK, DRIVER_ANTIGRAVITY,

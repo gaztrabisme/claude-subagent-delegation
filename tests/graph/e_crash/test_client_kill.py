@@ -19,9 +19,9 @@ from ._cluster import CLI, task_node, task_statuses
 
 def small_graph(n=4):
     return {"schema": "subagent.graph/1", "id": "small", "version": 1,
-            "defaults": {"provider": "codex", "reserve_usd": 0.5},
+            "defaults": {"provider": "deepseek", "reserve_usd": 0.5},
             "body": [{"id": "par", "kind": "parallel", "branches": [
-                task_node(f"r{i}", "codex" if i % 2 == 0 else "glm") for i in range(n)]}],
+                task_node(f"r{i}", "deepseek" if i % 2 == 0 else "glm") for i in range(n)]}],
             "output": {"par": "nodes.par.output.branches"}}
 
 

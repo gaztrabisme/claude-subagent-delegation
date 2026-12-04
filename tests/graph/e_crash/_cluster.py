@@ -23,7 +23,7 @@ from ..conftest import require_temporal
 
 CLI = "import sys; from subagent.cli import main; sys.exit(main(sys.argv[1:]))"
 RESERVE = 0.5
-CAPS = {"codex": 2, "glm": 1}
+CAPS = {"deepseek": 2, "glm": 1}
 
 
 def wait_for(predicate, timeout: float, what: str, interval: float = 0.4):
@@ -44,8 +44,8 @@ def task_node(node_id: str, provider: str) -> dict[str, Any]:
 
 
 def level_tasks(prefix: str) -> list[dict[str, Any]]:
-    """Eight tasks per level: four on codex, four on glm."""
-    return [task_node(f"{prefix}{i}", "codex" if i % 2 == 0 else "glm") for i in range(8)]
+    """Eight tasks per level: four on deepseek, four on glm."""
+    return [task_node(f"{prefix}{i}", "deepseek" if i % 2 == 0 else "glm") for i in range(8)]
 
 
 def crash_graph(*, root_usd: float, a_usd: float, b_usd: float) -> dict[str, Any]:
@@ -58,7 +58,7 @@ def crash_graph(*, root_usd: float, a_usd: float, b_usd: float) -> dict[str, Any
         "output": {"pa": "nodes.pa.output.branches", "sb": "nodes.sb.output"}}
     return {
         "schema": "subagent.graph/1", "id": "crash", "version": 1, "budget_usd": root_usd,
-        "defaults": {"provider": "codex", "reserve_usd": RESERVE},
+        "defaults": {"provider": "deepseek", "reserve_usd": RESERVE},
         "body": [{"id": "pr", "kind": "parallel", "branches": level_tasks("r")}, sa],
         "output": {"pr": "nodes.pr.output.branches", "sa": "nodes.sa.output"},
     }

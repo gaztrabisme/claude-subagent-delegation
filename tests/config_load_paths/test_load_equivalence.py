@@ -1,0 +1,146 @@
+"""config.load(root, extra) == load_paths(config_paths(root, extra)) == the pre-N3e load (16fa308).
+
+Compared field by field on every example config and the conftest default providers, with and
+without a project config, with and without SUBAGENT_CONFIG. Fake values only.
+"""
+
+from __future__ import annotations
+
+import dataclasses
+import importlib.util
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+
+import subagent
+from subagent import config
+from tests.conftest import default_providers, write_config
+
+REPO = Path(__file__).resolve().parents[2]
+BASE_COMMIT = "16fa308"
+EXAMPLES = sorted((REPO / "examples").glob("config.*.toml"))
+PROJECT_TABLE = {"core": {"max_agents": 2}, "providers": {"p0": {
+    "driver": "claude", "base_url": "http://127.0.0.1:1", "model": "m", "api_key": "fake-lit"}}}
+
+
+@pytest.fixture(scope="module")
+def base_config(tmp_path_factory):
+    src = subprocess.run(["git", "show", f"{BASE_COMMIT}:src/subagent/config.py"], cwd=REPO,
+                         capture_output=True, text=True, check=True).stdout
+    path = tmp_path_factory.mktemp("base") / "config_base.py"
+    path.write_text(src)
+    spec = importlib.util.spec_from_file_location("subagent._config_base_16fa308", path)
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = mod
+    spec.loader.exec_module(mod)  # package-relative imports resolve through the subagent package
+    assert hasattr(mod, "load") and not hasattr(mod, "load_paths")
+    return mod
+
+
+def _view(settings) -> dict:
+    """Every field of the Settings, with the per-process approval socket name masked."""
+    data = dataclasses.asdict(settings)
+    data["approval_socket"] = "<masked>"
+    return {"fields": data, "repr_providers": repr(settings.providers)}
+
+
+def _three(base_config, root, extra):
+    new = config.load(root, extra)
+    via_paths = config.load_paths(config.config_paths(root, extra))
+    old = base_config.load(root, extra)
+    return _view(new), _view(via_paths), _view(old)
+
+
+def _assert_same(base_config, root, extra, label):
+    new, via_paths, old = _three(base_config, root, extra)
+    assert new == via_paths, f"{label}: load differs from load_paths(config_paths)"
+    assert new == old, f"{label}: load differs from the pre-change load"
+    for field in new["fields"]:
+        assert new["fields"][field] == old["fields"][field], f"{label}: field {field} differs"
+
+
+def _isolate(tmp_path, monkeypatch):
+    home = tmp_path / "home"
+    home.mkdir()
+    xdg = tmp_path / "xdg"
+    xdg.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(xdg))
+    monkeypatch.delenv(config.CONFIG_ENV, raising=False)
+    return xdg
+
+
+def test_examples_exist():
+    assert len(EXAMPLES) >= 10
+
+
+@pytest.mark.parametrize("example", EXAMPLES, ids=lambda p: p.name)
+def test_example_as_extra(base_config, tmp_path, monkeypatch, example):
+    _isolate(tmp_path, monkeypatch)
+    _assert_same(base_config, None, example, f"{example.name} as extra")
+
+
+@pytest.mark.parametrize("example", EXAMPLES, ids=lambda p: p.name)
+def test_example_as_env_config_with_project(base_config, tmp_path, monkeypatch, example):
+    _isolate(tmp_path, monkeypatch)
+    root = tmp_path / "proj"
+    (root / ".subagent").mkdir(parents=True)
+    write_config(root / ".subagent" / "config.toml", PROJECT_TABLE)
+    monkeypatch.setenv(config.CONFIG_ENV, str(example))
+    _assert_same(base_config, root, None, f"{example.name} via SUBAGENT_CONFIG + project")
+    _assert_same(base_config, None, None, f"{example.name} via SUBAGENT_CONFIG, no project")
+
+
+@pytest.mark.parametrize("example", EXAMPLES, ids=lambda p: p.name)
+def test_example_as_user_config(base_config, tmp_path, monkeypatch, example):
+    xdg = _isolate(tmp_path, monkeypatch)
+    (xdg / "subagent").mkdir()
+    (xdg / "subagent" / config.CONFIG_NAME).write_text(example.read_text())
+    _assert_same(base_config, None, None, f"{example.name} as user config")
+    _assert_same(base_config, tmp_path / "no-such-project", None, f"{example.name} missing project")
+
+
+def test_conftest_default_providers_all_layers(base_config, tmp_path, monkeypatch):
+    xdg = _isolate(tmp_path, monkeypatch)
+    (xdg / "subagent").mkdir()
+    write_config(xdg / "subagent" / config.CONFIG_NAME, {"providers": default_providers()})
+    root = tmp_path / "proj"
+    (root / ".subagent").mkdir(parents=True)
+    write_config(root / ".subagent" / "config.toml", PROJECT_TABLE)
+    env_cfg = write_config(tmp_path / "env.toml", {"core": {"max_steps": 7}})
+    extra = write_config(tmp_path / "extra.toml", {"core": {"run_timeout": 99}})
+    monkeypatch.setenv(config.CONFIG_ENV, str(env_cfg))
+    _assert_same(base_config, root, extra, "all four layers")
+    _assert_same(base_config, root, None, "user + project + env")
+    _assert_same(base_config, None, extra, "user + env + extra")
+    monkeypatch.delenv(config.CONFIG_ENV)
+    _assert_same(base_config, root, None, "user + project")
+    _assert_same(base_config, None, None, "user only")
+
+
+def test_empty_and_missing_files(base_config, tmp_path, monkeypatch):
+    _isolate(tmp_path, monkeypatch)
+    _assert_same(base_config, None, None, "no files at all")
+    _assert_same(base_config, None, tmp_path / "missing.toml", "missing extra")
+    empty = tmp_path / "empty.toml"
+    empty.write_text("")
+    _assert_same(base_config, None, empty, "empty extra")
+
+
+def test_bad_toml_raises_same_error(base_config, tmp_path, monkeypatch):
+    _isolate(tmp_path, monkeypatch)
+    bad = tmp_path / "bad.toml"
+    bad.write_text("[core\n")
+    with pytest.raises(config.ConfigError) as new:
+        config.load(None, bad)
+    with pytest.raises(config.ConfigError) as via:
+        config.load_paths(config.config_paths(None, bad))
+    with pytest.raises(base_config.ConfigError) as old:
+        base_config.load(None, bad)
+    assert str(new.value) == str(via.value) == str(old.value)
+
+
+def test_package_is_this_worktree():
+    assert str(Path(subagent.__file__).resolve()).startswith(str(REPO))

@@ -19,8 +19,10 @@ import re
 import shutil
 import signal
 import socket
+import stat
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 from typing import Any
@@ -45,13 +47,53 @@ SERVER_PATTERN = re.compile(
     r"matcher.{0,80}(?:error|failed|panic)|(?:error|failed|panic).{0,80}matcher",
     re.IGNORECASE)
 ENV_ALLOW = ("PATH", "HOME", "LANG", "TERM", "TMPDIR")
+PS_TIMEOUT = 30
+AUDIT_TIMEOUT = 600
+_SIGS = (signal.SIGTERM, signal.SIGHUP, signal.SIGINT)
 PYTHON_PATTERN = re.compile(r"Traceback \(most recent call last\)|^(ERROR|CRITICAL)\b")
+
+
+def _base_env() -> dict[str, str]:
+    """The one allowlisted environment every child starts from (no provider keys)."""
+    return {k: os.environ[k] for k in ENV_ALLOW if k in os.environ}
 
 
 def free_port() -> int:
     with socket.socket() as s:
         s.bind(("127.0.0.1", 0))
         return int(s.getsockname()[1])
+
+
+def provider_key_names() -> list[str]:
+    """Names (never values) of the `api_key_env` variables the loaded config declares."""
+    return resolve_config()[0]
+
+
+def resolve_config() -> tuple[list[str], list[str], list[str], Path]:
+    """Resolve the config once: (key names, literal api_key values, absolute config files, trace).
+
+    Only the user config and the SUBAGENT_CONFIG file are layered (project_root=None, so
+    REPO/.subagent/config.toml, a writable runtime location, is never read). The worker is given
+    the file list and the trace path and discovers nothing itself."""
+    try:
+        from subagent import config
+    except ImportError:
+        sys.path.insert(0, str(REPO / "src"))
+        from subagent import config
+    from gate_dispatch import _abs_trace
+
+    paths = [Path(os.path.abspath(p)) for p in config.config_paths(None)]
+    here = os.getcwd()
+    os.chdir(REPO)  # relative values in the files resolve against REPO, as in the worker
+    try:
+        settings = config.load_paths(paths)
+        trace = _abs_trace(settings)
+    finally:
+        os.chdir(here)
+    names = sorted({n for cfg in settings.providers.values() for n in cfg.api_key_envs})
+    literals = sorted({cfg.api_key_default for cfg in settings.providers.values()
+                       if getattr(cfg, "api_key_default", None)}, key=len, reverse=True)
+    return names, literals, [str(p) for p in paths], trace
 
 
 def alive(pid: int) -> bool:
@@ -65,8 +107,11 @@ def alive(pid: int) -> bool:
 
 
 def descendants(pid: int) -> list[int]:
-    out = subprocess.run(["ps", "-axo", "pid=,ppid="], capture_output=True, text=True,
-                         check=False).stdout
+    try:
+        out = subprocess.run(["ps", "-axo", "pid=,ppid="], capture_output=True, text=True,
+                             check=False, timeout=PS_TIMEOUT, env=_base_env()).stdout
+    except subprocess.TimeoutExpired:
+        return []  # treat as no descendants so shutdown goes on
     children: dict[int, list[int]] = {}
     for line in out.splitlines():
         parts = line.split()
@@ -83,8 +128,8 @@ def descendants(pid: int) -> list[int]:
 
 @contextlib.contextmanager
 def _signals_blocked() -> Any:
-    """Defer SIGTERM/SIGINT so a signal cannot land between Popen and tracking the pid."""
-    sigs = {signal.SIGTERM, signal.SIGINT}
+    """Defer SIGTERM/SIGHUP/SIGINT so a signal cannot land between Popen and tracking the pid."""
+    sigs = {signal.SIGTERM, signal.SIGHUP, signal.SIGINT}
     old = signal.pthread_sigmask(signal.SIG_BLOCK, sigs)
     try:
         yield
@@ -98,7 +143,7 @@ def _unblock() -> None:
 
 
 class Aborted(BaseException):
-    """Raised from SIGTERM/SIGINT so the run unwinds into `shutdown`."""
+    """Raised from SIGTERM/SIGHUP/SIGINT so the run unwinds into `shutdown`."""
 
 
 def _killpg(proc: subprocess.Popen[Any], sig: int) -> None:
@@ -160,10 +205,43 @@ class Gate:
         self.clients: dict[str, subprocess.Popen[Any]] = {}
         self.tracked: set[int] = set()
         # Children get an allowlisted environment, not the parent's (no stray secrets).
-        base = {k: os.environ[k] for k in ENV_ALLOW if k in os.environ}
+        base = _base_env()
         self.env = {**base, "GATE_AUDIT_LOG": str(self.audit_log),
                     "GATE_CONFIG": str(self.run_dir / "config.json"),
                     "PYTHONUNBUFFERED": "1"}
+        # Only the worker child (real dispatch) also gets the provider key variables that are
+        # set here. Names only are ever logged; values never.
+        self.worker_env = dict(self.env)
+        self.secrets: list[str] = []
+        keys: list[str] = []
+        cfg_paths: list[str] = []
+        real_trace: Path | None = None
+        self.trace: Path | None = None
+        self._pumps: list[threading.Thread] = []
+        self.scrubbed: list[str] = []  # run-dir files in which a key value had to be removed
+        if args.dispatch == "real":
+            declared, literals, cfg_paths, real_trace = resolve_config()
+            reserved = set(self.env) | set(ENV_ALLOW) | {"SUBAGENT_CONFIG", "XDG_CONFIG_HOME"}
+            clash = sorted(n for n in declared if n in reserved)
+            if clash:  # refused before any child starts; names only
+                raise SystemExit("refused: api_key_env names collide with variables the gate "
+                                 f"sets itself: {', '.join(clash)}")
+            keys = [n for n in declared if os.environ.get(n)]
+            self.secrets = sorted({os.environ[n] for n in keys} | set(literals), key=len,
+                                  reverse=True)
+            names = list(keys)
+            xdg = os.environ.get("XDG_CONFIG_HOME", "").strip()
+            if xdg and (Path(xdg).expanduser() / "subagent" / "config.toml").is_file():
+                os.environ["XDG_CONFIG_HOME"] = os.path.abspath(os.path.expanduser(xdg))
+                names.append("XDG_CONFIG_HOME")  # for the worker's own children; it reads none
+            if os.environ.get("SUBAGENT_CONFIG", "").strip():
+                os.environ["SUBAGENT_CONFIG"] = os.path.abspath(
+                    os.path.expanduser(os.environ["SUBAGENT_CONFIG"].strip()))
+                names.append("SUBAGENT_CONFIG")
+            for name in names:
+                self.worker_env[name] = os.environ[name]
+            print(f"worker environment passes: {', '.join(names) or 'no extra variables'}",
+                  flush=True)
         os.environ.update(GATE_AUDIT_LOG=self.env["GATE_AUDIT_LOG"])
         self.cfg: dict[str, Any] = {
             "address": f"127.0.0.1:{self.port}", "run_dir": str(self.run_dir),
@@ -171,7 +249,13 @@ class Gate:
             "lane_caps": {"omlx": 1, "deepseek": 1},
             "estimates": {"omlx": args.omlx_estimate, "deepseek": args.deepseek_estimate},
             "budget_cap_usd": args.budget_cap, "max_attempts": 2, "dispatch": args.dispatch,
+            "key_names": list(keys),  # names only; the worker redacts the values it holds
         }
+        if args.dispatch == "real":  # resolved once here; the worker reads these, nothing else
+            given = getattr(args, "trace", None)
+            self.trace = Path(os.path.abspath(given)) if given else real_trace
+            self.cfg["config_paths"] = cfg_paths
+            self.cfg["trace_path"] = str(self.trace)
 
     # -- processes -------------------------------------------------------
     def log(self, name: str) -> Any:
@@ -214,13 +298,69 @@ class Gate:
         self.server = None
         audit("server_stopped", pid=pid)
 
+    def redact(self, text: bytes) -> bytes:
+        for secret in self.secrets:  # longest first, so a prefix value cannot leave a tail
+            text = text.replace(os.fsencode(secret), b"[redacted]")
+        return text
+
+    def scrub_file(self, path: Path) -> bool:
+        """Second line of defence: replace any key value left in a finished run-dir file.
+
+        A file outside the run dir is only scanned, never modified. Returns True when
+        such a file still holds a key value (a leak the gate cannot repair)."""
+        if not self.secrets or not path.is_file():
+            return False
+        data = path.read_bytes()
+        clean = self.redact(data)
+        if clean == data:
+            return False
+        try:
+            inside = path.resolve().is_relative_to(self.run_dir.resolve())
+        except OSError:
+            inside = False
+        if not inside:
+            return True
+        self.scrubbed.append(path.name)
+        tmp = path.with_name(path.name + ".scrub")
+        try:
+            if not stat.S_ISREG(os.lstat(tmp).st_mode):
+                raise OSError(f"refusing non-regular scrub temp {tmp.name}")
+            os.unlink(tmp)
+        except FileNotFoundError:
+            pass
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+        with os.fdopen(fd, "wb") as out:
+            out.write(clean)
+        os.replace(tmp, path)
+        return False
+
+    def _pump(self, src: Any, name: str) -> None:
+        """Copy the worker's output to its log with every passed key value replaced."""
+        signal.pthread_sigmask(signal.SIG_BLOCK, _SIGS)  # signals belong to the main thread
+        try:
+            with src, open(self.run_dir / name, "ab") as out:
+                for line in iter(src.readline, b""):
+                    out.write(self.redact(line))
+                    out.flush()
+        except (OSError, ValueError):
+            pass
+
     def spawn(self, name: str, *argv: str) -> subprocess.Popen[Any]:
+        piped = self.args.dispatch == "real" and argv[0] == "gate_worker.py"
         with _signals_blocked():
             proc = subprocess.Popen([sys.executable, str(HERE / argv[0]), *argv[1:]],
-                                    cwd=REPO, env=self.env, stdout=self.log(f"{name}.log"),
+                                    cwd=REPO,
+                                    env=self.worker_env if argv[0] == "gate_worker.py"
+                                    else self.env,
+                                    stdout=subprocess.PIPE if piped else self.log(f"{name}.log"),
                                     stderr=subprocess.STDOUT, start_new_session=True,
                                     preexec_fn=_unblock)
             self.tracked.add(proc.pid)
+            if piped and getattr(proc, "stdout", None) is not None:
+                thread = threading.Thread(target=self._pump, args=(proc.stdout, f"{name}.log"),
+                                          daemon=True)
+                thread.start()  # started with the signals blocked, so it inherits that mask
+                self._pumps.append(thread)
         return proc
 
     # -- the run ---------------------------------------------------------
@@ -236,7 +376,9 @@ class Gate:
         entries, specs = build_plan(a.deepseek_total)
         (self.run_dir / "specs.json").write_text(json.dumps(specs), encoding="utf-8")
         (self.run_dir / "config.json").write_text(json.dumps(self.cfg), encoding="utf-8")
-        trace = Path(a.trace) if a.trace else self.run_dir / "fake_trace.jsonl"
+        given = getattr(a, "trace", None)
+        trace = (self.trace if a.dispatch == "real"
+                 else Path(given) if given else self.run_dir / "fake_trace.jsonl")
         audit("config", lane_caps=self.cfg["lane_caps"], budget_cap_usd=a.budget_cap,
               planned_children=len(entries), planned_roots=len(ROOTS))
         for root in ROOTS:
@@ -244,11 +386,11 @@ class Gate:
         print(f"run dir: {self.run_dir}", flush=True)
 
         def on_signal(signum: int, _frame: Any) -> None:
-            for sig in (signal.SIGTERM, signal.SIGINT):  # a second signal must not cut shutdown
+            for sig in _SIGS:  # a second signal must not cut shutdown
                 signal.signal(sig, signal.SIG_IGN)
             raise Aborted(signal.Signals(signum).name)
 
-        previous = {sig: signal.signal(sig, on_signal) for sig in (signal.SIGTERM, signal.SIGINT)}
+        previous = {sig: signal.signal(sig, on_signal) for sig in _SIGS}
         try:
             self.start_server(restart=False)
             self.worker = self.spawn("worker", "gate_worker.py")
@@ -288,7 +430,7 @@ class Gate:
         finally:
             try:
                 with _signals_blocked():  # no signal can land before SIG_IGN is in place
-                    for sig in (signal.SIGTERM, signal.SIGINT):
+                    for sig in _SIGS:
                         signal.signal(sig, signal.SIG_IGN)
             finally:
                 try:
@@ -319,6 +461,8 @@ class Gate:
         for pid in orphans:  # reported as orphans, then removed so none are left behind
             with contextlib.suppress(OSError):
                 os.kill(pid, signal.SIGKILL)
+        for thread in self._pumps:
+            thread.join(5)
         audit("shutdown", clean=not orphans, orphan_pids=orphans)
 
     def ingest_errors(self) -> None:
@@ -330,18 +474,25 @@ class Gate:
             path = self.run_dir / name
             if not path.exists():
                 continue
-            lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
-            for number, line in enumerate(lines, 1):
+            text = self.redact(path.read_bytes()).decode("utf-8", errors="replace")
+            for number, line in enumerate(text.splitlines(), 1):
                 if pattern.search(line):
                     audit("runtime_error", source=name, line=number, detail=line[:300])
 
     def report(self, trace: Path) -> int:
         self.ingest_errors()
+        leaked = [p for p in (self.audit_log, trace) if self.scrub_file(p)]
         print(f"audit log: {self.audit_log}\ntrace: {trace}", flush=True)
+        for path in leaked:
+            print(f"FAIL: a passed key value is present in {path.name} (outside the run dir; "
+                  "not modified)", flush=True)
+        for name in self.scrubbed:
+            print(f"FAIL: a passed key value was found and removed from {name} "
+                  "(inside the run dir)", flush=True)
         proc = subprocess.run([sys.executable, str(HERE / "audit_gate.py"), "report",
                                "--log", str(self.audit_log), "--trace", str(trace)],
-                              check=False)
-        return proc.returncode
+                              check=False, timeout=AUDIT_TIMEOUT, env=self.env)
+        return proc.returncode or (1 if leaked or self.scrubbed else 0)
 
 
 def main() -> int:
@@ -357,11 +508,11 @@ def main() -> int:
     parser.add_argument("--omlx-estimate", type=float, default=0.0)
     parser.add_argument("--timeout", type=float, default=None)
     args = parser.parse_args()
+    if args.dispatch == "real":
+        print("real mode is barred until package N3f merges (decisions S140)", file=sys.stderr)
+        return 2
     if args.timeout is None:
         args.timeout = 600.0 if args.dispatch == "fake" else 14400.0
-    if args.dispatch == "real" and not args.trace:
-        from gate_dispatch import real_trace_path
-        args.trace = str(real_trace_path())
     return Gate(args).run()
 
 

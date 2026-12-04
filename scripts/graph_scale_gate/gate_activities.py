@@ -6,7 +6,7 @@ import asyncio
 import os
 from typing import Any
 
-from gate_common import audit, load_config
+from gate_common import audit, load_config, redact_obj
 from gate_dispatch import fake_dispatch, real_dispatcher
 from gate_ledger import Ledger
 from temporalio import activity
@@ -73,11 +73,17 @@ async def run_request(req: dict[str, Any]) -> dict[str, Any]:
               amount_usd=estimate)
         ledger.set_attempt_state(rid, attempt, "started")
         audit("child_start", **base, attempt=attempt)
-        if cfg["dispatch"] == "real":
-            runner = real_dispatcher(cfg).dispatch(req, attempt, cfg)
-        else:
-            runner = fake_dispatch(req, attempt, cfg)
-        result = await _heartbeating(asyncio.ensure_future(runner))
+        try:
+            if cfg["dispatch"] == "real":
+                runner = real_dispatcher(cfg).dispatch(req, attempt, cfg)
+            else:
+                runner = fake_dispatch(req, attempt, cfg)
+            result = redact_obj(await _heartbeating(asyncio.ensure_future(runner)))
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:  # noqa: BLE001 - a dispatch failure is a failed outcome
+            result = {"outcome": "failed", "run_id": None, "cost_usd": 0.0, "verified": False,
+                      "error": redact_obj(f"{type(exc).__name__}: {exc}")}
         audit("child_end", **base, attempt=attempt, outcome=result["outcome"],
               run_id=result["run_id"], cost_usd=result["cost_usd"], verified=result["verified"])
         ledger.set_attempt_state(rid, attempt, "ended")

@@ -105,9 +105,8 @@ def resolve_config() -> tuple[list[str], list[str], list[str], Path]:
     names = sorted({n for cfg in settings.providers.values() for n in cfg.api_key_envs})
     global _LANE_KEYS
     lanes = [settings.providers[lane] for lane in GATE_LANES if lane in settings.providers]
-    # Only the lane providers' keys go to the worker. A config naming none of the lanes
-    # (providers under other names) falls back to every declared key.
-    _LANE_KEYS = sorted({n for c in lanes for n in c.api_key_envs}) if lanes else list(names)
+    # Only the lane providers' keys go to the worker; a config with none forwards none.
+    _LANE_KEYS = sorted({n for c in lanes for n in c.api_key_envs})
     literals = sorted({cfg.api_key_default for cfg in settings.providers.values()
                        if getattr(cfg, "api_key_default", None)}, key=len, reverse=True)
     return names, literals, [str(p) for p in paths], trace

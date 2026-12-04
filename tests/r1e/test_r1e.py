@@ -13,6 +13,7 @@ from subagent import config
 from subagent.cli import main
 from subagent.providers import claude as claude_driver
 from subagent.providers import codex as codex_driver
+from subagent.providers import dsh as dsh_driver
 from subagent.providers.base import Session
 from tests.conftest import make_settings
 
@@ -191,9 +192,9 @@ def test_re4_init_on_darwin_is_unchanged(tmp_path, monkeypatch, capsys) -> None:
 
 
 @pytest.mark.parametrize("plat", ("linux", "win32", "darwin"))
-@pytest.mark.parametrize("driver_name", ["antigravity", "grok", "dsh"])
+@pytest.mark.parametrize("driver_name", ["antigravity", "grok"])
 def test_re5_non_hook_drivers_have_no_rr17_error(tmp_path, monkeypatch, plat, driver_name) -> None:
-    """RE5 (regression guard): antigravity, grok and dsh boot() never produce an RR-17 error on any platform."""
+    """RE5 (regression guard): antigravity and grok (no hook guard; dsh is a hook driver, see RE6) boot() never produce an RR-17 error on any platform."""
     from subagent.providers import for_driver
 
     monkeypatch.setattr(sys, "platform", plat)
@@ -205,3 +206,36 @@ def test_re5_non_hook_drivers_have_no_rr17_error(tmp_path, monkeypatch, plat, dr
     except Exception as exc:  # noqa: BLE001 - only the RR-17 text matters here
         err = str(exc)
     assert "RR-17" not in (err or "")
+
+
+def _dsh_settings(tmp_path: Path):
+    return make_settings(
+        tmp_path,
+        providers={"dsh_p": {"driver": "dsh", "vendor": "deepseek", "binary": str(_bin(tmp_path, "dsh")),
+                             "api_key_env": "DEEPSEEK_API_KEY", "experimental": True}},
+    )
+
+
+@pytest.mark.parametrize("plat", OFF)
+def test_re6_dsh_refuses_off_macos_naming_rr17(tmp_path, monkeypatch, plat) -> None:
+    """RE6: dsh is a hook driver (runs.py _HOOK_DRIVERS); off macOS boot() and spawn() refuse naming RR-17 and the OS boundary, and nothing runs."""
+    monkeypatch.setattr(sys, "platform", plat)
+    settings = _dsh_settings(tmp_path)
+    cfg = settings.providers["dsh_p"]
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    msg = _boot_message(dsh_driver.DSH_PROVIDER, settings, "dsh_p")
+    assert msg, f"dsh boot() must refuse on {plat}"
+    assert "RR-17" in msg, msg
+    assert any(t in msg for t in ("OS boundary", "sandbox", "macOS")), msg
+    with pytest.raises(RuntimeError, match="RR-17"):
+        dsh_driver.DSH_PROVIDER.spawn(cfg, settings, "agent-dsh", "hi", ws, Session(provider="dsh_p"), None)
+
+
+def test_re6_dsh_boots_on_darwin_without_an_rr17_error(tmp_path, monkeypatch) -> None:
+    """RE6 (regression guard): with sys.platform darwin, dsh boot() gives no RR-17 refusal."""
+    monkeypatch.setattr(sys, "platform", "darwin")
+    settings = _dsh_settings(tmp_path)
+    msg = _boot_message(dsh_driver.DSH_PROVIDER, settings, "dsh_p")
+    assert "RR-17" not in (msg or "")
+    assert msg is None, msg

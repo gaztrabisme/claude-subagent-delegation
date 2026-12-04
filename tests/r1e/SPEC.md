@@ -1,6 +1,6 @@
 # R1e acceptance spec (RR-17, decision S145)
 
-A hook driver (claude, codex: guard is the PreToolUse hook plus the approval socket) refuses to start
+A hook driver (claude, codex, dsh: guard is the PreToolUse hook plus the approval socket) refuses to start
 where the server's OS boundary does not apply (any platform but darwin). Without the Seatbelt profile a
 same-uid worker with the readable approval key can replace the socket and approve its own calls.
 
@@ -17,4 +17,7 @@ Fixed interfaces:
   an `unavailable`-style marker whose text names RR-17 (any string value under the provider table
   containing "RR-17"). It never succeeds silently. `subagent install` only registers the MCP server with a
   harness and starts no driver; it is outside this rule and covered by RE4b as unchanged.
-- RE5: antigravity, grok, dsh drivers (no hook guard) never produce an RR-17 error.
+- RE5: antigravity and grok drivers (no hook guard) never produce an RR-17 error.
+- RE6: dsh is a hook driver too (`runs.py` `_HOOK_DRIVERS`). Off macOS (linux, win32) its `boot()` returns an
+  error and its `spawn()` raises RuntimeError, both naming RR-17 and the OS boundary; nothing runs. On darwin its
+  `boot()` returns no error.

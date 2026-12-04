@@ -946,12 +946,30 @@ def load(project_root: Path | None = None, extra: Path | None = None) -> Setting
     return load_paths(config_paths(project_root, extra))
 
 
-def load_paths(paths: Sequence[Path]) -> Settings:
-    """Settings from exactly these files, merged in order; no discovery. Missing files skip."""
+def load_blobs(entries: Sequence[tuple[Path, bytes | None]]) -> Settings:
+    """Settings from file contents the caller already read (None = file absent); nothing is
+    re-opened, so what was hashed is what is parsed. Undecodable or invalid TOML raises."""
+    return load_paths([path for path, _ in entries], blobs=entries)
+
+
+def load_paths(
+    paths: Sequence[Path], blobs: Sequence[tuple[Path, bytes | None]] | None = None
+) -> Settings:
+    """Settings from exactly these files, merged in order; no discovery. Missing files skip.
+    `blobs` (see load_blobs) replaces reading the files."""
     data: dict[str, Any] = {}
-    for path in paths:
-        if path.exists():
-            data = _merge(data, _read(path))
+    if blobs is not None:
+        for path, blob in blobs:
+            if blob is None:
+                continue
+            try:
+                data = _merge(data, tomllib.loads(blob.decode("utf-8")))
+            except (UnicodeDecodeError, tomllib.TOMLDecodeError) as exc:
+                raise ConfigError(f"{path}: {exc}") from exc
+    else:
+        for path in paths:
+            if path.exists():
+                data = _merge(data, _read(path))
     core = _table(data, "core")
     guard = _table(data, "guard")
     telemetry = _table(data, "telemetry")

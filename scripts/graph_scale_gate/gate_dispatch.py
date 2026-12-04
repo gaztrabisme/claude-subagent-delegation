@@ -19,7 +19,7 @@ import uuid
 from pathlib import Path
 from typing import Any
 
-from gate_common import REAL_BAR, file_sha256, redact_obj
+from gate_common import REAL_BAR, redact_obj, verified_config_snapshots
 
 REPO = Path(__file__).resolve().parents[2]  # the worker runs with cwd=REPO
 
@@ -64,15 +64,10 @@ class RealDispatcher:
         from subagent.guard.supervisor import Supervisor
         from subagent.runs import Registry
 
-        # a config file that changed since the orchestrator resolved it is refused (names only)
-        for path, digest in (cfg.get("config_sha256") or {}).items():
-            if file_sha256(path) != digest:
-                raise RuntimeError(f"config file {Path(path).name} changed since the gate "
-                                   "resolved it; refusing to start")
-        # exactly the files and the trace the orchestrator resolved; no discovery here
+        # every file is read once, verified against its recorded digest, and parsed from those
+        # exact bytes (no discovery, no second read)
         self.settings = dataclasses.replace(
-            config.load_paths([Path(p) for p in cfg.get("config_paths") or []]),
-            trace=cfg.get("trace_path"))
+            config.load_blobs(verified_config_snapshots(cfg)), trace=cfg.get("trace_path"))
         self.registry = Registry(self.settings)
         self.supervisor = Supervisor(self.settings, self.registry, trace=self.registry.trace)
         self.run_dir = Path(cfg["run_dir"])

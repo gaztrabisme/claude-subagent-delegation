@@ -9,6 +9,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import stat
 import time
 from pathlib import Path
 from typing import Any
@@ -28,12 +29,51 @@ def lane_queue(lane: str) -> str:
 REAL_BAR = "real mode is barred until package N3f merges (decisions S140)"
 
 
-def file_sha256(path: str | Path) -> str | None:
-    """Hex sha256 of a file's bytes, or None when it does not exist."""
+ABSENT = "absent"  # the recorded digest of a config path that did not exist
+
+
+def snapshot_file(path: str | Path) -> bytes | None:
+    """The bytes of a regular file read once, with no link followed; None when it is absent.
+    A symlink or a non-regular file raises OSError."""
     try:
-        return hashlib.sha256(Path(path).read_bytes()).hexdigest()
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
     except FileNotFoundError:
         return None
+    with os.fdopen(fd, "rb") as handle:
+        if not stat.S_ISREG(os.fstat(handle.fileno()).st_mode):
+            raise OSError(f"{Path(path).name} is not a regular file")
+        return handle.read()
+
+
+def digest_of(data: bytes | None) -> str:
+    return ABSENT if data is None else hashlib.sha256(data).hexdigest()
+
+
+def file_sha256(path: str | Path) -> str | None:
+    """Hex sha256 of a regular file (no link followed), or None when it does not exist."""
+    data = snapshot_file(path)
+    return None if data is None else hashlib.sha256(data).hexdigest()
+
+
+def verified_config_snapshots(cfg: dict[str, Any]) -> list[tuple[Path, bytes | None]]:
+    """Read each config path once and check it against the recorded digest. Every path must have
+    a digest (and no other key may); a missing file is recorded as ABSENT, never as None.
+    Raises RuntimeError (file names only) on any mismatch; returns the verified bytes."""
+    paths = [str(p) for p in cfg.get("config_paths") or []]
+    recorded = cfg.get("config_sha256") or {}
+    if not isinstance(recorded, dict) or set(recorded) != set(paths):
+        raise RuntimeError("config.json holds no matching sha256 for every config file")
+    out: list[tuple[Path, bytes | None]] = []
+    for path in paths:
+        try:
+            data = snapshot_file(path)
+        except OSError as exc:
+            raise RuntimeError(f"config file {Path(path).name} cannot be read safely") from exc
+        if recorded[path] != digest_of(data):
+            raise RuntimeError(f"config file {Path(path).name} changed since the gate "
+                               "resolved it; refusing to start")
+        out.append((Path(path), data))
+    return out
 
 
 def real_barred(cfg: dict[str, Any] | None) -> bool:
@@ -62,7 +102,11 @@ def _config_literals(cfg: dict[str, Any]) -> list[str]:
         import sys
         sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "src"))
         from subagent import config
-    settings = config.load_paths([Path(p) for p in cfg.get("config_paths") or []])
+    if "config_sha256" in cfg:
+        snapshots = verified_config_snapshots(cfg)
+    else:  # a config.json from before digests: the redactor only adds secrets, so one read is safe
+        snapshots = [(Path(p), snapshot_file(p)) for p in cfg.get("config_paths") or []]
+    settings = config.load_blobs(snapshots)
     return [c.api_key_default for c in settings.providers.values()
             if getattr(c, "api_key_default", None)]
 

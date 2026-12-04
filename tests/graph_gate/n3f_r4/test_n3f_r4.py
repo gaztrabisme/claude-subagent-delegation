@@ -117,7 +117,7 @@ def test_a_value_set_between_two_claims_is_not_lost_when_they_are_released(tmp_p
 def test_with_two_live_gates_and_no_variable_both_keys_are_redacted(tmp_path, monkeypatch):
     _gate_a = _gate(tmp_path, monkeypatch, "a", LIT_A)
     _gate_b = _gate(tmp_path, monkeypatch, "b", LIT_B)
-    os.environ.pop("GATE_CONFIG")  # whatever removed it
+    os.environ.pop("GATE_CONFIG", None)  # TCR-N3f-4: already absent under D-r5; whatever removed it
     text = _audit_record(tmp_path, detail=f"{LIT_A} and {LIT_B}")
     assert LIT_A not in text and LIT_B not in text, "a live Gate's key was written after GATE_CONFIG vanished"
 

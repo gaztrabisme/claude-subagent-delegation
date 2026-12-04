@@ -69,14 +69,16 @@ def test_collecting_one_gate_keeps_the_config_of_another_live_gate(tmp_path, env
     # no Gate sets the variable, so it stays absent throughout, and the property that mattered (live Gate A's key
     # is still redacted after Gate B is collected) is asserted on the audit record instead of on the variable.
     os.environ.pop("GATE_CONFIG", None)
-    log = tmp_path / "r3-audit.jsonl"
-    monkeypatch.setenv("GATE_AUDIT_LOG", str(log))
     mod_a, gate_a = _gate(tmp_path, None, "r2a", sub="a")
     mod_b, gate_b = _gate(tmp_path, None, "r2b", sub="b")
     assert "GATE_CONFIG" not in os.environ, "a Gate set the parent's GATE_CONFIG"
     del gate_b, mod_b
     _collect()
     assert "GATE_CONFIG" not in os.environ, "collecting Gate B set the parent's GATE_CONFIG"
+    # TCR-N3f-4: Gate.__init__ repoints the parent's GATE_AUDIT_LOG at its own file, so a log set before the Gates are
+    # built is never written. Point it at live Gate A's own audit log (set after the build) and read that.
+    log = gate_a.audit_log
+    monkeypatch.setenv("GATE_AUDIT_LOG", str(log))
     mod_a.audit("note", detail=f"provider said {KEYVAL}")
     written = log.read_text()
     assert "provider said" in written, "the audit record was not written"
@@ -93,7 +95,7 @@ def test_audit_with_a_live_gate_never_writes_the_key_when_the_variable_vanishes(
     os.environ.pop("GATE_CONFIG", None)
     mod, gate = _gate(tmp_path, None, "a1")
     audit_log = gate.audit_log
-    os.environ.pop("GATE_CONFIG")  # whatever removed it (an outer harness, another thread)
+    os.environ.pop("GATE_CONFIG", None)  # TCR-N3f-4: a Gate never sets it under D-r5, so it is already absent; whatever removed it (an outer harness, another thread)
     with contextlib.suppress(Exception):  # refusing to write is correct; the type is the builder's choice
         mod.audit("note", detail=f"provider said {KEYVAL}")
     written = audit_log.read_bytes() if audit_log.exists() else b""

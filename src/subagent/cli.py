@@ -46,7 +46,7 @@ from .goal import Goal, GoalError, parse_goal
 from .health import check as health_check
 from .lane_status import LaneStatusStore, probe_stale_lanes
 from .loop import loop
-from .providers.base import ProviderConfig
+from .providers.base import ProviderConfig, os_boundary_refusal
 from .sandbox import OS_SANDBOX_DRIVERS
 
 # The examples `init` offers, one per file.
@@ -359,6 +359,10 @@ def _doctor_row(settings: Settings, cfg: ProviderConfig, args: argparse.Namespac
         # actually used for this driver's child.
         "os_boundary": sys.platform == "darwin" and cfg.driver in OS_SANDBOX_DRIVERS,
     }
+    boundary_refusal = os_boundary_refusal(cfg.driver)
+    if boundary_refusal:
+        row["available"] = False
+        row["reason"] = boundary_refusal
     network_allow = list(cfg.network_allow)
     parsed_base = urlsplit(cfg.base_url or "")
     if parsed_base.hostname:
@@ -621,6 +625,8 @@ def cmd_doctor(args: argparse.Namespace) -> int:
         else:
             print(f"workspace: refused: {refusal}")
         for row in rows:
+            if row.get("reason") and row.get("available") is False:
+                print(f"{row['name']}: unavailable: {row['reason']}", file=sys.stderr)
             if row.get("warning"):
                 print(row["warning"], file=sys.stderr)
             if row.get("network_warning") and row["network_warning"] != row.get("warning"):

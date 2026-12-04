@@ -8,6 +8,7 @@ and probes. Updates are atomic and serialized across threads and processes.
 from __future__ import annotations
 
 import contextlib
+import copy
 import dataclasses
 import fcntl
 import hashlib
@@ -15,6 +16,7 @@ import inspect
 import json
 import os
 import stat
+import subprocess
 import threading
 import time
 import uuid
@@ -635,6 +637,170 @@ def codex_usage(codex_home: Path) -> dict[str, Any] | None:
                     "observed_at": observed_at,
                 }
     return None
+
+
+# --- the Gemini quota, read from `agy --sandbox -p /usage --output-format json` -----------
+
+GEMINI_USAGE_ARGV = ["agy", "--sandbox", "-p", "/usage", "--output-format", "json"]
+GEMINI_USAGE_TIMEOUT_SECONDS = 30.0
+GEMINI_USAGE_CACHE_SECONDS = 300.0
+GEMINI_STOP_THRESHOLDS = {"weekly": 0.25, "5h": 0.15}
+_GEMINI_WINDOWS = ("weekly", "5h")
+# window -> (remaining key, reset key) in a parse_gemini_usage result.
+_GEMINI_USAGE_KEYS = {
+    "weekly": ("weekly_remaining", "weekly_resets_at"),
+    "5h": ("five_hour_remaining", "five_hour_resets_at"),
+}
+_gemini_usage_cache: tuple[float, dict[str, Any]] | None = None
+_gemini_usage_lock = threading.Lock()
+
+
+def _run_agy_usage(argv: list[str], **kwargs: Any) -> str:
+    """stdout of one `agy` call. --sandbox stays on; the server's outer
+    Seatbelt profile is the boundary (see providers/antigravity.py)."""
+    timeout = float(kwargs.get("timeout", GEMINI_USAGE_TIMEOUT_SECONDS))
+    out = subprocess.run(
+        argv, capture_output=True, text=True, timeout=timeout,
+        stdin=subprocess.DEVNULL, check=False,
+    )
+    return out.stdout or ""
+
+
+def _gemini_fraction(value: Any) -> float | None:
+    """A real remaining fraction in [0, 1], or None for anything else."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    fraction = float(value)
+    if not 0.0 <= fraction <= 1.0:  # also rejects NaN and infinities
+        return None
+    return fraction
+
+
+def parse_gemini_usage(obj: Any) -> dict[str, Any] | None:
+    """Reduce an agy usage report to the Gemini quota, or None for any defect.
+
+    The "Gemini Models" group is found by name, not position; the "Claude and
+    GPT models" group is ignored. Never raises.
+    """
+    if not isinstance(obj, Mapping) or obj.get("status") != "SUCCESS":
+        return None
+    command = obj.get("command")
+    data = command.get("data") if isinstance(command, Mapping) else None
+    groups = data.get("groups") if isinstance(data, Mapping) else None
+    if not isinstance(groups, list):
+        return None
+    gemini = next(
+        (group for group in groups
+         if isinstance(group, Mapping) and group.get("name") == "Gemini Models"),
+        None,
+    )
+    if gemini is None:
+        return None
+    buckets = gemini.get("buckets")
+    if not isinstance(buckets, list):
+        return None
+    usage: dict[str, Any] = {"kind": "fraction"}
+    for window in _GEMINI_WINDOWS:
+        remaining_key, resets_key = _GEMINI_USAGE_KEYS[window]
+        bucket = next(
+            (item for item in buckets
+             if isinstance(item, Mapping) and item.get("window") == window),
+            None,
+        )
+        if bucket is None:
+            return None
+        fraction = _gemini_fraction(bucket.get("remaining_fraction"))
+        resets_at = bucket.get("reset_time")
+        if fraction is None or _parse_time(resets_at) is None:
+            return None
+        usage[remaining_key] = fraction
+        usage[resets_key] = resets_at
+    return usage
+
+
+def _gemini_below(usage: Mapping[str, Any], window: str) -> bool:
+    """True when the bucket's remaining fraction is strictly under its limit."""
+    remaining_key, _ = _GEMINI_USAGE_KEYS[window]
+    remaining = usage.get(remaining_key)
+    if isinstance(remaining, bool) or not isinstance(remaining, (int, float)):
+        return False  # an unreadable bucket never closes the lane
+    return float(remaining) < GEMINI_STOP_THRESHOLDS[window]
+
+
+def _gemini_later_reset(usage: Mapping[str, Any]) -> Any:
+    """The later of the two reset strings; the lane needs both buckets back."""
+    resets = [usage.get(_GEMINI_USAGE_KEYS[window][1]) for window in _GEMINI_WINDOWS]
+    known = [value for value in resets if _parse_time(value) is not None]
+    if known:
+        return max(known, key=_parse_time)
+    return next((value for value in resets if isinstance(value, str)), None)
+
+
+def gemini_stop(usage: Mapping[str, Any] | None) -> dict[str, Any] | None:
+    """The Gemini lane closure while a quota bucket is under its threshold.
+
+    "Below" is strict, so exactly 0.25 weekly or 0.15 in 5h stays open. When
+    both buckets are under, the reason names both and the lane waits for the
+    later reset. The input is not mutated.
+    """
+    if not isinstance(usage, Mapping):
+        return None
+    under = [window for window in _GEMINI_WINDOWS if _gemini_below(usage, window)]
+    if not under:
+        return None
+    if len(under) == 1:
+        window = under[0]
+        reason = f"gemini {window} limit below {GEMINI_STOP_THRESHOLDS[window]:.2f}"
+        closed_until = usage.get(_GEMINI_USAGE_KEYS[window][1])
+    else:
+        reason = (
+            f"gemini weekly and 5h limits below {GEMINI_STOP_THRESHOLDS['weekly']:.2f}"
+            f" and {GEMINI_STOP_THRESHOLDS['5h']:.2f}"
+        )
+        closed_until = _gemini_later_reset(usage)
+    return {"state": "closed", "reason": reason, "closed_until": closed_until}
+
+
+def gemini_usage(
+    *,
+    runner: Callable[..., str] | None = None,
+    clock: Callable[[], float] | None = None,
+) -> dict[str, Any] | None:
+    """The Gemini quota from `agy /usage`, or None when it cannot be read.
+
+    `runner(argv, **kwargs)` stands in for the agy child (tests); without one
+    the real command runs under a timeout. A good reading is cached for
+    GEMINI_USAGE_CACHE_SECONDS; None is never cached, so the next call asks
+    agy again.
+    """
+    global _gemini_usage_cache
+    tick = clock if clock is not None else time.monotonic
+    with _gemini_usage_lock:
+        cached = _gemini_usage_cache
+    if cached is not None and tick() - cached[0] < GEMINI_USAGE_CACHE_SECONDS:
+        return copy.deepcopy(cached[1])
+    run = runner if runner is not None else _run_agy_usage
+    try:
+        text = run(list(GEMINI_USAGE_ARGV), timeout=GEMINI_USAGE_TIMEOUT_SECONDS)
+    except Exception:  # noqa: BLE001 - a failed read is simply no reading
+        return None
+    try:
+        payload = json.loads(text)
+    except (TypeError, ValueError):
+        return None
+    usage = parse_gemini_usage(payload)
+    if usage is None:
+        return None
+    with _gemini_usage_lock:
+        _gemini_usage_cache = (tick(), usage)
+    return copy.deepcopy(usage)
+
+
+def reset_gemini_usage_cache() -> None:
+    """Drop the cached Gemini reading so the next call reads agy again."""
+    global _gemini_usage_cache
+    with _gemini_usage_lock:
+        _gemini_usage_cache = None
 
 
 def deepseek_balance(payload: Any) -> dict[str, Any] | None:

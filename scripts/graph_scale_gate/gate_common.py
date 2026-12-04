@@ -136,7 +136,7 @@ def register_secrets(values: Iterable[str], names: Iterable[str] = (),
         _REGISTRY.update(values)
         _REG_NAMES.update(names)
         if path:
-            _REG_PATHS.add(path)
+            _REG_PATHS.add(os.path.realpath(path))
 
 
 def secret_values() -> list[str]:
@@ -146,9 +146,11 @@ def secret_values() -> list[str]:
     path = os.environ.get("GATE_CONFIG")
     with _REGISTRY_LOCK:
         values = set(_REGISTRY) | {os.environ[n] for n in _REG_NAMES if os.environ.get(n)}
-        registered = path in _REG_PATHS
-    if path and registered:  # its secrets are registered; the file itself must still be readable
-        json.loads(Path(path).read_text(encoding="utf-8"))
+        registered = bool(path) and os.path.realpath(path) in _REG_PATHS
+    if path and registered:  # the registry holds the verified snapshot; add what the files hold now
+        cfg = json.loads(Path(path).read_text(encoding="utf-8"))
+        values |= {os.environ[n] for n in cfg.get("key_names") or [] if os.environ.get(n)}
+        values |= set(_config_literals({k: v for k, v in cfg.items() if k != "config_sha256"}))
     elif path:
         values |= _config_secrets(path)
     return secret_variants(values)

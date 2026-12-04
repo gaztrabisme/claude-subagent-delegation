@@ -37,6 +37,7 @@ from gate_common import (  # noqa: E402
     ROOTS,
     audit,
     build_plan,
+    real_barred,
     secret_variants,
 )
 
@@ -430,7 +431,7 @@ class Gate:
 
     def run(self) -> int:
         a = self.args
-        if a.dispatch == "real":  # the bar holds here too, before any file or process
+        if real_barred(self.cfg):  # the bar holds here too, before any file or process
             print(REAL_BAR, file=sys.stderr, flush=True)
             return 2
         entries, specs = build_plan(a.deepseek_total)

@@ -69,7 +69,12 @@ def rig(tmp_path, monkeypatch):
 def _record(settings, driver: str) -> dict:
     agent_id = f"loop-{uuid.uuid4()}"
     root = Path(settings.session_root) / "agents" / agent_id
-    home = {"claude": str(settings.agent_home(agent_id)), "codex": str(root / "codex-home")}.get(driver)
+    if driver == "claude":
+        home = str(settings.agent_home(agent_id))  # agent_home creates the directory: claude only
+    elif driver == "codex":
+        home = str(root / "codex-home")
+    else:
+        home = None
     return {"provider": driver, "agent_id": agent_id, "agent_home": home, "session_id": "s1"}
 
 

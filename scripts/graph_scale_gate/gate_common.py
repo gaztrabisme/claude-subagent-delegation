@@ -92,10 +92,17 @@ except ImportError:  # run as a script from a checkout: the package is under REP
 
 
 def _strs(value: Any) -> list[str]:
-    """A string is one entry, a list keeps its string entries, anything else is nothing."""
+    """A string is one entry, a dict counts as its keys, a list keeps its string entries and skips
+    scalars; a dict or list entry inside a list raises (fail closed)."""
     if isinstance(value, str):
         return [value]
-    return [v for v in value if isinstance(v, str)] if isinstance(value, list) else []
+    if isinstance(value, dict):
+        return [k for k in value if isinstance(k, str)]
+    if not isinstance(value, list):
+        return []
+    if any(isinstance(v, (dict, list)) for v in value):
+        raise ValueError("a nested entry in key_names or config_paths")
+    return [v for v in value if isinstance(v, str)]
 
 
 def _config_scan(cfg: dict[str, Any], verified: bool) -> tuple[set[str], set[str]]:

@@ -2249,6 +2249,10 @@ def _classify(
     paths or to the state dir outside the allowlist are denied here.
     """
     name = (tool_name or "").strip()
+    # Resolve the workspace to an absolute path once. A relative workspace would
+    # otherwise be prepended twice: once when a target is resolved against it and
+    # again inside classify_path_write.
+    workspace = Path(os.path.abspath(os.path.expanduser(str(workspace))))
     protected, state_allow, state_root = _guard_rules(context, workspace)
     if name.startswith("mcp__") or name in NESTED_TOOLS:
         return Verdict(
@@ -2342,7 +2346,9 @@ def _classify(
             # restrictive one any of those paths would get on its own.
             if worst is None or SEVERITY[verdict.action] > SEVERITY[worst.action]:
                 worst = verdict
-        if name == "MultiEdit" and not context:
+        if name == "MultiEdit" and not context and (
+            worst is None or SEVERITY[worst.action] < SEVERITY[ESCALATE]
+        ):
             return Verdict(ESCALATE, f"unrecognized tool `{name}`", {"tool": name})
         if malformed and (
             worst is None or SEVERITY[worst.action] < SEVERITY[ESCALATE]
@@ -2378,113 +2384,89 @@ def _first(payload: dict, keys: tuple[str, ...]):
     return None
 
 
-_SINGULAR_PATH_KEYS = frozenset({
-    "file", "filename", "file_path", "filepath", "path", "notebook_path",
-    "notebookpath", "target", "destination", "dest", "new_name", "newname",
-    "old_name", "oldname",
+# MultiEdit has one known shape: a top-level path and a list of edits with their
+# own path fields. Anything else is denied by default rather than guessed at.
+_MULTI_PATH_KEYS = frozenset({
+    "file_path", "path", "file", "notebook_path", "filePath", "filepath",
+})
+_MULTI_EDIT_KEYS = _MULTI_PATH_KEYS | frozenset({
+    "old_string", "new_string", "replace_all",
 })
 
 
-def _path_key(key: object) -> bool:
-    """A field whose value names a path, including plural/nested spellings."""
-    folded = str(key).lower()
-    return folded in _SINGULAR_PATH_KEYS or "path" in folded
-
-
-def _singular_path_key(key: object) -> bool:
-    return str(key).lower() in _SINGULAR_PATH_KEYS
-
-
-def _path_values(key: object, value: object) -> tuple[list[str], bool]:
-    """(string paths, malformed) for one path-bearing field."""
-    if isinstance(value, str):
-        return ([value], value == "")
-    if value is None:
-        return ([], True)
-    if isinstance(value, list):
-        found: list[str] = []
-        malformed = _singular_path_key(key) or not value
-        for item in value:
-            if isinstance(item, str):
-                if item:
-                    found.append(item)
-                else:
-                    malformed = True
-            elif isinstance(item, (dict, list)):
-                nested, bad = _scan_path_values(item)
-                found.extend(nested)
-                malformed = malformed or bad
-            else:
-                malformed = True
-        return found, malformed
-    if isinstance(value, dict):
-        nested, _bad = _scan_path_values(value)
-        return nested, True
-    return ([], True)
-
-
-def _scan_path_values(value: object) -> tuple[list[str], bool]:
-    """Every path-like value below `value`, and whether any shape was unreadable."""
+def _collect_paths(value: object) -> list[str]:
+    """Every non-empty string anywhere below `value` (for deny-only judging)."""
     found: list[str] = []
-    malformed = False
-    if isinstance(value, dict):
-        for key, item in value.items():
-            if _path_key(key):
-                nested, bad = _path_values(key, item)
-                found.extend(nested)
-                malformed = malformed or bad
-            else:
-                nested, bad = _scan_path_values(item)
-                found.extend(nested)
-                malformed = malformed or bad
+    if isinstance(value, str):
+        if value.strip():
+            found.append(value)
     elif isinstance(value, list):
         for item in value:
-            nested, bad = _scan_path_values(item)
-            found.extend(nested)
-            malformed = malformed or bad
-    return found, malformed
+            found.extend(_collect_paths(item))
+    elif isinstance(value, dict):
+        for item in value.values():
+            found.extend(_collect_paths(item))
+    return found
+
+
+def _path_field(value: object) -> tuple[list[str], bool]:
+    """(paths, malformed) for a known path field: exactly one non-empty string."""
+    if isinstance(value, str):
+        return (([value], False) if value.strip() else ([], True))
+    return _collect_paths(value), True
 
 
 def _multiedit_paths(payload: object) -> tuple[list[str], bool]:
     """Every path a MultiEdit names, plus whether the shape is unreadable.
 
-    The top-level path is judged alongside every path-like field inside every
-    edit. A field that is not a non-empty string (a list, number, null, object),
-    a non-dict edit that is not a path string, or an edit with no path marks the
-    whole call malformed; callers turn that into at least ESCALATE. Values are
-    never coerced with `str()` into a workspace-relative path.
+    Only the known keys are trusted. A top-level or edit path must be one
+    non-empty string; a path list, nested list, dict, number, null or empty
+    string marks the call malformed. Values under unknown keys are still
+    collected recursively so a bad path hidden there gets the same verdict as a
+    single Write, but the unknown key itself always makes the call not ALLOW.
     """
     if not isinstance(payload, dict):
         return [], True
-    edits = payload.get("edits")
-    if not isinstance(edits, list):
-        return [], True
     found: list[str] = []
-    malformed = not edits
+    malformed = False
     for key, value in payload.items():
         if key == "edits":
             continue
-        if _path_key(key):
-            nested, bad = _path_values(key, value)
+        if key in _MULTI_PATH_KEYS:
+            nested, bad = _path_field(value)
             found.extend(nested)
             malformed = malformed or bad
-        elif isinstance(value, (dict, list)):
-            nested, bad = _scan_path_values(value)
-            found.extend(nested)
-            malformed = malformed or bad
+        else:
+            found.extend(_collect_paths(value))
+            malformed = True
+    edits = payload.get("edits")
+    if not isinstance(edits, list):
+        return found, True
+    if not edits:
+        malformed = True
     for edit in edits:
         if isinstance(edit, dict):
-            nested, bad = _scan_path_values(edit)
-            found.extend(nested)
-            malformed = malformed or bad or not nested
+            edit_has_path = False
+            for key, value in edit.items():
+                if key in _MULTI_PATH_KEYS:
+                    edit_has_path = True
+                    nested, bad = _path_field(value)
+                    found.extend(nested)
+                    malformed = malformed or bad
+                elif key in _MULTI_EDIT_KEYS:
+                    continue
+                else:
+                    found.extend(_collect_paths(value))
+                    malformed = True
+            if not edit_has_path:
+                malformed = True
         elif isinstance(edit, str):
-            if edit:
+            if edit.strip():
                 found.append(edit)
             else:
                 malformed = True
         else:
-            nested, bad = _scan_path_values(edit)
-            found.extend(nested)
+            found.extend(_collect_paths(edit))
             malformed = True
     return found, malformed
 

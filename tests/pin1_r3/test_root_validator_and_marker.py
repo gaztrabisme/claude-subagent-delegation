@@ -95,6 +95,7 @@ def test_running_commit_reads_the_marker():
 def test_served_status_reports_a_server_running_older_code(tmp_path, monkeypatch):
     from subagent import config, promote
 
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
     (tmp_path / "p").mkdir()
     settings = config.load(tmp_path / "p")
     root = Path(settings.session_root)
@@ -109,9 +110,10 @@ def test_served_status_reports_a_server_running_older_code(tmp_path, monkeypatch
     assert unmarked["stale"] is True  # a server that cannot name its commit is not known fresh
 
 
-def test_served_status_without_a_pin(tmp_path):
+def test_served_status_without_a_pin(tmp_path, monkeypatch):
     from subagent import config, promote
 
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
     (tmp_path / "p").mkdir()
     settings = config.load(tmp_path / "p")
     out = promote.served_status(settings, {"SUBAGENT_SERVED_COMMIT": COMMIT})

@@ -62,7 +62,7 @@ def record(env) -> dict[str, list[str]]:
 
 
 def run(env, *args, **kw):
-    kw.setdefault("env_override", {})
+    kw["env_override"] = dict(kw.get("env_override") or {})
     kw["env_override"].setdefault("PIN1_ENTRY_RAN", str(env.out / "entry_ran.txt"))
     return env.run(*args, **kw)
 

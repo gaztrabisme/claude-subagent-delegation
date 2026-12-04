@@ -1,8 +1,8 @@
 # PIN-1: the MCP launcher runs the promoted pin, never the editable checkout (M-G, 2026-11-28; S183, audit A2)
 
-`scripts/mcp_launcher.sh` is a POSIX sh script. A copy is installed by hand as
-`~/src/agent-capabilities/bin/subagent-mcp`. It replaces the wrapper that execs
-`~/.local/bin/subagent-mcp`, the editable uv tool install.
+`scripts/mcp_launcher.sh` is a POSIX sh script. A copy is installed by hand as the command the MCP client
+starts for this server. It replaces the wrapper that execs `~/.local/bin/subagent-mcp`, the editable uv tool
+install.
 
 1. **Environment file, unchanged.**
    - If the file named by `SUBAGENT_ENV_FILE` (default `$HOME/.config/agent-capabilities/subagent.env`) is

@@ -6,7 +6,6 @@ fixed word; nothing reads or prints a key or an environment value.
 
 from __future__ import annotations
 
-import gc
 import hashlib
 import itertools
 import json
@@ -114,58 +113,58 @@ def _config_literals(cfg: dict[str, Any]) -> list[str]:
             if getattr(c, "api_key_default", None)]
 
 
-_CLAIMS: list[tuple[int, str]] = []  # (token, GATE_CONFIG value) per live real Gate
-_CLAIM_BASE: list[str | None] = [None]  # the GATE_CONFIG that was set before the first claim
+_CLAIMS: list[list[Any]] = []  # [token, GATE_CONFIG value, value it replaced] per live real Gate
 _CLAIM_LOCK = threading.Lock()
 _CLAIM_COUNTER = itertools.count(1)
 
 
 def claim_gate_config(value: str) -> int:
-    """A live real Gate owns GATE_CONFIG: remember what was set before the first Gate, set ours."""
-    gc.collect()  # Gates that are already garbage hand their claim back before this one is taken
+    """A live real Gate owns GATE_CONFIG: remember what it replaced, set ours."""
     with _CLAIM_LOCK:
-        if not _CLAIMS:
-            _CLAIM_BASE[0] = os.environ.get("GATE_CONFIG")
         token = next(_CLAIM_COUNTER)
-        _CLAIMS.append((token, value))
+        _CLAIMS.append([token, value, os.environ.get("GATE_CONFIG")])
         os.environ["GATE_CONFIG"] = value
         return token
 
 
 def release_gate_config(token: int) -> None:
-    """A Gate went away. Only if the variable still holds its value is it touched: the newest
-    remaining Gate's value comes back, or, when none is left, the value from before the first."""
+    """A Gate went away. Claims that replaced its value inherit what it had replaced. Only if the
+    variable still holds its value is it touched: then what it replaced comes back, or the newest
+    remaining claim's value when the replaced one was an older Gate's."""
     with _CLAIM_LOCK:
-        mine = next((v for t, v in _CLAIMS if t == token), None)
+        mine = next((c for c in _CLAIMS if c[0] == token), None)
         if mine is None:
             return
-        _CLAIMS[:] = [(t, v) for t, v in _CLAIMS if t != token]
-        if os.environ.get("GATE_CONFIG") != mine:
+        _CLAIMS.remove(mine)
+        for c in _CLAIMS:
+            if c[2] == mine[1]:
+                c[2] = mine[2]
+        if os.environ.get("GATE_CONFIG") != mine[1]:
             return
-        if _CLAIMS:
-            os.environ["GATE_CONFIG"] = _CLAIMS[-1][1]
-        elif _CLAIM_BASE[0] is None:
+        prev = mine[2]
+        if prev is None:
             del os.environ["GATE_CONFIG"]
         else:
-            os.environ["GATE_CONFIG"] = _CLAIM_BASE[0]
+            os.environ["GATE_CONFIG"] = prev
 
 
 def secret_values() -> list[str]:
     """Key values this process holds, longest first: the env of every declared key name.
 
-    Fails closed: an unreadable or unparsable GATE_CONFIG, or config literals that cannot be
-    read, raise (so audit() writes nothing), and a failure is never cached."""
-    # with a live real Gate the variable cannot silently vanish: its config still redacts
-    path = os.environ.get("GATE_CONFIG") or (_CLAIMS[-1][1] if _CLAIMS else None)
-    names: list[str] = []
-    literals: list[str] = []
-    if path:
+    Redacts with the union of the current GATE_CONFIG, every live claim and every value a claim
+    replaced. Fails closed: any one of those configs that is unreadable or unparsable, or config
+    literals that cannot be read, raise (so audit() writes nothing); a failure is never cached."""
+    paths = [os.environ.get("GATE_CONFIG")]
+    for _, value, replaced in _CLAIMS:
+        paths += [value, replaced]
+    values: set[str] = set()
+    for path in dict.fromkeys(p for p in paths if p):
         stamp = (path, os.stat(path).st_mtime_ns)
         if stamp not in _CACHE:
             cfg = json.loads(Path(path).read_text(encoding="utf-8"))
             _CACHE[stamp] = (list(cfg.get("key_names") or []), _config_literals(cfg))
         names, literals = _CACHE[stamp]
-    values = {os.environ[n] for n in names if os.environ.get(n)} | set(literals)
+        values |= {os.environ[n] for n in names if os.environ.get(n)} | set(literals)
     return secret_variants(values)
 
 

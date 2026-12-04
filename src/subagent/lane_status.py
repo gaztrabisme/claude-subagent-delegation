@@ -653,25 +653,59 @@ _GEMINI_USAGE_KEYS = {
 }
 _gemini_usage_cache: tuple[float, dict[str, Any]] | None = None
 _gemini_usage_lock = threading.Lock()
+# The child allowlist (Settings.base_child_env in config.py): agy needs PATH to be
+# found and HOME to read its own login, and nothing else from the server's
+# environment. Names carrying a credential are dropped even if allowed.
+_GEMINI_ENV_NAMES = ("PATH", "HOME", "LANG", "TERM", "TMPDIR")
+_GEMINI_ENV_PREFIXES = ("LC_",)
+_GEMINI_SECRET_MARKERS = ("KEY", "TOKEN", "SECRET", "PASSWORD")
+
+
+def _gemini_child_env() -> dict[str, str]:
+    """The minimal environment for the agy probe: the child allowlist, no secrets."""
+    return {
+        name: value
+        for name, value in os.environ.items()
+        if value is not None
+        and (name in _GEMINI_ENV_NAMES or name.startswith(_GEMINI_ENV_PREFIXES))
+        and not any(marker in name.upper() for marker in _GEMINI_SECRET_MARKERS)
+    }
 
 
 def _run_agy_usage(argv: list[str], **kwargs: Any) -> str:
-    """stdout of one `agy` call. --sandbox stays on; the server's outer
-    Seatbelt profile is the boundary (see providers/antigravity.py)."""
+    """stdout of one `agy` call.
+
+    agy runs with its own `--sandbox` and with no outer profile: this probe is not
+    wrapped in the server's Seatbelt profile (providers/antigravity.py), so it
+    keeps the child environment allowlist instead of the server's whole
+    environment and starts its own session, which the timeout can then signal as a
+    whole group. `/usage` takes no model turn, so agy calls no tools here. None
+    of this is wired into anything automatic; see `gemini_usage`.
+    """
     timeout = float(kwargs.get("timeout", GEMINI_USAGE_TIMEOUT_SECONDS))
     out = subprocess.run(
         argv, capture_output=True, text=True, timeout=timeout,
-        stdin=subprocess.DEVNULL, check=False,
+        stdin=subprocess.DEVNULL, check=False, env=_gemini_child_env(),
+        start_new_session=True,
     )
     return out.stdout or ""
 
 
-def _gemini_fraction(value: Any) -> float | None:
-    """A real remaining fraction in [0, 1], or None for anything else."""
+def _gemini_float(value: Any) -> float | None:
+    """float(value) for a real number, or None when it is not one or has no
+    float form (a 400-digit JSON integer raises OverflowError on float())."""
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         return None
-    fraction = float(value)
-    if not 0.0 <= fraction <= 1.0:  # also rejects NaN and infinities
+    try:
+        return float(value)
+    except OverflowError:
+        return None
+
+
+def _gemini_fraction(value: Any) -> float | None:
+    """A real remaining fraction in [0, 1], or None for anything else."""
+    fraction = _gemini_float(value)
+    if fraction is None or not 0.0 <= fraction <= 1.0:  # also rejects NaN and infinities
         return None
     return fraction
 
@@ -719,12 +753,13 @@ def parse_gemini_usage(obj: Any) -> dict[str, Any] | None:
 
 
 def _gemini_below(usage: Mapping[str, Any], window: str) -> bool:
-    """True when the bucket's remaining fraction is strictly under its limit."""
+    """True when the bucket's remaining fraction is strictly under its limit.
+
+    An unreadable bucket - a non-number, NaN, a huge integer - is never below.
+    """
     remaining_key, _ = _GEMINI_USAGE_KEYS[window]
-    remaining = usage.get(remaining_key)
-    if isinstance(remaining, bool) or not isinstance(remaining, (int, float)):
-        return False  # an unreadable bucket never closes the lane
-    return float(remaining) < GEMINI_STOP_THRESHOLDS[window]
+    remaining = _gemini_float(usage.get(remaining_key))
+    return remaining is not None and remaining < GEMINI_STOP_THRESHOLDS[window]
 
 
 def _gemini_later_reset(usage: Mapping[str, Any]) -> Any:
@@ -771,7 +806,8 @@ def gemini_usage(
     `runner(argv, **kwargs)` stands in for the agy child (tests); without one
     the real command runs under a timeout. A good reading is cached for
     GEMINI_USAGE_CACHE_SECONDS; None is never cached, so the next call asks
-    agy again.
+    agy again. Nothing calls this reader automatically: it is not wired into
+    `snapshot`, doctor or `probe_stale_lanes`.
     """
     global _gemini_usage_cache
     tick = clock if clock is not None else time.monotonic
@@ -785,10 +821,14 @@ def gemini_usage(
     except Exception:  # noqa: BLE001 - a failed read is simply no reading
         return None
     try:
+        # RecursionError: output nested deep enough to exhaust the parser.
         payload = json.loads(text)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, RecursionError):
         return None
-    usage = parse_gemini_usage(payload)
+    try:
+        usage = parse_gemini_usage(payload)
+    except Exception:  # noqa: BLE001 - a defect in the report is no reading
+        return None
     if usage is None:
         return None
     with _gemini_usage_lock:

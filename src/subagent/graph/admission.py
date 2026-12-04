@@ -335,9 +335,16 @@ class Admission:
                 report.interrupted.append(f"{rid}#a{att}")
         # Temporal is asked outside any write transaction.
         now = self.clock()
+        # Negative age only means "just opened" when the stamp and `now` share a time
+        # base. If the ledger's clock disagrees (an injected clock, or a restored
+        # database with future stamps), keep the previous cut-off rather than sparing
+        # every such root until its clock catches up.
+        same_clock = abs(now - self.ledger.clock()) < START_GRACE_S
         roots = [r[0] for r in self.store.read().execute(
             "SELECT run_path, created_at FROM accounts WHERE depth=0 AND state='open' "
-            "ORDER BY rowid") if not 0 <= now - r[1] < START_GRACE_S]  # fresh: maybe unstarted
+            "ORDER BY rowid")
+            if (age := now - r[1]) >= START_GRACE_S  # old enough to judge
+            or (not same_clock and age < 0)]
         dead: list[str] = []
         for root in roots:
             verdict = root_live(root)

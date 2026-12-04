@@ -2249,10 +2249,14 @@ def _classify(
     paths or to the state dir outside the allowlist are denied here.
     """
     name = (tool_name or "").strip()
-    # Resolve the workspace to an absolute path once. A relative workspace would
-    # otherwise be prepended twice: once when a target is resolved against it and
-    # again inside classify_path_write.
-    workspace = Path(os.path.abspath(os.path.expanduser(str(workspace))))
+    # Resolve the workspace fully once. A relative spelling is made absolute
+    # against cwd first; realpath then resolves symlinks *before* applying any
+    # `..` component, so `<link>/..` is the directory the OS means, not the
+    # lexical collapse. The real path decides every rule.
+    spelling = Path(os.path.expanduser(str(workspace)))
+    if not spelling.is_absolute():
+        spelling = Path.cwd() / spelling
+    workspace = Path(os.path.realpath(str(spelling)))
     protected, state_allow, state_root = _guard_rules(context, workspace)
     if name.startswith("mcp__") or name in NESTED_TOOLS:
         return Verdict(
@@ -2453,6 +2457,14 @@ def _multiedit_paths(payload: object) -> tuple[list[str], bool]:
                     nested, bad = _path_field(value)
                     found.extend(nested)
                     malformed = malformed or bad
+                elif key in ("old_string", "new_string"):
+                    if not isinstance(value, str):
+                        found.extend(_collect_paths(value))
+                        malformed = True
+                elif key == "replace_all":
+                    if not isinstance(value, bool):
+                        found.extend(_collect_paths(value))
+                        malformed = True
                 elif key in _MULTI_EDIT_KEYS:
                     continue
                 else:

@@ -13,7 +13,7 @@ def record(env) -> list[str]:
 
 
 def make_default_root(env) -> None:
-    default_root = env.home / ".subagent-mcp" / "sessions"
+    default_root = env.home / ".subagent" / "sessions"
     default_root.mkdir(parents=True)
     make_install(default_root, COMMIT)
     (default_root / "served.json").write_text(json.dumps(pin_for(default_root, COMMIT)))
@@ -114,7 +114,7 @@ def test_session_root_empty_means_default(env):
 
 
 def test_session_root_override_beats_default(env):
-    default_root = env.home / ".subagent-mcp" / "sessions"
+    default_root = env.home / ".subagent" / "sessions"
     default_root.mkdir(parents=True)
     (default_root / "served.json").write_text("not json")
     r = env.run()

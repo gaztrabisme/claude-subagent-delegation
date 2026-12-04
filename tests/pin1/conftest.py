@@ -36,7 +36,7 @@ def make_install(root: Path, commit: str, *, entry: bool = True) -> Path:
     bindir = inst / "venv" / "bin"
     bindir.mkdir(parents=True, exist_ok=True)
     py = bindir / "python"
-    py.write_text("#!/bin/sh\nexit 0\n")
+    py.write_text('#!/bin/sh\n[ "$1" = "-I" ] || exit 97\nshift\nexec "$@"\n')
     py.chmod(0o755)
     if entry:
         ep = bindir / "subagent-mcp"

@@ -106,8 +106,8 @@ def test_orchestrator_secrets_and_recorded_digest_come_from_the_same_bytes(tmp_p
     _mod, gate = make_gate(tmp_path, monkeypatch, "real", Shim(), "s1")
     monkeypatch.undo()  # the wrappers off before the file is read back
     assert watcher.reads >= 1, "the config file was never read (the check would be vacuous)"
-    cfg = json.loads(Path(os.environ["GATE_CONFIG"]).read_text()) if os.environ.get("GATE_CONFIG") \
-        else json.loads((gate.run_dir / "config.json").read_text())
+    # this Gate's own config.json, not the process environment (another live Gate may own GATE_CONFIG)
+    cfg = json.loads((gate.run_dir / "config.json").read_text())
     digest = _digest_for(cfg, cfg_file)
     first = hashlib.sha256(cfg_file.read_text().replace(LIT_B, LIT_A).replace("litb", "lita").encode()).hexdigest()
     second = hashlib.sha256(later.encode()).hexdigest()

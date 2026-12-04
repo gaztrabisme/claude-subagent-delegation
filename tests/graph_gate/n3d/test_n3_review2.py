@@ -25,6 +25,12 @@ def _module(name, tag):
     return load_script(SCRIPTS / f"{name}.py", f"{name}_n3d_{tag}")
 
 
+def _digests(paths):
+    """config_sha256 for a hand-made cfg, by the helper the orchestrator uses (a missing file is "absent")."""
+    common = sys.modules.get("gate_common") or load_script(SCRIPTS / "gate_common.py", "gate_common_n3d")
+    return {str(p): common.digest_of(common.snapshot_file(p)) for p in paths}
+
+
 # 1. XDG_CONFIG_HOME is a variable the gate sets itself: refuse it as a key name ---------------------
 def test_gate_refuses_key_named_xdg_config_home(tmp_path, monkeypatch):
     setup_env(tmp_path, monkeypatch, {"XDG_CONFIG_HOME": str(tmp_path / "xdg")})
@@ -115,7 +121,7 @@ def test_worker_ignores_repo_project_config(tmp_path, monkeypatch):
     mod = _module("gate_dispatch", "cfg")
     monkeypatch.setattr(mod, "REPO", repo, raising=False)
     mod.RealDispatcher({"run_dir": str(tmp_path / "run"), "config_paths": paths,
-                        "trace_path": str(trace)})
+                        "config_sha256": _digests(paths), "trace_path": str(trace)})
     assert set(box[0].providers) == {"omlx"}, "the worker's provider set is not the user config's"
     p0 = box[0].providers["omlx"]
     assert getattr(p0, "api_key_default", None) != LIT, "a literal key from the repo file is used"
@@ -138,7 +144,8 @@ def test_real_trace_path_same_in_orchestrator_and_worker(tmp_path, monkeypatch):
     monkeypatch.chdir(other)  # the orchestrator may be started from anywhere
     _n, _l, paths, orch_path = _resolve_orchestrator("trace", repo, monkeypatch)
     orch_path = Path(orch_path)
-    cfg = {"run_dir": str(tmp_path / "run"), "config_paths": paths, "trace_path": str(orch_path)}
+    cfg = {"run_dir": str(tmp_path / "run"), "config_paths": paths, "config_sha256": _digests(paths),
+           "trace_path": str(orch_path)}
     worker_paths = []
     for cwd in (repo, third):  # the worker is spawned with cwd=REPO; any cwd must give the same
         monkeypatch.chdir(cwd)

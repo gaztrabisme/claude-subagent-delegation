@@ -350,8 +350,10 @@ def test_orchestrator_process_has_gate_config_so_its_audit_redacts(tmp_path, mon
     monkeypatch.delenv("GATE_CONFIG", raising=False)
     mod, gate = make_gate(tmp_path, monkeypatch, "real", Shim(), "d3")
     (gate.run_dir / "config.json").write_text(json.dumps(gate.cfg))
-    assert os.environ.get("GATE_CONFIG") == str(gate.run_dir / "config.json"), \
-        "the orchestrator's own process has no GATE_CONFIG, so its audit() cannot redact"
+    # TCR-N3f-3: a Gate no longer writes the parent's GATE_CONFIG; its children get it through Gate.env, and the
+    # orchestrator's own audit() redacts through the registry (asserted below, unchanged).
+    assert "GATE_CONFIG" not in os.environ, "the Gate changed the parent's GATE_CONFIG"
+    assert gate.env["GATE_CONFIG"] == str(gate.run_dir / "config.json"), "the children lost their GATE_CONFIG"
     monkeypatch.setenv("N3P_KEY", VAL)
     mod.audit("note", detail=f"provider said {VAL}")
     assert VAL.encode() not in gate.audit_log.read_bytes()

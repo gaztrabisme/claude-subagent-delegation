@@ -16,6 +16,7 @@ import contextlib
 import json
 import os
 import re
+import secrets
 import shutil
 import signal
 import socket
@@ -32,13 +33,17 @@ REPO = HERE.parents[1]
 sys.path.insert(0, str(HERE))
 
 from gate_common import (  # noqa: E402
+    MIN_SECRET,
     PAUSED_WORKFLOW,
     REAL_BAR,
     ROOTS,
     audit,
     build_plan,
+    digest_of,
     real_barred,
+    register_secrets,
     secret_variants,
+    snapshot_file,
 )
 
 DYNAMIC_CONFIG = (
@@ -67,6 +72,8 @@ def free_port() -> int:
         return int(s.getsockname()[1])
 
 
+_CONFIG_DIGESTS: dict[str, str] = {}  # sha256 (or 'absent') of each file resolve_config parsed
+_SHORT_LITERALS: list[str] = []  # provider names whose literal api_key is too short to redact
 _LANE_KEYS: list[str] = []  # api_key_env names of the lane_caps providers (last resolve_config)
 
 
@@ -95,10 +102,15 @@ def resolve_config() -> tuple[list[str], list[str], list[str], Path]:
     from gate_dispatch import _abs_trace
 
     paths = [Path(os.path.abspath(p)) for p in config.config_paths(None)]
+    # each file is read once: the digest recorded below and the settings parsed here are of
+    # the same bytes (a link raises OSError and refuses the run)
+    snapshots = [(p, snapshot_file(p)) for p in paths]
+    global _CONFIG_DIGESTS
+    _CONFIG_DIGESTS = {str(p): digest_of(data) for p, data in snapshots}
     here = os.getcwd()
     os.chdir(REPO)  # relative values in the files resolve against REPO, as in the worker
     try:
-        settings = config.load_paths(paths)
+        settings = config.load_blobs(snapshots)
         trace = _abs_trace(settings)
     finally:
         os.chdir(here)
@@ -107,6 +119,10 @@ def resolve_config() -> tuple[list[str], list[str], list[str], Path]:
     lanes = [settings.providers[lane] for lane in GATE_LANES if lane in settings.providers]
     # Only the lane providers' keys go to the worker; a config with none forwards none.
     _LANE_KEYS = sorted({n for c in lanes for n in c.api_key_envs})
+    global _SHORT_LITERALS
+    _SHORT_LITERALS = sorted(name for name, c in settings.providers.items()
+                             if getattr(c, "api_key_default", None)
+                             and len(c.api_key_default.strip()) < MIN_SECRET)
     literals = sorted({cfg.api_key_default for cfg in settings.providers.values()
                        if getattr(cfg, "api_key_default", None)}, key=len, reverse=True)
     return names, literals, [str(p) for p in paths], trace
@@ -212,7 +228,8 @@ class Gate:
         self.args = args
         stamp = time.strftime("%Y%m%d-%H%M%S")
         self.run_dir = (Path(args.run_root) / f"gate-{args.dispatch}-{stamp}").resolve()
-        self.run_dir.mkdir(parents=True)
+        self.run_dir.mkdir(parents=True, mode=0o700)
+        os.chmod(self.run_dir, 0o700)
         self.audit_log = self.run_dir / "audit.jsonl"
         self.port = args.port or free_port()
         self.temporal = os.environ.get("TEMPORAL_BIN") or shutil.which("temporal") or "temporal"
@@ -234,6 +251,8 @@ class Gate:
         real_trace: Path | None = None
         self.trace: Path | None = None
         self._pumps: list[threading.Thread] = []
+        self.unscannable: list[str] = []  # run-dir files that are links, special or unreadable
+        self.scan_errors: list[str] = []  # directories the scan could not read
         self.scrubbed: list[str] = []  # run-dir files in which a key value had to be removed
         if args.dispatch == "real":
             declared, literals, cfg_paths, real_trace = resolve_config()
@@ -247,6 +266,9 @@ class Gate:
                                  f"sets itself or runtime variables: {', '.join(clash)}")
             keys = [n for n in lane_declared if os.environ.get(n)]
             self.secrets = secret_variants({os.environ[n] for n in keys} | set(literals))
+            if _SHORT_LITERALS:  # provider names only, never the value
+                print("literal api_key too short to redact, provider(s): "
+                      f"{', '.join(_SHORT_LITERALS)}", flush=True)
             names = list(keys)
             xdg = os.environ.get("XDG_CONFIG_HOME", "").strip()
             if xdg and (Path(xdg).expanduser() / "subagent" / "config.toml").is_file():
@@ -273,14 +295,19 @@ class Gate:
             given = getattr(args, "trace", None)
             self.trace = Path(os.path.abspath(given)) if given else real_trace
             self.cfg["config_paths"] = cfg_paths
+            self.cfg["config_sha256"] = {p: _CONFIG_DIGESTS[p] for p in cfg_paths}
+            self.cfg["short_literal_providers"] = list(_SHORT_LITERALS)
             self.cfg["trace_path"] = str(self.trace)
         if args.dispatch == "real":  # the orchestrator's own audit() must redact too
-            os.environ["GATE_CONFIG"] = self.env["GATE_CONFIG"]
             Path(self.env["GATE_CONFIG"]).write_text(json.dumps(self.cfg), encoding="utf-8")
+            # children get GATE_CONFIG through self.env only
+            register_secrets(self.secrets, declared, self.env["GATE_CONFIG"])
 
     # -- processes -------------------------------------------------------
     def log(self, name: str) -> Any:
-        return open(self.run_dir / name, "ab")  # noqa: SIM115 - held by the child
+        fd = os.open(self.run_dir / name,
+                     os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+        return os.fdopen(fd, "ab")  # held by the child; a symlinked log raises OSError
 
     def start_server(self, restart: bool) -> None:
         started = time.monotonic()
@@ -334,68 +361,98 @@ class Gate:
     def scrub_file(self, path: Path) -> bool:
         """Second line of defence: replace any key value left in a finished run-dir file.
 
-        The file is pinned without following symlinks (O_NOFOLLOW on the file, a directory
-        descriptor per parent component); a linked or outside file is only scanned, never
-        modified. Returns True when such a file still holds a key value (a leak the gate
-        cannot repair, reported)."""
+        No link is followed anywhere: every parent under the run dir is a directory descriptor
+        opened O_NOFOLLOW, the file is checked with lstat and opened O_NOFOLLOW, and a link, a
+        special file or anything unreadable is never read: it is reported (True) and listed in
+        self.unscannable. A file outside the run dir is only scanned, never modified. Returns
+        True when a key value (or an unscannable file) is left that the gate cannot repair."""
         if not self.secrets:
             return False
+        if not self._under_run_dir(path):
+            return self._scan_outside(path)
+        rel = Path(os.path.abspath(path)).relative_to(self.run_dir)
         try:
-            if not path.is_file():
-                return False
-            if not self._under_run_dir(path) or path.is_symlink():
-                return self.redact(path.read_bytes()) != path.read_bytes()
-            rel = Path(os.path.abspath(path)).relative_to(self.run_dir)
             dir_fd = os.open(self.run_dir, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
-        except (OSError, ValueError):
-            return True  # cannot pin it: unrepairable, so reported rather than assumed clean
+        except OSError:
+            return self._unscannable(path)
         try:
-            for part in rel.parts[:-1]:  # every parent is a real directory, no link followed
+            for part in rel.parts[:-1]:
                 try:
-                    nxt = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW,
-                                  dir_fd=dir_fd)
-                except OSError:  # a symlinked or vanished parent: scan only
-                    try:
-                        data = path.read_bytes()
-                    except OSError:
-                        return True
-                    return self.redact(data) != data
+                    st = os.lstat(part, dir_fd=dir_fd)
+                except FileNotFoundError:
+                    return False
+                if not stat.S_ISDIR(st.st_mode):  # a symlinked or special parent
+                    return self._unscannable(path)
+                nxt = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=dir_fd)
                 os.close(dir_fd)
                 dir_fd = nxt
             name = rel.name
             try:
-                fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=dir_fd)
-            except OSError:
-                return True
+                st = os.lstat(name, dir_fd=dir_fd)
+            except FileNotFoundError:
+                return False
+            if not stat.S_ISREG(st.st_mode):
+                return self._unscannable(path)
+            fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=dir_fd)
             with os.fdopen(fd, "rb") as handle:
                 if not stat.S_ISREG(os.fstat(handle.fileno()).st_mode):
-                    return True
+                    return self._unscannable(path)
                 data = handle.read()
             clean = self.redact(data)
             if clean == data:
                 return False
             self.scrubbed.append(name)
-            tmp = name + ".scrub"
+            for _ in range(8):  # an unpredictable temp name, created exclusively: it can never
+                tmp = f".{name}.{secrets.token_hex(8)}.tmp"  # replace an existing file
+                try:
+                    out_fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+                                     0o600, dir_fd=dir_fd)
+                    break
+                except FileExistsError:
+                    continue
+            else:
+                return self._unscannable(path)
             try:
-                if not stat.S_ISREG(os.lstat(tmp, dir_fd=dir_fd).st_mode):
-                    raise OSError(f"refusing non-regular scrub temp {tmp}")
-                os.unlink(tmp, dir_fd=dir_fd)
-            except FileNotFoundError:
-                pass
-            out_fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600,
-                             dir_fd=dir_fd)
-            with os.fdopen(out_fd, "wb") as out:
-                out.write(clean)
-            os.replace(tmp, name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+                with os.fdopen(out_fd, "wb") as out:
+                    out.write(clean)
+                os.replace(tmp, name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+            except OSError:
+                with contextlib.suppress(OSError):
+                    os.unlink(tmp, dir_fd=dir_fd)
+                return self._unscannable(path)
             return False
+        except OSError:
+            return self._unscannable(path)
         finally:
             os.close(dir_fd)
+
+    def _unscannable(self, path: Path) -> bool:
+        self.unscannable.append(Path(os.path.abspath(path)).name)
+        return True
+
+    def _scan_outside(self, path: Path) -> bool:
+        """Read-only scan of a file outside the run dir (an external trace): no link followed."""
+        try:
+            st = os.lstat(path)
+        except FileNotFoundError:
+            return False
+        except OSError:
+            return self._unscannable(path)
+        if not stat.S_ISREG(st.st_mode):
+            return self._unscannable(path)
+        try:
+            fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+            with os.fdopen(fd, "rb") as handle:
+                data = handle.read()
+        except OSError:
+            return self._unscannable(path)
+        return self.redact(data) != data
 
     def _pump(self, src: Any, name: str) -> None:
         """Copy the worker's output to its log with every passed key value replaced."""
         signal.pthread_sigmask(signal.SIG_BLOCK, _SIGS)  # signals belong to the main thread
         try:
-            with src, open(self.run_dir / name, "ab") as out:
+            with src, self.log(name) as out:
                 for line in iter(src.readline, b""):
                     out.write(self.redact(line))
                     out.flush()
@@ -525,35 +582,82 @@ class Gate:
             thread.join(5)
         audit("shutdown", clean=not orphans, orphan_pids=orphans)
 
+    def _read_log(self, name: str) -> bytes | None:
+        """A top-level run-dir log, read once with no link followed; None for a missing,
+        linked or special file (the leak scan reports a link)."""
+        path = self.run_dir / name
+        try:
+            if not stat.S_ISREG(os.lstat(path).st_mode):
+                return None
+            fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+            with os.fdopen(fd, "rb") as handle:
+                return handle.read()
+        except OSError:
+            return None
+
     def ingest_errors(self) -> None:
         for name, pattern in (("server.log", SERVER_PATTERN), ("worker.log", PYTHON_PATTERN),
                               ("client-root-1.log", PYTHON_PATTERN),
                               ("client-root-2.log", PYTHON_PATTERN),
                               ("client-root-1-restarted.log", PYTHON_PATTERN),
                               ("signal.log", PYTHON_PATTERN)):
-            path = self.run_dir / name
-            if not path.exists():
+            data = self._read_log(name)
+            if data is None:
                 continue
-            text = self.redact(path.read_bytes()).decode("utf-8", errors="replace")
+            text = self.redact(data).decode("utf-8", errors="replace")
             for number, line in enumerate(text.splitlines(), 1):
                 if pattern.search(line):
                     audit("runtime_error", source=name, line=number, detail=line[:300])
 
+    def _scan_targets(self, trace: Path) -> list[Path]:
+        """Every entry under the run dir (no link followed, links and special files included so
+        they are reported) except the two databases and their sidecars at the run-dir root, plus
+        the audit log and the trace wherever they are. A directory that cannot be read is
+        recorded in self.scan_errors."""
+        found: list[Path] = [self.audit_log, trace]
+        databases = {f"{base}{suffix}" for base in ("ledger.sqlite3", "temporal.db")
+                     for suffix in ("", "-wal", "-shm", "-journal")}
+
+        def walk(directory: Path) -> None:
+            try:
+                with os.scandir(directory) as entries:
+                    listing = sorted(entries, key=lambda e: e.name)
+            except OSError:
+                self.scan_errors.append(str(directory.relative_to(self.run_dir)) or ".")
+                return
+            for entry in listing:
+                path = Path(entry.path)
+                if entry.is_dir(follow_symlinks=False):
+                    walk(path)
+                elif directory == self.run_dir and entry.name in databases:
+                    continue
+                elif path not in found:
+                    found.append(path)
+
+        walk(self.run_dir)
+        return found
+
     def report(self, trace: Path) -> int:
         self.ingest_errors()
-        leaked = [p for p in (self.audit_log, trace, self.run_dir / "worker.log")
-                  if self.scrub_file(p)]
+        leaked = [p for p in self._scan_targets(trace) if self.scrub_file(p)]
         print(f"audit log: {self.audit_log}\ntrace: {trace}", flush=True)
         for path in leaked:
-            print(f"FAIL: a passed key value is present in {path.name} (outside the run dir; "
-                  "not modified)", flush=True)
+            if path.name in self.unscannable:
+                print(f"FAIL: {path.name} is a link, a special file or unreadable; "
+                      "not scanned", flush=True)
+            else:
+                print(f"FAIL: a passed key value is present in {path.name} (outside the run "
+                      "dir; not modified)", flush=True)
+        for name in self.scan_errors:
+            print(f"FAIL: directory {name} could not be scanned", flush=True)
         for name in self.scrubbed:
             print(f"FAIL: a passed key value was found and removed from {name} "
                   "(inside the run dir)", flush=True)
         proc = subprocess.run([sys.executable, str(HERE / "audit_gate.py"), "report",
                                "--log", str(self.audit_log), "--trace", str(trace)],
                               check=False, timeout=AUDIT_TIMEOUT, env=self.env)
-        return proc.returncode or (1 if leaked or self.scrubbed else 0)
+        failed = leaked or self.scrubbed or self.scan_errors
+        return proc.returncode or (1 if failed else 0)
 
 
 def main() -> int:

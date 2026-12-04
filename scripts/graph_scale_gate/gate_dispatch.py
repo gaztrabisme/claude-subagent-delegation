@@ -19,7 +19,7 @@ import uuid
 from pathlib import Path
 from typing import Any
 
-from gate_common import REAL_BAR, redact_obj
+from gate_common import REAL_BAR, redact_obj, verified_config_snapshots
 
 REPO = Path(__file__).resolve().parents[2]  # the worker runs with cwd=REPO
 
@@ -32,7 +32,7 @@ FAKE_FAIL_FIRST = frozenset({"root-2-r007", "root-1-r015"})  # attempt 1 fails, 
 
 
 def _append_line(path: Path, record: dict[str, Any]) -> None:
-    fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o644)
+    fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW, 0o644)
     try:
         os.write(fd, (json.dumps(redact_obj(record), separators=(",", ":")) + "\n").encode("utf-8"))
     finally:
@@ -64,10 +64,10 @@ class RealDispatcher:
         from subagent.guard.supervisor import Supervisor
         from subagent.runs import Registry
 
-        # exactly the files and the trace the orchestrator resolved; no discovery here
+        # every file is read once, verified against its recorded digest, and parsed from those
+        # exact bytes (no discovery, no second read)
         self.settings = dataclasses.replace(
-            config.load_paths([Path(p) for p in cfg.get("config_paths") or []]),
-            trace=cfg.get("trace_path"))
+            config.load_blobs(verified_config_snapshots(cfg)), trace=cfg.get("trace_path"))
         self.registry = Registry(self.settings)
         self.supervisor = Supervisor(self.settings, self.registry, trace=self.registry.trace)
         self.run_dir = Path(cfg["run_dir"])

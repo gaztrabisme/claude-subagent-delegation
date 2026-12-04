@@ -113,6 +113,7 @@ def test_a_waiver_covers_one_line_not_the_function():
     # config.load_paths holds two waived lines; a third flagged line in the same function is not waived
     hits = [h for h in scan_all() if (h.file, h.qualname) == ("src/subagent/config.py", "load_paths")]
     other = Hit("src/subagent/config.py", "load_paths", "int-call", 1, "usd = int(cost_value)", "int(cost_value)")
+    assert len(hits) == 2  # summary_tokens and chars_per_token; an empty list must not pass
     assert all(_waived(h) for h in hits)
     assert not _waived(other)
 

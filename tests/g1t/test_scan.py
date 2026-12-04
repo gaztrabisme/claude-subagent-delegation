@@ -176,6 +176,33 @@ def test_every_allowlist_entry_still_matches_something():
     assert not stale, f"stale allowlist entries: {stale}"
 
 
+# The exact hit texts the whole-function waiver of config.load_paths covers (the 12 lines the waiver covered in
+# config.load at 08a1a42). load_paths also holds the path-merge loop inlined from read_config: a new float()
+# there, or anywhere else in the function, is not in this set and fails.
+LOAD_PATHS_WAIVED = frozenset({
+    "defaults['idle_timeout']", "defaults['run_timeout']",
+    "_num(guard, 'supervisor_timeout', 120.0)", "_num(core, 'verify_timeout', 300.0)",
+    "_num(core, 'chars_per_token', 3.5)", "_num(core, 'rate_limit_backoff', 5.0)",
+    "_num(core, 'stream_cut_backoff', 5.0, positive=false)", "_num(core, 'throttle_backoff', 60.0)",
+    "_num(telemetry, 'sample_seconds', 10.0)", "_num(core, 'balance_close_hours', 6.0)",
+    "_num(core, 'throttle_close_minutes', 15.0)", "_num(core, 'lane_status_ttl_seconds', 1800.0, positive=false)",
+})
+
+
+def _waived_texts(hits: list[Hit], qualname: str = "load_paths") -> set[str]:
+    scoped = [h for h in hits if (h.file, h.qualname) == ("src/subagent/config.py", qualname)]
+    return {h.text for h in scoped} - {h.text for h in _unwaived(scoped)}
+
+
+def test_load_paths_waiver_covers_exactly_the_twelve_lines():
+    assert _waived_texts(_scan()) == LOAD_PATHS_WAIVED
+
+
+def test_an_extra_float_call_in_load_paths_breaks_the_exact_set():
+    extra = Hit("src/subagent/config.py", "load_paths", "float-call", 1, "x")
+    assert _waived_texts([*(h for h in _scan()), extra]) != LOAD_PATHS_WAIVED
+
+
 def test_allowlist_never_names_an_amount_read():
     # every entry carries a reason and names none of the amount-reading functions
     for (rel, qual), reason in ALLOWLIST.items():

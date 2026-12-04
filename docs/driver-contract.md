@@ -56,10 +56,12 @@ that `boot` returns and later turns pass back in.
   (`runs.py:Agent._execute`, finish reason `auth`). `claude` and `dsh` set it
   `True`; `codex`, `grok` and `antigravity` set it `False` because their CLIs
   own their login.
-- **`prompt_on_stdin: bool`** — declares how the CLI takes the prompt. `True`
-  for `codex` and `dsh`: the prompt is written to the child's stdin
-  (`providers/codex.py:CodexProcess.events`). `False` for `claude`, `grok` and
-  `antigravity`: it is an argv flag.
+- **`prompt_on_stdin: bool`** — a declaration, not a switch. `True` for `codex`
+  and `dsh`, `False` for the other three. Nothing under `src/` reads it: it
+  appears only in the protocol and as a class attribute. What decides the real
+  behaviour is the driver's own code — `argv`, and `Process._start(stdin=True)`
+  in `events()` (`providers/codex.py:CodexProcess.events`). Set the flag alone
+  and nothing changes.
 
 ### Methods
 
@@ -70,58 +72,106 @@ that `boot` returns and later turns pass back in.
   `"hook"` / `"sandbox"` (grok, chosen by `extra["hooks"]`,
   `providers/grok.py:GrokProvider.guard`), `"sandbox"` / `"none"`
   (antigravity, by platform, `providers/antigravity.py:AntigravityProvider.guard`).
-- **`boot(settings, agent_id, cfg) -> (str | None, Session)`** — called once
-  per agent before its first run (`runs.py:Agent._boot_driver`). Returns the
+- **`boot(settings, agent_id, cfg) -> (str | None, Session)`** — returns the
   reason this build cannot run the provider, or `None`, plus the `Session`.
+  `runs.py:Agent._boot_driver` caches the answer by provider name, so it runs
+  once per agent per provider, and `Agent._route` calls it again on every
+  fallback hop. A `NotImplementedError` raised inside becomes that reason.
   Per-agent setup belongs here: claude writes the settings file that installs
   the guard hook and probes `<binary> --version`
   (`providers/claude.py:ClaudeProvider.boot`); codex writes the per-agent
   `CODEX_HOME` (`providers/codex.py:CodexProvider.boot`); grok only checks the
-  binary is on PATH (`providers/grok.py:GrokProvider.boot`).
+  binary is on PATH (`providers/grok.py:GrokProvider.boot`). Every driver other
+  than `claude` must do that last check itself, in `boot`:
+  `ProviderConfig.unavailable` returns `None` for a non-claude driver without
+  looking at the binary (`providers/base.py:ProviderConfig.unavailable`).
 - **`argv(cfg, settings, agent_id, prompt, cwd, session, model) -> list[str]`** —
   the command line for one turn. Called from the driver's own `spawn`. Resume
   rides on `session.session_id`: `--resume` (claude), `resume` (codex), `-r`
   (grok), `--conversation` (antigravity).
 - **`env(settings, agent_id, cfg, session) -> dict[str, str]`** — the child's
-  environment. It must start from the allowlist
+  environment. The protocol names those four arguments; the shipped drivers
+  also take `model: str | None = None`, and their `spawn` passes it
+  (`providers/grok.py:GrokProvider.env`, `providers/claude.py`,
+  `providers/codex.py`, `providers/antigravity.py`). dsh takes four. Add the
+  fifth only if your CLI needs it. Start from the allowlist
   `config.py:Settings.base_child_env` and add only this provider's own key
-  (`providers/grok.py:GrokProvider.env` adds `XAI_API_KEY` from
-  `cfg.api_key()`). See section 4.
+  (`providers/grok.py:GrokProvider.env` adds `XAI_API_KEY`). See section 4.
 - **`translator(session) -> Translator | None`** — the event translator, or
   `None` when the CLI already speaks stream-json (claude, grok). A
   `Translator` (`providers/base.py:Translator`) has one method,
   `feed(event) -> list[dict]`: one native event in, zero or more claude
-  stream-json events out. The driver's `Process` calls it while reading the
-  child's stdout; `harness.py:_translator` also calls it to check conformance
-  fixtures. See section 3.
+  stream-json events out. The `Process` feeds it while reading the child's
+  stdout, but usually not through this hook: dsh passes the translator in from
+  `spawn`, while `CodexProcess.events` builds a `Translator()` directly and
+  `AntigravityProcess` builds its own from the session. Neither codex nor
+  antigravity calls the provider's `translator()`. `harness.py` is the only
+  caller of the hook: `_translator` builds it, and `_verify_fixtures` feeds it.
+  See section 3.
 - **`spawn(cfg, settings, agent_id, prompt, cwd, session, model) -> Process`** —
   called per turn by `runs.py:Agent._spawn`. Returns a `Process` subclass
   (`providers/base.py:Process`) whose `events()` lazily starts the child
   (`Process._start`) and yields event dicts. The base class supplies the shared
-  parts: stderr draining, process-tree tracking, `kill()`.
+  parts: stderr draining, process-tree tracking, `kill()`. Do not start the
+  child in the constructor, and do not freeze its fields: `_spawn` edits the
+  returned process before anything reads it, updating `process.env` in place
+  (the egress variables, `TMPDIR`, `CLAUDE_CODE_TMPDIR`) and replacing
+  `process.argv` with the wrapped command line. Both must stay a mutable
+  `dict` and a mutable `list`. `_spawn` type-checks each and skips the edit
+  silently, so a `Process` that freezes them runs unwrapped.
 - **`refusal(cfg, events) -> Refusal | None`** — called after a turn that did
   no work (`runs.py:Agent._route`). A `Refusal` (`router.py:Refusal`) is a
   code, a message and an optional reset time; the router then hops the run to
-  another provider. claude, grok and dsh delegate to
-  `router.classify_refusal`; codex reads the stamp its own translator put on
-  the result event (`providers/codex.py:CodexProvider.refusal`).
+  another provider. claude and grok delegate straight to
+  `router.classify_refusal`. dsh returns its own `Refusal("dsh_auth")` on an
+  auth error, then calls `router.classify_refusal`, then looks for
+  `ACCOUNT_QUOTA_EXCEEDED` (`providers/dsh.py:DshProvider.refusal`). codex reads
+  the stamp its own translator put on the result event
+  (`providers/codex.py:CodexProvider.refusal`), and antigravity does its own
+  text matching, with an early `return None` for `FINISH_SANDBOX_BYPASS`
+  (`providers/antigravity.py:AntigravityProvider.refusal`).
 
 ### Optional declarations
 
 - **`known_event_types: frozenset[str]`** — the native event types the driver
-  accepts. `harness.py:_verify_fixtures` fails a fixture event outside the set.
+  accepts. `harness.py:_verify_fixtures` fails a fixture event outside the set,
+  and reports "`<driver>` declares no known_event_types" and skips the fixture
+  when the set is missing. So it is optional only for a driver that is never
+  harness-verified: claude, codex, grok and antigravity declare it, and dsh
+  neither declares it nor has a fixture directory, so the verify step of
+  section 6 fails for it.
 - **`binary(cfg)`** — `cfg.binary` or the driver's default (all five drivers).
 - **`secret_files(cfg)`** — owner credential files the guard must protect
   (`providers/codex.py:CodexProvider.secret_files`; read by
   `guard/classify.py`).
 - Module-level **`sandbox_write_roots`** and **`sandbox_write_deny`** — the
-  write roots and deny list of the server-built Seatbelt profile, for the
-  drivers the server wraps (claude, antigravity); `runs.py:Agent._spawn`
-  calls them.
-- **`HookProvider`** and **`ProviderCapabilities`** (`providers/base.py`) —
-  opt-in extensions for service-backed drivers (native outcome, cancel, poll,
-  transcript, run context). A driver that declares nothing keeps every
-  default (`providers/base.py:capabilities`).
+  write roots and deny list of the server-built Seatbelt profile.
+  `runs.py:Agent._spawn` imports your module and calls both for the drivers in
+  `runs.py:_SERVER_WRAPPED_DRIVERS` (claude, antigravity).
+- **`HookProvider`** (`providers/base.py`) — the opt-in extension for a
+  service-backed driver. A driver that declares nothing keeps every default
+  (`providers/base.py:capabilities`).
+- **`ProviderCapabilities`** (`providers/base.py`) — eight booleans, all
+  `False` by default: `run_context`, `native_outcome`, `native_verification`,
+  `native_usage`, `cancel`, `poll`, `transcript`, `unbracketed_tools`. Set only
+  what the driver really does. `unbracketed_tools` is the one that changes run
+  behaviour: codex reports a command only when it completes, so the working-run
+  idle watchdog skips a driver that sets it and lets `run_timeout` bound it.
+
+### Per-driver tables
+
+A new driver is more than a module. Beside `DRIVERS` and `for_driver`
+(section 1), these are keyed by driver name and each one needs your entry:
+
+| entry | what it decides |
+|---|---|
+| `runs.py:_PROFILE_DRIVERS` | `_spawn` starts the egress proxy |
+| `runs.py:_SERVER_WRAPPED_DRIVERS` | `_spawn` builds the Seatbelt profile (macOS) and wraps your argv |
+| `providers/base.py:HOOK_GUARD_DRIVERS` | the hook-guard set, and so the off-macOS refusal |
+| `cli.py:DRIVER_BINARY` | the default binary `doctor` probes; a name missing from it falls back to the driver name |
+| `sandbox.OS_SANDBOX_DRIVERS` | `doctor` reports an OS boundary for the driver |
+| `providers/base.py:VENDOR_BY_DRIVER` | the vendor label, and so the refusal dialect |
+| `config.py:Settings.guard_secret_env_names` | the key names the guard must never print; it adds one per driver (`ANTHROPIC_AUTH_TOKEN`, `XAI_API_KEY`), so add yours |
 
 ## 3. Event translation
 
@@ -177,10 +227,12 @@ key could replace the approval socket and approve its own calls.
 hook plus the socket: `claude`, `codex`, `dsh`.
 `providers/base.py:os_boundary_refusal` returns the refusal text for one of
 them on any platform that is not macOS. Every hook-guard driver must surface
-that text before starting: claude and codex check it in `boot` and `spawn`,
-and `runs.py:Agent._spawn` raises it for any driver. A driver whose boundary
-is the server profile instead of a hook (antigravity) must refuse to start
-off macOS too (`providers/antigravity.py:AntigravityProvider.boot`).
+that text before starting: claude, codex and dsh each check it in `boot` and
+again in `spawn` (`providers/dsh.py:DshProvider.boot`,
+`DshProvider.spawn`), and `runs.py:Agent._spawn` raises it for any driver. A
+driver whose boundary is the server profile instead of a hook (antigravity)
+must refuse to start off macOS too, both in `boot`
+(`providers/antigravity.py:AntigravityProvider.boot`) and in `_spawn`.
 
 ### The child environment allowlist
 
@@ -207,17 +259,20 @@ From AGENTS.md rule 7:
 1. **A module in `providers/`** implementing the `Provider` protocol, with a
    translator to Claude's stream-json event format. Add the `DRIVER_<NAME>`
    constant and the `DRIVERS` entry in `providers/base.py`; the config parser
-   rejects a driver it is not listed in (`config.py:_provider`).
+   rejects a driver it is not listed in (`config.py:_provider`). Then add the
+   entry in every per-driver table listed in section 2.
 2. **Registration in `for_driver`** (`providers/__init__.py:for_driver`): map
    the new name to your module's provider instance.
 3. **An `examples/config.<name>.toml`**: one working config per provider kind;
-   the only place machine-specific values are allowed. `examples/config.glm.toml`
-   is the smallest; `examples/config.dsh.toml` shows `api_key_env` and
-   `experimental = true`.
-4. **A fake CLI under `tests/fakes/`**: `fake_claude.py`, `fake_dsh.py` and
-   `fake_agy.py` are the pattern — a script driven by environment variables
-   that emits a recorded native event stream on stdout and records its argv
-   (and sometimes stdin and env) so a test can assert on both.
+   the only place machine-specific values are allowed.
+   `examples/config.antigravity.toml` is the smallest;
+   `examples/config.dsh.toml` shows `api_key_env` and `experimental = true`.
+4. **A fake CLI under `tests/fakes/`**: a script driven by environment
+   variables that replays a native event stream on stdout, so a test can
+   assert on the events. `fake_claude.py` runs a scripted scenario and records
+   nothing; `fake_agy.py` records its argv to `FAKE_AGY_RECORD`;
+   `fake_dsh.py` records argv, stdin and a chosen set of env keys to
+   `FAKE_DSH_RECORD`. Record what your test needs.
 5. **Tests on fixtures**: captured native event streams under
    `tests/fixtures/<driver>/`, translated and asserted offline
    (`tests/test_providers_antigravity.py` is the pattern).
@@ -236,8 +291,13 @@ From AGENTS.md rule 7:
    assert on the events and the recorded argv
    (`tests/test_providers_antigravity.py:test_fake_agy_replays_a_fixture`).
    `uv run subagent harness verify <lane>` runs your translator against the
-   conformance fixtures in `tests/fixtures/conformance/<driver>/`
-   (`harness.py:verify`, `harness.py:_verify_fixtures`).
+   conformance fixtures (`harness.py:verify`, `harness.py:_verify_fixtures`):
+   `tests/fixtures/conformance/<driver>/<name>.jsonl`, one native event per
+   line, plus `<name>.expected.json`, a JSON array of the claude stream-json
+   events the translator should produce. `_missing_expected` wants each
+   expected event at its own index, matching key by key (extra keys in the
+   actual event are fine), and reports drift if the actual list is longer.
+   A driver with no fixture directory, or no `known_event_types`, fails here.
 3. **One real run** — with the key exported, run `subagent doctor --prompt`,
    then delegate one small task and read the run. Keep `experimental = true`
    until this has happened (AGENTS.md rule 7).

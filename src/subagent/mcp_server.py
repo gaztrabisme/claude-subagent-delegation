@@ -22,7 +22,7 @@ from .goal import GoalError, parse_goal
 from .goal_runtime import goal_error_messages
 from .guard.supervisor import Supervisor
 from .lane_status import probe_stale_lanes
-from .promote import served
+from .promote import served, served_status
 from .router import FALLBACK_MODES
 from .runs import TERMINAL_STATES, Agent, Registry, RegistryError, Run
 from .secrets import redact_secrets
@@ -551,6 +551,7 @@ async def list_agents(ctx: Context = None) -> dict[str, Any]:  # type: ignore[as
         "providers": provider_views,
         "default_workspace": str(settings.workspace),
         "served_commit": (served(settings) or {}).get("commit"),
+        "served_status": served_status(settings),
         "tokens_spent": spent,
         "archived_runs": len(registry.archived_runs()),
         "trace": str(registry.trace.path) if registry.trace.enabled else None,

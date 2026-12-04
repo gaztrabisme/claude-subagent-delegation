@@ -11,10 +11,11 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shutil
 import sys
 import tempfile
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
 from datetime import UTC, datetime
 from pathlib import Path
 from subprocess import TimeoutExpired
@@ -280,3 +281,30 @@ def served(settings: Settings) -> dict[str, Any] | None:
     except (TypeError, ValueError):
         return None
     return payload if isinstance(payload, dict) else None
+
+
+_COMMIT_RE = re.compile(r"[0-9a-f]{40}")
+
+
+def running_commit(environ: Mapping[str, str] | None = None) -> str | None:
+    """The commit the launcher says this process was started from, if valid."""
+    env = os.environ if environ is None else environ
+    value = env.get("SUBAGENT_SERVED_COMMIT")
+    if isinstance(value, str) and _COMMIT_RE.fullmatch(value):
+        return value
+    return None
+
+
+def served_status(
+    settings: Settings, environ: Mapping[str, str] | None = None
+) -> dict[str, Any]:
+    """Served commit, running commit, and whether this server is stale."""
+    pin = served(settings)
+    commit = pin.get("commit") if pin else None
+    served_commit = commit if isinstance(commit, str) else None
+    running = running_commit(environ)
+    return {
+        "served": served_commit,
+        "running": running,
+        "stale": running is None or running != served_commit,
+    }

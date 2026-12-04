@@ -141,7 +141,9 @@ subagent use local
 ```
 
 Local discovery makes bounded read-only requests to the supplied URL to identify a model and
-health endpoint. It does not start or wake the server. The new provider uses the `claude` driver.
+health endpoint. It does not start or wake the server. The new provider uses the `claude` driver and
+is written without `api_key_env`; loading it warns until you name a key variable with
+`api_key_env = "NAME"`.
 
 Configuration layers merge in this order: the user config selected by `XDG_CONFIG_HOME` (or the
 standard config directory when unset), `.subagent/config.toml` in the project, then the file named
@@ -192,22 +194,23 @@ usual path; individual loop commands are available for manual workflows.
 `deny_read=[str(session_folder)]` for its `~/.autoresearch/<session>/` scoring scripts
 and validation data. Children never call autoresearch.
 
-On macOS, every `claude`, `codex`, and `dsh` child and its descendants run
-inside `sandbox-exec`. Writes are confined to the workspace, that agent's state,
-temporary files, and the driver's runtime directories; the approval socket
-directory is write-denied, and an agent cannot read another agent's state.
-Outbound network is denied except to the agent's loopback egress proxy, its
-approval socket, and a loopback `base_url` port. The proxy permits only the
-provider's `network_allow` entries and its `base_url` host. Host-only entries
-use port 443; `*.example.com` matches subdomains but not the apex. Refused
-destinations are recorded in the run trace. The `antigravity` driver keeps its
-CLI `--sandbox` mode.
+On macOS, every `claude`, `codex`, `dsh`, and `antigravity` child and its
+descendants run inside `sandbox-exec`. Writes are confined to the workspace,
+that agent's state, temporary files, and the driver's runtime directories; the
+approval socket directory is write-denied, and an agent cannot read another
+agent's state. Outbound network is denied except to the agent's loopback egress
+proxy, its approval socket, and a loopback `base_url` port. The proxy permits
+only the provider's `network_allow` entries and its `base_url` host. Host-only
+entries use port 443; `*.example.com` matches subdomains but not the apex.
+Refused destinations are recorded in the run trace. `antigravity` keeps its CLI
+`--sandbox` mode as an inner layer only; the server's profile is the boundary.
 
 A nonempty `deny_read` also denies reads and writes under each canonical path,
 including access through symlinks, and denies writes to its ancestors up to but
 excluding `/`. Other platforms still refuse requests with `deny_read` set, and
 sandbox startup failure never falls back to an unsandboxed child. The network
-and general filesystem profiles for the four hook drivers are macOS-only.
+and general filesystem profiles for `claude`, `codex`, `dsh`, and `antigravity`
+are macOS-only.
 
 Set the per-provider egress list in the provider table; the `base_url` host and
 port are added implicitly:
@@ -229,8 +232,8 @@ driver.
 
 The `deny_read` option remains path isolation: reads outside those paths remain
 allowed. Paths are resolved when the child starts; copies of excluded data at
-other paths are not covered by that exclusion. The four hook drivers also get
-the macOS write and egress profiles described above.
+other paths are not covered by that exclusion. These four drivers also get the
+macOS write and egress profiles described above.
 Providers can also set `deny_read = ["~/.autoresearch"]` in their TOML table;
 provider and per-call restrictions are merged and kept across continuations and
 fallback. The MCP `delegate` tool does not expose this argument.
@@ -293,8 +296,9 @@ The main loop settings live in `[loop]`:
 
 `[core].compact_window` and `[providers.NAME].compact_window` are token counts for Claude context
 compaction. The default is 1,000,000 tokens; a provider value overrides the core value. Provider
-`thinking` accepts `off` or `low`, but support depends on the driver: `codex` and `antigravity`
-support `low`. Unsupported combinations use the driver's default and produce a doctor warning. `[core].chars_per_token` defaults to `3.5` and controls source-token estimates.
+`thinking` accepts `off` or `low` in the config, but no driver supports `off`: only `codex` and
+`antigravity` implement `low`. Unsupported combinations use the driver's default and produce a
+doctor warning. `[core].chars_per_token` defaults to `3.5` and controls source-token estimates.
 
 Lane health and recent usage are persisted under the configured session root and included in the
 MCP `list` provider entries. `[core].lane_status_ttl_seconds` defaults to `1800`; the server
@@ -594,7 +598,7 @@ subagent graph worker --dispatcher fake --fake-script examples/graph/fake-script
   | Codex (`codex`) | Classifier hook inside the macOS filesystem and egress profile; Codex uses full access only inside that outer boundary. |
   | Grok (`grok`) | Built-in sandbox by default; uses Grok's native hook path when configured. |
   | DeepSeek Harness (`dsh`) | Packaged pre-execute bridge to the subagent approval hook; fails closed. |
-  | Antigravity (`antigravity`) | No installed approval hook; relies on its CLI sandbox and is experimental. |
+  | Antigravity (`antigravity`) | No installed approval hook; runs under the server's macOS filesystem and egress profile, with its CLI sandbox as an inner layer; experimental. |
 
   With `[guard].supervisor = "off"`, Codex's hook is disabled but its macOS
   filesystem and egress profile remains.

@@ -127,7 +127,7 @@ approval socket; only `run`, `wait` and `review` bind it.
 | `orch_turns` | the orchestrator's turn count (`num_turns` for claude) |
 | `worker_provider` | the provider of the worker round that ran last, from the cell's `delegation` trace records |
 | `worker_tokens_in/out/cache` | the delegation records' `usage_total`, summed |
-| `worker_credits` | the delegation records' `credits_total` (Copilot AI credits) |
+| `worker_credits` | the delegation records' `credits_total` (worker-reported credits, if any) |
 | `worker_usd` | the delegation records' `cost_total.provider_usd` |
 | `counterfactual_usd` | `cost_total.counterfactual_usd`: what the same worker tokens would have cost on the orchestrator's own provider |
 | `rounds`, `reviews` | worker rounds and reviews, from the delegation records |

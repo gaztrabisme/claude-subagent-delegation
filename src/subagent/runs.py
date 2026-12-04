@@ -243,7 +243,7 @@ class Usage:
     reasoning: int = 0
     steps: int = 0  # tool calls
     turns: int = 0  # model turns, as --max-turns counts them
-    credits: float | None = None  # Copilot AI credits (nano-AIU / 1e9)
+    credits: float | None = None  # AI-credit spend (nano-AIU / 1e9)
     # A service's whole-run snapshot. Its wire fields and total are authoritative.
     native: dict[str, Any] | None = None
 
@@ -1443,8 +1443,8 @@ class Agent:
             if self._on_close is not None:
                 callback, self._on_close = self._on_close, None
                 callback(self.agent_id)
-        # A second close may resolve a previously uncertain native cancel after
-        # the serial worker has stopped. Its retained guard still belongs here.
+        # Finish any run the serial worker left unresolved; its pre-verify
+        # still belongs here (the loop's test-guard release).
         for run in self.runs():
             if run.pre_verify_result is None:
                 self._run_pre_verify(run)
@@ -2652,8 +2652,8 @@ class Agent:
                                     observe_wait=not event.get("_native_wait_observed", False))
                 return
             # Tokens were counted as the events arrived (_Meter, via _account).
-            # Credits are whole-run (Copilot's session.usage_checkpoint), not
-            # per message, so the result event is the only place they arrive.
+            # Credits are whole-run, not per message, so the result event is
+            # the only place they arrive.
             usage = event.get("usage")
             if isinstance(usage, dict):
                 run.usage.add({"credits": usage.get("credits")})

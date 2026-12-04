@@ -42,11 +42,11 @@ def real_barred(cfg: dict[str, Any] | None) -> bool:
 
 
 try:
-    from subagent.secrets import MIN_SECRET, secret_variants
+    from subagent.secrets import MIN_SECRET, secret_variants  # noqa: F401 - MIN_SECRET re-exported
 except ImportError:  # run as a script from a checkout: the package is under REPO/src
     import sys
     sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "src"))
-    from subagent.secrets import secret_variants
+    from subagent.secrets import MIN_SECRET, secret_variants  # noqa: F401
 
 
 _CACHE: dict[Any, Any] = {}

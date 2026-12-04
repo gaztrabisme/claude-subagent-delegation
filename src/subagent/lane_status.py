@@ -678,8 +678,10 @@ def _run_agy_usage(argv: list[str], **kwargs: Any) -> str:
     agy runs with its own `--sandbox` and with no outer profile: this probe is not
     wrapped in the server's Seatbelt profile (providers/antigravity.py), so it
     keeps the child environment allowlist instead of the server's whole
-    environment and starts its own session, which the timeout can then signal as a
-    whole group. `/usage` takes no model turn, so agy calls no tools here. None
+    environment, and starts its own session so a signal to the server's process
+    group does not reach it. On a timeout `subprocess.run` kills agy itself only;
+    a helper process agy started would be left running. `/usage` takes no model
+    turn, so agy calls no tools here. None
     of this is wired into anything automatic; see `gemini_usage`.
     """
     timeout = float(kwargs.get("timeout", GEMINI_USAGE_TIMEOUT_SECONDS))

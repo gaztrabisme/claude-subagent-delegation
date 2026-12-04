@@ -25,7 +25,6 @@ import subprocess
 import sys
 import threading
 import time
-import weakref
 from pathlib import Path
 from typing import Any
 
@@ -40,10 +39,9 @@ from gate_common import (  # noqa: E402
     ROOTS,
     audit,
     build_plan,
-    claim_gate_config,
     digest_of,
     real_barred,
-    release_gate_config,
+    register_secrets,
     secret_variants,
     snapshot_file,
 )
@@ -301,9 +299,8 @@ class Gate:
             self.cfg["short_literal_providers"] = list(_SHORT_LITERALS)
             self.cfg["trace_path"] = str(self.trace)
         if args.dispatch == "real":  # the orchestrator's own audit() must redact too
-            # this live Gate owns GATE_CONFIG; collecting it hands it back
-            weakref.finalize(self, release_gate_config, claim_gate_config(self.env["GATE_CONFIG"]))
             Path(self.env["GATE_CONFIG"]).write_text(json.dumps(self.cfg), encoding="utf-8")
+            register_secrets(self.secrets)  # children get GATE_CONFIG through self.env only
 
     # -- processes -------------------------------------------------------
     def log(self, name: str) -> Any:

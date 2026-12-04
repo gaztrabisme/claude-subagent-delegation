@@ -7,7 +7,6 @@ fixed word; nothing reads or prints a key or an environment value.
 from __future__ import annotations
 
 import hashlib
-import itertools
 import json
 import os
 import stat
@@ -113,58 +112,34 @@ def _config_literals(cfg: dict[str, Any]) -> list[str]:
             if getattr(c, "api_key_default", None)]
 
 
-_CLAIMS: list[list[Any]] = []  # [token, GATE_CONFIG value, value it replaced] per live real Gate
-_CLAIM_LOCK = threading.Lock()
-_CLAIM_COUNTER = itertools.count(1)
+_REGISTRY: set[str] = set()  # secrets of every real Gate config of this process; never shrinks
+_REGISTRY_LOCK = threading.Lock()
 
 
-def claim_gate_config(value: str) -> int:
-    """A live real Gate owns GATE_CONFIG: remember what it replaced, set ours."""
-    with _CLAIM_LOCK:
-        token = next(_CLAIM_COUNTER)
-        _CLAIMS.append([token, value, os.environ.get("GATE_CONFIG")])
-        os.environ["GATE_CONFIG"] = value
-        return token
+def _config_secrets(path: str) -> set[str]:
+    stamp = (path, os.stat(path).st_mtime_ns)
+    if stamp not in _CACHE:
+        cfg = json.loads(Path(path).read_text(encoding="utf-8"))
+        _CACHE[stamp] = (list(cfg.get("key_names") or []), _config_literals(cfg))
+    names, literals = _CACHE[stamp]
+    return {os.environ[n] for n in names if os.environ.get(n)} | set(literals)
 
 
-def release_gate_config(token: int) -> None:
-    """A Gate went away. Claims that replaced its value inherit what it had replaced. Only if the
-    variable still holds its value is it touched: then what it replaced comes back, or the newest
-    remaining claim's value when the replaced one was an older Gate's."""
-    with _CLAIM_LOCK:
-        mine = next((c for c in _CLAIMS if c[0] == token), None)
-        if mine is None:
-            return
-        _CLAIMS.remove(mine)
-        for c in _CLAIMS:
-            if c[2] == mine[1]:
-                c[2] = mine[2]
-        if os.environ.get("GATE_CONFIG") != mine[1]:
-            return
-        prev = mine[2]
-        if prev is None:
-            del os.environ["GATE_CONFIG"]
-        else:
-            os.environ["GATE_CONFIG"] = prev
+def register_secrets(values: list[str] | set[str]) -> None:
+    """A real Gate hands over the secrets it resolved (from the one verified snapshot): they are
+    redacted for the rest of the process."""
+    with _REGISTRY_LOCK:
+        _REGISTRY.update(values)
 
 
 def secret_values() -> list[str]:
-    """Key values this process holds, longest first: the env of every declared key name.
-
-    Redacts with the union of the current GATE_CONFIG, every live claim and every value a claim
-    replaced. Fails closed: any one of those configs that is unreadable or unparsable, or config
-    literals that cannot be read, raise (so audit() writes nothing); a failure is never cached."""
-    paths = [os.environ.get("GATE_CONFIG")]
-    for _, value, replaced in _CLAIMS:
-        paths += [value, replaced]
-    values: set[str] = set()
-    for path in dict.fromkeys(p for p in paths if p):
-        stamp = (path, os.stat(path).st_mtime_ns)
-        if stamp not in _CACHE:
-            cfg = json.loads(Path(path).read_text(encoding="utf-8"))
-            _CACHE[stamp] = (list(cfg.get("key_names") or []), _config_literals(cfg))
-        names, literals = _CACHE[stamp]
-        values |= {os.environ[n] for n in names if os.environ.get(n)} | set(literals)
+    """Key values this process holds, longest first: every registered Gate config plus the
+    current GATE_CONFIG. Fails closed: an unreadable current GATE_CONFIG raises (so audit()
+    writes nothing), and a failure is never cached."""
+    path = os.environ.get("GATE_CONFIG")
+    values = _config_secrets(path) if path else set()
+    with _REGISTRY_LOCK:
+        values |= _REGISTRY
     return secret_variants(values)
 
 

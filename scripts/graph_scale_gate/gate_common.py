@@ -32,23 +32,12 @@ def real_barred(cfg: dict[str, Any] | None) -> bool:
     return bool(cfg) and cfg.get("dispatch") == "real"
 
 
-def secret_variants(values: Any) -> list[str]:
-    """What to replace for each secret value: the value, its stripped form, each non-empty
-    line of a multi-line value, and the JSON-escaped form. Longest first."""
-    out: set[str] = set()
-    for value in values:
-        if not value:
-            continue
-        stripped = value.strip()
-        if stripped:
-            out.add(stripped)
-            out.add(json.dumps(stripped)[1:-1])
-        if value.strip():
-            out.add(value)
-        for line in value.splitlines():
-            if len(line.strip()) >= 4:
-                out.add(line.strip())
-    return sorted((v for v in out if v), key=len, reverse=True)
+try:
+    from subagent.secrets import secret_variants
+except ImportError:  # run as a script from a checkout: the package is under REPO/src
+    import sys
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "src"))
+    from subagent.secrets import secret_variants
 
 
 _CACHE: dict[Any, Any] = {}

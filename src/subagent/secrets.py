@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import re
 
@@ -13,6 +14,28 @@ _SECRET_PATTERNS = (
     (re.compile(r"\bxox[baprs]-(?:[A-Za-z0-9-]\s*){9,}[A-Za-z0-9-]\b"), "[REDACTED]"),
     (re.compile(r"\bAKIA(?:[0-9A-Z]\s*){15,}[0-9A-Z]\b"), "[REDACTED]"),
 )
+
+
+MIN_SECRET = 4  # shorter values are placeholders; replacing them would corrupt unrelated text
+
+
+def secret_variants(values) -> list[str]:
+    """What to replace for each secret value, longest first: the stripped value, its
+    JSON-escaped form and each non-empty line of a multi-line value. Values (and lines)
+    shorter than MIN_SECRET after stripping are ignored."""
+    out: set[str] = set()
+    for value in values:
+        if not isinstance(value, str):
+            continue
+        stripped = value.strip()
+        if len(stripped) >= MIN_SECRET:
+            out.add(stripped)
+            out.add(json.dumps(stripped)[1:-1])
+        for line in value.splitlines():
+            if len(line.strip()) >= MIN_SECRET:
+                out.add(line.strip())
+                out.add(json.dumps(line.strip())[1:-1])
+    return sorted(out, key=len, reverse=True)
 
 
 class KeyNames(tuple):

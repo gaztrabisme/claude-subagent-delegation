@@ -33,6 +33,7 @@ from pathlib import Path
 from typing import Any
 
 from ..config import log
+from ..secrets import secret_variants
 
 # 2: run records carry the Claude Code session_id (2026-09-18)
 # 3: one "hop" record per lane the router tried; run and hop records carry
@@ -100,9 +101,8 @@ class Trace:
         record = {"schema": SCHEMA, "ts": round(time.time(), 3), "kind": kind, **context, **fields}
         try:
             line = json.dumps(record, default=str, ensure_ascii=False)
-            for secret in sorted((v for v in self.literals if v.strip()), key=len, reverse=True):
-                for form in {secret, secret.strip(), json.dumps(secret)[1:-1]}:
-                    line = line.replace(form, "[REDACTED]")
+            for form in secret_variants(self.literals):
+                line = line.replace(form, "[REDACTED]")
             with self._lock, open(self.path, "a", encoding="utf-8") as handle:
                 handle.write(line + "\n")
         except Exception:  # noqa: BLE001 - observability is never worth a delegation

@@ -43,7 +43,7 @@ DRIVER_ANTIGRAVITY = "antigravity"
 # socket. Without the server's macOS Seatbelt profile a same-uid worker that
 # reads the approval key can replace the socket and approve its own calls, so
 # they refuse to start anywhere else.
-HOOK_GUARD_DRIVERS = frozenset({"claude", "codex"})
+HOOK_GUARD_DRIVERS = frozenset({"claude", "codex", "dsh"})
 
 
 def os_boundary_refusal(driver: str) -> str | None:

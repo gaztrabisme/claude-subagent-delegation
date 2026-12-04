@@ -24,7 +24,7 @@ from ..config import APPROVAL_HOOK, Settings, prepare_private_directory
 from ..guard.classify import _git_metadata_roots, _redact_private_paths, protect, release
 from ..router import Refusal, clip
 from ..sandbox import SANDBOX_EXEC, agent_profile_kwargs, wrap_argv
-from .base import DRIVER_DSH, Process, ProviderConfig, Session
+from .base import DRIVER_DSH, Process, ProviderConfig, Session, os_boundary_refusal
 
 DEFAULT_BINARY = "dsh"
 GUARD = "hook"
@@ -685,8 +685,8 @@ class DshProvider:
             # DSH runs with its own permission mode set to danger-full-access;
             # the server's outer Seatbelt profile is the only sandbox it has.
             return (
-                "dsh requires the macOS sandbox-exec sandbox; refusing to start "
-                "without it off macOS",
+                f"{os_boundary_refusal(DRIVER_DSH)}; dsh requires the macOS "
+                "sandbox-exec sandbox and refuses to start without it",
                 Session(provider=cfg.name),
             )
         session = Session(provider=cfg.name, home=_dsh_home(settings, agent_id))
@@ -830,8 +830,8 @@ class DshProvider:
     ) -> DshProcess:
         if sys.platform != "darwin":
             raise RuntimeError(
-                "dsh requires the macOS sandbox-exec sandbox; refusing to run an "
-                "unsandboxed DSH worker off macOS"
+                f"{os_boundary_refusal(DRIVER_DSH)}; dsh requires the macOS "
+                "sandbox-exec sandbox and refuses to run an unsandboxed worker"
             )
         # Resolve and verify the bridge before even constructing a process.
         _bridge_bundle()

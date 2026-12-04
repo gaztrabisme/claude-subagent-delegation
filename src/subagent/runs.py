@@ -49,6 +49,7 @@ from .providers.base import (
     DRIVER_ANTIGRAVITY,
     DRIVER_CODEX,
     DRIVER_DSH,
+    HOOK_GUARD_DRIVERS,
     Process,
     ProviderConfig,
     RunContext,
@@ -94,7 +95,7 @@ TERMINAL_STATES = frozenset({COMPLETED, COMPLETED_UNVERIFIED, FAILED, CANCELLED}
 # on macOS, one Seatbelt profile (A9). codex and dsh build that profile in their
 # own spawn; the server wraps claude here. antigravity has no hook: the same
 # server-built profile and proxy are its only boundary (R1a-agy G1).
-_HOOK_DRIVERS = frozenset({"claude", "codex", "dsh"})
+_HOOK_DRIVERS = HOOK_GUARD_DRIVERS  # one set: providers.base owns it (RR-17)
 _PROFILE_DRIVERS = _HOOK_DRIVERS | {"antigravity"}
 _SERVER_WRAPPED_DRIVERS = frozenset({"claude", "antigravity"})
 

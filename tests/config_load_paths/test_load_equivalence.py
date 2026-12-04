@@ -53,12 +53,20 @@ REMOVED_SINCE_BASE = {"allow_unguarded"}
 
 
 def _view(settings) -> dict:
-    """Every field of the Settings, with the per-process approval socket name masked."""
+    """Every field of the Settings, values included, with the per-process approval socket name masked."""
     data = dataclasses.asdict(settings)
     data["approval_socket"] = "<masked>"
+    return {"fields": data, "repr_providers": repr(settings.providers)}
+
+
+def _base_view(settings) -> dict:
+    """The view for the comparison with the pre-N3e baseline only (never for new == via_paths): the five drifted
+    fields are dropped and the providers are compared with numbers as floats."""
+    view = _view(settings)
     for name in ADDED_SINCE_BASE | REMOVED_SINCE_BASE:
-        data.pop(name, None)
-    return {"fields": data, "repr_providers": repr(_norm(settings.providers))}
+        view["fields"].pop(name, None)
+    view["repr_providers"] = repr(_norm(settings.providers))
+    return view
 
 
 def _norm(node):
@@ -83,19 +91,19 @@ def test_settings_fields_differ_from_the_baseline_only_by_the_known_drift(base_c
     assert old - new == REMOVED_SINCE_BASE
 
 
-def _three(base_config, root, extra):
+def _assert_same(base_config, root, extra, label):
     new = config.load(root, extra)
     via_paths = config.load_paths(config.config_paths(root, extra))
     old = base_config.load(root, extra)
-    return _view(new), _view(via_paths), _view(old)
-
-
-def _assert_same(base_config, root, extra, label):
-    new, via_paths, old = _three(base_config, root, extra)
-    assert new == via_paths, f"{label}: load differs from load_paths(config_paths)"
-    assert new == old, f"{label}: load differs from the pre-change load"
-    for field in new["fields"]:
-        assert new["fields"][field] == old["fields"][field], f"{label}: field {field} differs"
+    # new == via_paths is strict: every field, values included, including the five that drifted from the baseline.
+    assert _view(new) == _view(via_paths), f"{label}: load differs from load_paths(config_paths)"
+    for name in sorted(ADDED_SINCE_BASE | {"max_agents"}):
+        assert getattr(new, name) == getattr(via_paths, name), f"{label}: {name} differs from load_paths"
+    # against the baseline the drifted fields are excluded and numbers are compared as floats
+    want, got = _base_view(new), _base_view(old)
+    assert want == got, f"{label}: load differs from the pre-change load"
+    for field in want["fields"]:
+        assert want["fields"][field] == got["fields"][field], f"{label}: field {field} differs"
 
 
 def _isolate(tmp_path, monkeypatch):

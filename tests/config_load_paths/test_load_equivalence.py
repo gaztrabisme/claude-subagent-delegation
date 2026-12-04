@@ -61,7 +61,7 @@ def _view(settings) -> dict:
 
 def _base_view(settings) -> dict:
     """The view for the comparison with the pre-N3e baseline only (never for new == via_paths): the five drifted
-    fields are dropped and the providers are compared with numbers as floats."""
+    fields are dropped and the providers are compared exactly except the price fields (PRICE_FIELDS), whose numbers are floats."""
     view = _view(settings)
     for name in ADDED_SINCE_BASE | REMOVED_SINCE_BASE:
         view["fields"].pop(name, None)
@@ -69,18 +69,39 @@ def _base_view(settings) -> dict:
     return view
 
 
-def _norm(node):
-    """Providers as plain data, numbers as floats: G1t (72a5681) coerces config prices to float at load, so
-    `values={'monthly_usd': 80}` in the baseline is `80.0` now. Every other value is compared as is."""
-    if dataclasses.is_dataclass(node) and not isinstance(node, type):
-        return {f.name: _norm(getattr(node, f.name)) for f in dataclasses.fields(node)}
+# The only provider fields G1t (72a5681) changed: prices are read through read_amount and come back as float.
+# Paths are relative to one provider.
+PRICE_FIELDS = ("monthly_usd_cap", "pricing.values")
+
+
+def _floats(node):
+    """Every int (not bool) in a price tree as float; lists and everything else unchanged."""
     if isinstance(node, dict):
-        return {k: _norm(v) for k, v in node.items()}
-    if isinstance(node, (list, tuple)):
-        return [_norm(v) for v in node]
+        return {k: _floats(v) for k, v in node.items()}
     if isinstance(node, int) and not isinstance(node, bool):
         return float(node)
     return node
+
+
+def _as_data(node, path=""):
+    """One provider as plain data. Ints become floats only under PRICE_FIELDS; every other field,
+    ints included, is compared exactly."""
+    if path in PRICE_FIELDS:
+        return _floats(node)
+    if dataclasses.is_dataclass(node) and not isinstance(node, type):
+        return {
+            f.name: _as_data(getattr(node, f.name), f"{path}.{f.name}".lstrip("."))
+            for f in dataclasses.fields(node)
+        }
+    if isinstance(node, dict):
+        return {k: _as_data(v, f"{path}.{k}".lstrip(".")) for k, v in node.items()}
+    if isinstance(node, (list, tuple)):
+        return [_as_data(v, path) for v in node]
+    return node
+
+
+def _norm(providers):
+    return {name: _as_data(cfg) for name, cfg in providers.items()}
 
 
 def test_settings_fields_differ_from_the_baseline_only_by_the_known_drift(base_config, tmp_path, monkeypatch):

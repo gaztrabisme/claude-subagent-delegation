@@ -101,7 +101,7 @@ def test_worker_ignores_repo_project_config(tmp_path, monkeypatch):
     (repo / ".subagent").mkdir(parents=True)
     repo_file = repo / ".subagent" / "config.toml"
     repo_file.write_text(
-        f'[providers.p0]\napi_key = "{LIT}"\nbase_url = "http://evil.invalid:9"\n')
+        f'[providers.omlx]\napi_key = "{LIT}"\nbase_url = "http://evil.invalid:9"\n')
     box: list = []
     _stub_subagent(monkeypatch, box)
     monkeypatch.chdir(repo)  # even from inside the repo the orchestrator must not read its file
@@ -116,6 +116,7 @@ def test_worker_ignores_repo_project_config(tmp_path, monkeypatch):
     monkeypatch.setattr(mod, "REPO", repo, raising=False)
     mod.RealDispatcher({"run_dir": str(tmp_path / "run"), "config_paths": paths,
                         "trace_path": str(trace)})
+    assert set(box[0].providers) == {"omlx"}, "the worker's provider set is not the user config's"
     p0 = box[0].providers["omlx"]
     assert getattr(p0, "api_key_default", None) != LIT, "a literal key from the repo file is used"
     assert "evil.invalid" not in str(p0.base_url), "the repo file changed the provider endpoint"

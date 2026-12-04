@@ -63,6 +63,8 @@ class Trace:
         self.path = path
         self.context = dict(context or {})
         self._lock = threading.Lock()
+        # Literal secret values (config `api_key = ...`) removed from every record written.
+        self.literals: tuple[str, ...] = ()
         # Guard verdicts per agent since that agent's last run record. An
         # agent's runs are serial, so these belong to the run that ends next.
         self._verdicts: dict[str, Counter[str]] = {}
@@ -98,6 +100,9 @@ class Trace:
         record = {"schema": SCHEMA, "ts": round(time.time(), 3), "kind": kind, **context, **fields}
         try:
             line = json.dumps(record, default=str, ensure_ascii=False)
+            for secret in sorted((v for v in self.literals if v.strip()), key=len, reverse=True):
+                for form in {secret, secret.strip(), json.dumps(secret)[1:-1]}:
+                    line = line.replace(form, "[REDACTED]")
             with self._lock, open(self.path, "a", encoding="utf-8") as handle:
                 handle.write(line + "\n")
         except Exception:  # noqa: BLE001 - observability is never worth a delegation

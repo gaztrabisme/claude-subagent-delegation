@@ -24,38 +24,67 @@ def lane_queue(lane: str) -> str:
     return f"lane-{lane}"
 
 
+REAL_BAR = "real mode is barred until package N3f merges (decisions S140)"
+
+
+def real_barred(cfg: dict[str, Any] | None) -> bool:
+    """True when the run config asks for real dispatch, which nothing may start yet."""
+    return bool(cfg) and cfg.get("dispatch") == "real"
+
+
+def secret_variants(values: Any) -> list[str]:
+    """What to replace for each secret value: the value, its stripped form, each non-empty
+    line of a multi-line value, and the JSON-escaped form. Longest first."""
+    out: set[str] = set()
+    for value in values:
+        if not value:
+            continue
+        stripped = value.strip()
+        if stripped:
+            out.add(stripped)
+            out.add(json.dumps(stripped)[1:-1])
+        if value.strip():
+            out.add(value)
+        for line in value.splitlines():
+            if len(line.strip()) >= 4:
+                out.add(line.strip())
+    return sorted((v for v in out if v), key=len, reverse=True)
+
+
 _CACHE: dict[Any, Any] = {}
 
 
 def _config_literals(cfg: dict[str, Any]) -> list[str]:
+    """Literal provider api_key values (secrets too). Any failure propagates: no fail-open."""
     if cfg.get("dispatch") != "real":
         return []
-    try:  # literal provider api_key values are secrets too (best effort; values never printed)
+    try:
         from subagent import config
-        settings = config.load_paths([Path(p) for p in cfg.get("config_paths") or []])
-        return [c.api_key_default for c in settings.providers.values()
-                if getattr(c, "api_key_default", None)]
-    except Exception:  # noqa: BLE001 - redaction must not stop the run
-        return []
+    except ImportError:
+        import sys
+        sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "src"))
+        from subagent import config
+    settings = config.load_paths([Path(p) for p in cfg.get("config_paths") or []])
+    return [c.api_key_default for c in settings.providers.values()
+            if getattr(c, "api_key_default", None)]
 
 
 def secret_values() -> list[str]:
-    """Key values this process holds, longest first: the env of every declared key name."""
+    """Key values this process holds, longest first: the env of every declared key name.
+
+    Fails closed: an unreadable or unparsable GATE_CONFIG, or config literals that cannot be
+    read, raise (so audit() writes nothing), and a failure is never cached."""
     path = os.environ.get("GATE_CONFIG")
-    cfg: dict[str, Any] = {}
+    names: list[str] = []
+    literals: list[str] = []
     if path:
-        try:
-            stamp = (path, os.stat(path).st_mtime_ns)
-            if stamp not in _CACHE:
-                cfg = json.loads(Path(path).read_text(encoding="utf-8"))
-                _CACHE[stamp] = (list(cfg.get("key_names") or []), _config_literals(cfg))
-            names, literals = _CACHE[stamp]
-        except (OSError, ValueError):
-            names, literals = [], []
-    else:
-        names, literals = [], []
+        stamp = (path, os.stat(path).st_mtime_ns)
+        if stamp not in _CACHE:
+            cfg = json.loads(Path(path).read_text(encoding="utf-8"))
+            _CACHE[stamp] = (list(cfg.get("key_names") or []), _config_literals(cfg))
+        names, literals = _CACHE[stamp]
     values = {os.environ[n] for n in names if os.environ.get(n)} | set(literals)
-    return sorted((v for v in values if v), key=len, reverse=True)
+    return secret_variants(values)
 
 
 def redact_obj(obj: Any) -> Any:

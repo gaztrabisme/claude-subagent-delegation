@@ -6,7 +6,7 @@ import asyncio
 import os
 from typing import Any
 
-from gate_common import audit, load_config, redact_obj
+from gate_common import REAL_BAR, audit, load_config, real_barred, redact_obj
 from gate_dispatch import fake_dispatch, real_dispatcher
 from gate_ledger import Ledger
 from temporalio import activity
@@ -48,6 +48,9 @@ async def _heartbeating(task: asyncio.Task[Any]) -> Any:
 @activity.defn(name="run_request")
 async def run_request(req: dict[str, Any]) -> dict[str, Any]:
     cfg = load_config()
+    if real_barred(cfg):  # no attempt, no Registry: a failed outcome, never a raise
+        return {"request_id": req["request_id"], "outcome": "failed", "run_id": None,
+                "error": REAL_BAR}
     ledger = _ledger(cfg)
     rid, lane = req["request_id"], req["lane"]
     journaled = ledger.journal_get(rid)

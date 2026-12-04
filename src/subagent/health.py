@@ -26,6 +26,7 @@ fails its gate and the router moves on.
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 import threading
 import time
@@ -93,7 +94,10 @@ def _http_get(url: str, headers: dict[str, str] | None = None,
 def _run(argv: list[str], timeout: float = RESOLVE_TIMEOUT) -> str:
     """stdout of `argv`, or "" on any failure. Never raises."""
     try:
-        out = subprocess.run(argv, capture_output=True, text=True, timeout=timeout)
+        # An allowlisted environment: the resolve command sees no provider key.
+        env = {k: os.environ[k] for k in ("PATH", "HOME", "LANG", "TERM", "TMPDIR")
+               if k in os.environ}
+        out = subprocess.run(argv, capture_output=True, text=True, timeout=timeout, env=env)
     except (OSError, subprocess.SubprocessError) as exc:
         log.info("resolve command failed: %s", exc)
         return ""

@@ -19,7 +19,7 @@ import uuid
 from pathlib import Path
 from typing import Any
 
-from gate_common import redact_obj
+from gate_common import REAL_BAR, redact_obj
 
 REPO = Path(__file__).resolve().parents[2]  # the worker runs with cwd=REPO
 
@@ -122,6 +122,12 @@ class RealDispatcher:
 
     async def dispatch(self, req: dict[str, Any], attempt: int, cfg: dict[str, Any]
                        ) -> dict[str, Any]:
+        # Real dispatch is barred until N3f: refuse before any Registry call.
+        return {"outcome": "failed", "run_id": None, "cost_usd": 0.0, "verified": False,
+                "error": REAL_BAR}
+
+    async def _dispatch_unbarred(self, req: dict[str, Any], attempt: int, cfg: dict[str, Any]
+                                 ) -> dict[str, Any]:
         stop = threading.Event()
         try:
             return await asyncio.to_thread(self._run_blocking, req, attempt, stop)

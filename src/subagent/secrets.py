@@ -15,18 +15,31 @@ _SECRET_PATTERNS = (
 )
 
 
+class KeyNames(tuple):
+    """Env variable names whose values are secret, plus literal secret values.
+
+    A plain tuple of names works everywhere; `literals` carries `api_key = "..."`
+    values from config, which no environment variable holds.
+    """
+
+    literals: tuple[str, ...] = ()
+
+    def __new__(cls, names=(), literals=()):
+        self = super().__new__(cls, names)
+        self.literals = tuple(literals)
+        return self
+
+
 def redact_secrets(value: str, env_names=()) -> str:
     """Remove configured key values and common bearer/key formats from text."""
     text = str(value)
-    values = sorted(
-        {
-            value.strip()
-            for name in env_names
-            if (value := os.environ.get(name)) and len(value.strip()) >= 4
-        },
-        key=len,
-        reverse=True,
-    )
+    found = {
+        value.strip()
+        for name in env_names
+        if (value := os.environ.get(name)) and len(value.strip()) >= 4
+    }
+    found |= {v.strip() for v in getattr(env_names, "literals", ()) if len(v.strip()) >= 4}
+    values = sorted(found, key=len, reverse=True)
     for secret in values:
         wrapped = re.compile(r"\s*".join(re.escape(char) for char in secret))
         text = wrapped.sub("[REDACTED]", text)

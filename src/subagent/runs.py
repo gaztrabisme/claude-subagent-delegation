@@ -2924,6 +2924,7 @@ class Registry:
         self.trace = trace if trace is not None else open_trace(
             settings.trace, settings.session_root
         )
+        self.trace.literals = tuple(getattr(settings.leaked_keys, "literals", ()))
         self.telemetry = telemetry if telemetry is not None else Telemetry(
             open_metrics(self.trace, settings.session_root),
             interval=settings.sample_seconds,

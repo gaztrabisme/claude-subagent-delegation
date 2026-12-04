@@ -708,8 +708,12 @@ class Settings:
     @property
     def leaked_keys(self) -> tuple[str, ...]:
         """Key variables this server holds that no child may inherit."""
+        from .secrets import KeyNames
+
         declared = {n for cfg in self.providers.values() for n in cfg.api_key_envs}
-        return (*sorted(declared), *FIXED_LEAKED_KEYS)
+        literals = sorted({c.api_key_default for c in self.providers.values()
+                           if getattr(c, "api_key_default", None)})
+        return KeyNames((*sorted(declared), *FIXED_LEAKED_KEYS), literals)
 
     @property
     def guard_secret_env_names(self) -> tuple[str, ...]:

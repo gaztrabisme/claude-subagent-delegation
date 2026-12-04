@@ -10,9 +10,10 @@ from __future__ import annotations
 import asyncio
 import os
 import signal
+import sys
 
 from gate_activities import audit_marker, run_request
-from gate_common import CONTROL_QUEUE, audit, lane_queue, load_config
+from gate_common import CONTROL_QUEUE, REAL_BAR, audit, lane_queue, load_config, real_barred
 from gate_dispatch import real_dispatcher
 from gate_workflow import GateGraph
 from temporalio.client import Client
@@ -21,6 +22,9 @@ from temporalio.worker import Worker
 
 async def main() -> None:
     cfg = load_config()
+    if real_barred(cfg):  # nothing real starts here: no dispatcher, no Temporal connection
+        print(REAL_BAR, file=sys.stderr, flush=True)
+        raise SystemExit(2)
     dispatcher = real_dispatcher(cfg) if cfg["dispatch"] == "real" else None
     client = await Client.connect(cfg["address"])
     workers = [Worker(client, task_queue=CONTROL_QUEUE, workflows=[GateGraph],

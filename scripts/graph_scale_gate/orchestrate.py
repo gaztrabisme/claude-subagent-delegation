@@ -33,9 +33,11 @@ sys.path.insert(0, str(HERE))
 
 from gate_common import (  # noqa: E402
     PAUSED_WORKFLOW,
+    REAL_BAR,
     ROOTS,
     audit,
     build_plan,
+    secret_variants,
 )
 
 DYNAMIC_CONFIG = (
@@ -64,9 +66,18 @@ def free_port() -> int:
         return int(s.getsockname()[1])
 
 
+_LANE_KEYS: list[str] = []  # api_key_env names of the lane_caps providers (last resolve_config)
+
+
 def provider_key_names() -> list[str]:
     """Names (never values) of the `api_key_env` variables the loaded config declares."""
     return resolve_config()[0]
+
+
+RESERVED_KEY_ENV = re.compile(
+    r"^(LC_|PYTHON|LD_|DYLD_|SSL_)|(^|_)PROXY$|^(PATH|HOME|IFS|LANG|TERM|TMPDIR)$",
+    re.IGNORECASE)
+GATE_LANES = ("omlx", "deepseek")
 
 
 def resolve_config() -> tuple[list[str], list[str], list[str], Path]:
@@ -91,6 +102,11 @@ def resolve_config() -> tuple[list[str], list[str], list[str], Path]:
     finally:
         os.chdir(here)
     names = sorted({n for cfg in settings.providers.values() for n in cfg.api_key_envs})
+    global _LANE_KEYS
+    lanes = [settings.providers[lane] for lane in GATE_LANES if lane in settings.providers]
+    # Only the lane providers' keys go to the worker. A config naming none of the lanes
+    # (providers under other names) falls back to every declared key.
+    _LANE_KEYS = sorted({n for c in lanes for n in c.api_key_envs}) if lanes else list(names)
     literals = sorted({cfg.api_key_default for cfg in settings.providers.values()
                        if getattr(cfg, "api_key_default", None)}, key=len, reverse=True)
     return names, literals, [str(p) for p in paths], trace
@@ -222,13 +238,15 @@ class Gate:
         if args.dispatch == "real":
             declared, literals, cfg_paths, real_trace = resolve_config()
             reserved = set(self.env) | set(ENV_ALLOW) | {"SUBAGENT_CONFIG", "XDG_CONFIG_HOME"}
-            clash = sorted(n for n in declared if n in reserved)
+            # only the lane providers (omlx, deepseek) get a key forwarded; others never do
+            lane_declared = [n for n in declared if n in _LANE_KEYS]
+            clash = sorted(n for n in lane_declared
+                           if n in reserved or RESERVED_KEY_ENV.search(n))
             if clash:  # refused before any child starts; names only
                 raise SystemExit("refused: api_key_env names collide with variables the gate "
-                                 f"sets itself: {', '.join(clash)}")
-            keys = [n for n in declared if os.environ.get(n)]
-            self.secrets = sorted({os.environ[n] for n in keys} | set(literals), key=len,
-                                  reverse=True)
+                                 f"sets itself or runtime variables: {', '.join(clash)}")
+            keys = [n for n in lane_declared if os.environ.get(n)]
+            self.secrets = secret_variants({os.environ[n] for n in keys} | set(literals))
             names = list(keys)
             xdg = os.environ.get("XDG_CONFIG_HOME", "").strip()
             if xdg and (Path(xdg).expanduser() / "subagent" / "config.toml").is_file():
@@ -256,6 +274,9 @@ class Gate:
             self.trace = Path(os.path.abspath(given)) if given else real_trace
             self.cfg["config_paths"] = cfg_paths
             self.cfg["trace_path"] = str(self.trace)
+        if args.dispatch == "real":  # the orchestrator's own audit() must redact too
+            os.environ["GATE_CONFIG"] = self.env["GATE_CONFIG"]
+            Path(self.env["GATE_CONFIG"]).write_text(json.dumps(self.cfg), encoding="utf-8")
 
     # -- processes -------------------------------------------------------
     def log(self, name: str) -> Any:
@@ -303,36 +324,72 @@ class Gate:
             text = text.replace(os.fsencode(secret), b"[redacted]")
         return text
 
+    def _under_run_dir(self, path: Path) -> bool:
+        """Lexically (no symlink followed) inside the run dir."""
+        try:
+            return Path(os.path.abspath(path)).is_relative_to(self.run_dir)
+        except ValueError:
+            return False
+
     def scrub_file(self, path: Path) -> bool:
         """Second line of defence: replace any key value left in a finished run-dir file.
 
-        A file outside the run dir is only scanned, never modified. Returns True when
-        such a file still holds a key value (a leak the gate cannot repair)."""
-        if not self.secrets or not path.is_file():
-            return False
-        data = path.read_bytes()
-        clean = self.redact(data)
-        if clean == data:
+        The file is pinned without following symlinks (O_NOFOLLOW on the file, a directory
+        descriptor per parent component); a linked or outside file is only scanned, never
+        modified. Returns True when such a file still holds a key value (a leak the gate
+        cannot repair, reported)."""
+        if not self.secrets:
             return False
         try:
-            inside = path.resolve().is_relative_to(self.run_dir.resolve())
-        except OSError:
-            inside = False
-        if not inside:
-            return True
-        self.scrubbed.append(path.name)
-        tmp = path.with_name(path.name + ".scrub")
+            if not path.is_file():
+                return False
+            if not self._under_run_dir(path) or path.is_symlink():
+                return self.redact(path.read_bytes()) != path.read_bytes()
+            rel = Path(os.path.abspath(path)).relative_to(self.run_dir)
+            dir_fd = os.open(self.run_dir, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        except (OSError, ValueError):
+            return True  # cannot pin it: unrepairable, so reported rather than assumed clean
         try:
-            if not stat.S_ISREG(os.lstat(tmp).st_mode):
-                raise OSError(f"refusing non-regular scrub temp {tmp.name}")
-            os.unlink(tmp)
-        except FileNotFoundError:
-            pass
-        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
-        with os.fdopen(fd, "wb") as out:
-            out.write(clean)
-        os.replace(tmp, path)
-        return False
+            for part in rel.parts[:-1]:  # every parent is a real directory, no link followed
+                try:
+                    nxt = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW,
+                                  dir_fd=dir_fd)
+                except OSError:  # a symlinked or vanished parent: scan only
+                    try:
+                        data = path.read_bytes()
+                    except OSError:
+                        return True
+                    return self.redact(data) != data
+                os.close(dir_fd)
+                dir_fd = nxt
+            name = rel.name
+            try:
+                fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=dir_fd)
+            except OSError:
+                return True
+            with os.fdopen(fd, "rb") as handle:
+                if not stat.S_ISREG(os.fstat(handle.fileno()).st_mode):
+                    return True
+                data = handle.read()
+            clean = self.redact(data)
+            if clean == data:
+                return False
+            self.scrubbed.append(name)
+            tmp = name + ".scrub"
+            try:
+                if not stat.S_ISREG(os.lstat(tmp, dir_fd=dir_fd).st_mode):
+                    raise OSError(f"refusing non-regular scrub temp {tmp}")
+                os.unlink(tmp, dir_fd=dir_fd)
+            except FileNotFoundError:
+                pass
+            out_fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600,
+                             dir_fd=dir_fd)
+            with os.fdopen(out_fd, "wb") as out:
+                out.write(clean)
+            os.replace(tmp, name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+            return False
+        finally:
+            os.close(dir_fd)
 
     def _pump(self, src: Any, name: str) -> None:
         """Copy the worker's output to its log with every passed key value replaced."""
@@ -373,6 +430,9 @@ class Gate:
 
     def run(self) -> int:
         a = self.args
+        if a.dispatch == "real":  # the bar holds here too, before any file or process
+            print(REAL_BAR, file=sys.stderr, flush=True)
+            return 2
         entries, specs = build_plan(a.deepseek_total)
         (self.run_dir / "specs.json").write_text(json.dumps(specs), encoding="utf-8")
         (self.run_dir / "config.json").write_text(json.dumps(self.cfg), encoding="utf-8")
@@ -481,7 +541,8 @@ class Gate:
 
     def report(self, trace: Path) -> int:
         self.ingest_errors()
-        leaked = [p for p in (self.audit_log, trace) if self.scrub_file(p)]
+        leaked = [p for p in (self.audit_log, trace, self.run_dir / "worker.log")
+                  if self.scrub_file(p)]
         print(f"audit log: {self.audit_log}\ntrace: {trace}", flush=True)
         for path in leaked:
             print(f"FAIL: a passed key value is present in {path.name} (outside the run dir; "

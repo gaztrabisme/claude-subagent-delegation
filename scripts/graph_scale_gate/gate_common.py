@@ -6,10 +6,13 @@ fixed word; nothing reads or prints a key or an environment value.
 
 from __future__ import annotations
 
+import gc
 import hashlib
+import itertools
 import json
 import os
 import stat
+import threading
 import time
 from pathlib import Path
 from typing import Any
@@ -60,7 +63,7 @@ def verified_config_snapshots(cfg: dict[str, Any]) -> list[tuple[Path, bytes | N
     a digest (and no other key may); a missing file is recorded as ABSENT, never as None.
     Raises RuntimeError (file names only) on any mismatch; returns the verified bytes."""
     paths = [str(p) for p in cfg.get("config_paths") or []]
-    recorded = cfg.get("config_sha256") or {}
+    recorded = cfg.get("config_sha256", {})  # absent is {}; null, a list or a string is refused
     if not isinstance(recorded, dict) or set(recorded) != set(paths):
         raise RuntimeError("config.json holds no matching sha256 for every config file")
     out: list[tuple[Path, bytes | None]] = []
@@ -111,12 +114,49 @@ def _config_literals(cfg: dict[str, Any]) -> list[str]:
             if getattr(c, "api_key_default", None)]
 
 
+_CLAIMS: list[tuple[int, str]] = []  # (token, GATE_CONFIG value) per live real Gate
+_CLAIM_BASE: list[str | None] = [None]  # the GATE_CONFIG that was set before the first claim
+_CLAIM_LOCK = threading.Lock()
+_CLAIM_COUNTER = itertools.count(1)
+
+
+def claim_gate_config(value: str) -> int:
+    """A live real Gate owns GATE_CONFIG: remember what was set before the first Gate, set ours."""
+    gc.collect()  # Gates that are already garbage hand their claim back before this one is taken
+    with _CLAIM_LOCK:
+        if not _CLAIMS:
+            _CLAIM_BASE[0] = os.environ.get("GATE_CONFIG")
+        token = next(_CLAIM_COUNTER)
+        _CLAIMS.append((token, value))
+        os.environ["GATE_CONFIG"] = value
+        return token
+
+
+def release_gate_config(token: int) -> None:
+    """A Gate went away. Only if the variable still holds its value is it touched: the newest
+    remaining Gate's value comes back, or, when none is left, the value from before the first."""
+    with _CLAIM_LOCK:
+        mine = next((v for t, v in _CLAIMS if t == token), None)
+        if mine is None:
+            return
+        _CLAIMS[:] = [(t, v) for t, v in _CLAIMS if t != token]
+        if os.environ.get("GATE_CONFIG") != mine:
+            return
+        if _CLAIMS:
+            os.environ["GATE_CONFIG"] = _CLAIMS[-1][1]
+        elif _CLAIM_BASE[0] is None:
+            del os.environ["GATE_CONFIG"]
+        else:
+            os.environ["GATE_CONFIG"] = _CLAIM_BASE[0]
+
+
 def secret_values() -> list[str]:
     """Key values this process holds, longest first: the env of every declared key name.
 
     Fails closed: an unreadable or unparsable GATE_CONFIG, or config literals that cannot be
     read, raise (so audit() writes nothing), and a failure is never cached."""
-    path = os.environ.get("GATE_CONFIG")
+    # with a live real Gate the variable cannot silently vanish: its config still redacts
+    path = os.environ.get("GATE_CONFIG") or (_CLAIMS[-1][1] if _CLAIMS else None)
     names: list[str] = []
     literals: list[str] = []
     if path:

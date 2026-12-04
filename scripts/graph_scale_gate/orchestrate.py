@@ -40,8 +40,10 @@ from gate_common import (  # noqa: E402
     ROOTS,
     audit,
     build_plan,
+    claim_gate_config,
     digest_of,
     real_barred,
+    release_gate_config,
     secret_variants,
     snapshot_file,
 )
@@ -126,11 +128,6 @@ def resolve_config() -> tuple[list[str], list[str], list[str], Path]:
     literals = sorted({cfg.api_key_default for cfg in settings.providers.values()
                        if getattr(cfg, "api_key_default", None)}, key=len, reverse=True)
     return names, literals, [str(p) for p in paths], trace
-
-
-def _drop_gate_config(value: str) -> None:
-    if os.environ.get("GATE_CONFIG") == value:
-        del os.environ["GATE_CONFIG"]
 
 
 def alive(pid: int) -> bool:
@@ -304,9 +301,8 @@ class Gate:
             self.cfg["short_literal_providers"] = list(_SHORT_LITERALS)
             self.cfg["trace_path"] = str(self.trace)
         if args.dispatch == "real":  # the orchestrator's own audit() must redact too
-            os.environ["GATE_CONFIG"] = self.env["GATE_CONFIG"]
-            # the variable belongs to this Gate: drop it when the Gate goes (never a later one's)
-            weakref.finalize(self, _drop_gate_config, self.env["GATE_CONFIG"])
+            # this live Gate owns GATE_CONFIG; collecting it hands it back
+            weakref.finalize(self, release_gate_config, claim_gate_config(self.env["GATE_CONFIG"]))
             Path(self.env["GATE_CONFIG"]).write_text(json.dumps(self.cfg), encoding="utf-8")
 
     # -- processes -------------------------------------------------------

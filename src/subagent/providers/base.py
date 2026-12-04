@@ -56,6 +56,19 @@ def os_boundary_refusal(driver: str) -> str | None:
     )
 
 
+# CG-1 (owner decisions S208, S210): these drivers are refused in code until
+# they run in a container lane. Read the set through this module at call time;
+# never copy it into another module with `from .base import UNCONTAINED_REFUSED`.
+UNCONTAINED_REFUSED = frozenset({DRIVER_CODEX, DRIVER_GROK})
+
+
+def uncontained_refusal(driver: str) -> str | None:
+    """Why a driver is refused until it runs in a container lane (CG-1), or None."""
+    if driver not in UNCONTAINED_REFUSED:
+        return None
+    return f"the {driver} driver is refused until it runs in a container lane"
+
+
 # Every driver name the config file accepts.
 DRIVERS = (
     DRIVER_CLAUDE, DRIVER_CODEX, DRIVER_DSH, DRIVER_GROK, DRIVER_ANTIGRAVITY,
@@ -196,6 +209,10 @@ class ProviderConfig:
         boundary = os_boundary_refusal(self.driver)
         if boundary:
             return boundary
+        # CG-1: refused whatever `extra["auth"]` says, until a container lane.
+        uncontained = uncontained_refusal(self.driver)
+        if uncontained:
+            return uncontained
         if self.extra.get("auth") == "login":
             return None
         if self.driver != DRIVER_CLAUDE:

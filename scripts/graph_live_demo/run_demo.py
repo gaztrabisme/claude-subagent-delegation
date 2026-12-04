@@ -46,13 +46,20 @@ def _declared_keys() -> tuple[list[str], list[str]]:
     from subagent import config
     # The child gets XDG_CONFIG_HOME only when a user config sits there (see Demo); without it
     # the child reads ~/.config. Resolve under the same view so the demo reads what it reads.
+    # config_paths takes the raw value, so hand it the stripped absolute one, or none at all.
     xdg = os.environ.get("XDG_CONFIG_HOME", "").strip()
-    hidden = bool(xdg) and not (Path(xdg).expanduser() / "subagent" / "config.toml").is_file()
-    saved = os.environ.pop("XDG_CONFIG_HOME", None) if hidden else None
+    has_user_config = bool(xdg) and (Path(xdg).expanduser() / "subagent" / "config.toml").is_file()
+    saved = os.environ.get("XDG_CONFIG_HOME")
+    if has_user_config:
+        os.environ["XDG_CONFIG_HOME"] = os.path.abspath(os.path.expanduser(xdg))
+    else:
+        os.environ.pop("XDG_CONFIG_HOME", None)
     try:
         paths = [Path(os.path.abspath(p)) for p in config.config_paths(None)]
     finally:
-        if saved is not None:
+        if saved is None:
+            os.environ.pop("XDG_CONFIG_HOME", None)
+        else:
             os.environ["XDG_CONFIG_HOME"] = saved
     settings = config.load_paths(paths)
     names = sorted({n for cfg in settings.providers.values() for n in cfg.api_key_envs})

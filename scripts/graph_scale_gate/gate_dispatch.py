@@ -19,7 +19,7 @@ import uuid
 from pathlib import Path
 from typing import Any
 
-from gate_common import REAL_BAR, redact_obj
+from gate_common import REAL_BAR, file_sha256, redact_obj
 
 REPO = Path(__file__).resolve().parents[2]  # the worker runs with cwd=REPO
 
@@ -32,7 +32,7 @@ FAKE_FAIL_FIRST = frozenset({"root-2-r007", "root-1-r015"})  # attempt 1 fails, 
 
 
 def _append_line(path: Path, record: dict[str, Any]) -> None:
-    fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o644)
+    fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW, 0o644)
     try:
         os.write(fd, (json.dumps(redact_obj(record), separators=(",", ":")) + "\n").encode("utf-8"))
     finally:
@@ -64,6 +64,11 @@ class RealDispatcher:
         from subagent.guard.supervisor import Supervisor
         from subagent.runs import Registry
 
+        # a config file that changed since the orchestrator resolved it is refused (names only)
+        for path, digest in (cfg.get("config_sha256") or {}).items():
+            if file_sha256(path) != digest:
+                raise RuntimeError(f"config file {Path(path).name} changed since the gate "
+                                   "resolved it; refusing to start")
         # exactly the files and the trace the orchestrator resolved; no discovery here
         self.settings = dataclasses.replace(
             config.load_paths([Path(p) for p in cfg.get("config_paths") or []]),

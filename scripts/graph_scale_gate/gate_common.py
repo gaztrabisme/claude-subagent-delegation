@@ -6,6 +6,7 @@ fixed word; nothing reads or prints a key or an environment value.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import time
@@ -27,13 +28,21 @@ def lane_queue(lane: str) -> str:
 REAL_BAR = "real mode is barred until package N3f merges (decisions S140)"
 
 
+def file_sha256(path: str | Path) -> str | None:
+    """Hex sha256 of a file's bytes, or None when it does not exist."""
+    try:
+        return hashlib.sha256(Path(path).read_bytes()).hexdigest()
+    except FileNotFoundError:
+        return None
+
+
 def real_barred(cfg: dict[str, Any] | None) -> bool:
     """True when the run config asks for real dispatch, which nothing may start yet."""
     return bool(cfg) and cfg.get("dispatch") == "real"
 
 
 try:
-    from subagent.secrets import secret_variants
+    from subagent.secrets import MIN_SECRET, secret_variants
 except ImportError:  # run as a script from a checkout: the package is under REPO/src
     import sys
     sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "src"))
@@ -101,7 +110,7 @@ def audit(kind: str, **fields: Any) -> None:
     path = os.environ["GATE_AUDIT_LOG"]
     record = redact_obj({"ts": time.time(), "type": kind, **fields})
     line = json.dumps(record, separators=(",", ":")) + "\n"
-    fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o644)
+    fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW, 0o644)
     try:
         os.write(fd, line.encode("utf-8"))
     finally:

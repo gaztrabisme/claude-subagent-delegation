@@ -32,11 +32,13 @@ REPO = HERE.parents[1]
 sys.path.insert(0, str(HERE))
 
 from gate_common import (  # noqa: E402
+    MIN_SECRET,
     PAUSED_WORKFLOW,
     REAL_BAR,
     ROOTS,
     audit,
     build_plan,
+    file_sha256,
     real_barred,
     secret_variants,
 )
@@ -67,6 +69,7 @@ def free_port() -> int:
         return int(s.getsockname()[1])
 
 
+_SHORT_LITERALS: list[str] = []  # provider names whose literal api_key is too short to redact
 _LANE_KEYS: list[str] = []  # api_key_env names of the lane_caps providers (last resolve_config)
 
 
@@ -107,6 +110,10 @@ def resolve_config() -> tuple[list[str], list[str], list[str], Path]:
     lanes = [settings.providers[lane] for lane in GATE_LANES if lane in settings.providers]
     # Only the lane providers' keys go to the worker; a config with none forwards none.
     _LANE_KEYS = sorted({n for c in lanes for n in c.api_key_envs})
+    global _SHORT_LITERALS
+    _SHORT_LITERALS = sorted(name for name, c in settings.providers.items()
+                             if getattr(c, "api_key_default", None)
+                             and len(c.api_key_default.strip()) < MIN_SECRET)
     literals = sorted({cfg.api_key_default for cfg in settings.providers.values()
                        if getattr(cfg, "api_key_default", None)}, key=len, reverse=True)
     return names, literals, [str(p) for p in paths], trace
@@ -212,7 +219,8 @@ class Gate:
         self.args = args
         stamp = time.strftime("%Y%m%d-%H%M%S")
         self.run_dir = (Path(args.run_root) / f"gate-{args.dispatch}-{stamp}").resolve()
-        self.run_dir.mkdir(parents=True)
+        self.run_dir.mkdir(parents=True, mode=0o700)
+        os.chmod(self.run_dir, 0o700)
         self.audit_log = self.run_dir / "audit.jsonl"
         self.port = args.port or free_port()
         self.temporal = os.environ.get("TEMPORAL_BIN") or shutil.which("temporal") or "temporal"
@@ -247,6 +255,9 @@ class Gate:
                                  f"sets itself or runtime variables: {', '.join(clash)}")
             keys = [n for n in lane_declared if os.environ.get(n)]
             self.secrets = secret_variants({os.environ[n] for n in keys} | set(literals))
+            if _SHORT_LITERALS:  # provider names only, never the value
+                print("literal api_key too short to redact, provider(s): "
+                      f"{', '.join(_SHORT_LITERALS)}", flush=True)
             names = list(keys)
             xdg = os.environ.get("XDG_CONFIG_HOME", "").strip()
             if xdg and (Path(xdg).expanduser() / "subagent" / "config.toml").is_file():
@@ -273,6 +284,8 @@ class Gate:
             given = getattr(args, "trace", None)
             self.trace = Path(os.path.abspath(given)) if given else real_trace
             self.cfg["config_paths"] = cfg_paths
+            self.cfg["config_sha256"] = {p: file_sha256(p) for p in cfg_paths}
+            self.cfg["short_literal_providers"] = list(_SHORT_LITERALS)
             self.cfg["trace_path"] = str(self.trace)
         if args.dispatch == "real":  # the orchestrator's own audit() must redact too
             os.environ["GATE_CONFIG"] = self.env["GATE_CONFIG"]
@@ -280,7 +293,9 @@ class Gate:
 
     # -- processes -------------------------------------------------------
     def log(self, name: str) -> Any:
-        return open(self.run_dir / name, "ab")  # noqa: SIM115 - held by the child
+        fd = os.open(self.run_dir / name,
+                     os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+        return os.fdopen(fd, "ab")  # held by the child; a symlinked log raises OSError
 
     def start_server(self, restart: bool) -> None:
         started = time.monotonic()
@@ -395,7 +410,7 @@ class Gate:
         """Copy the worker's output to its log with every passed key value replaced."""
         signal.pthread_sigmask(signal.SIG_BLOCK, _SIGS)  # signals belong to the main thread
         try:
-            with src, open(self.run_dir / name, "ab") as out:
+            with src, self.log(name) as out:
                 for line in iter(src.readline, b""):
                     out.write(self.redact(line))
                     out.flush()
@@ -539,10 +554,24 @@ class Gate:
                 if pattern.search(line):
                     audit("runtime_error", source=name, line=number, detail=line[:300])
 
+    def _scan_targets(self, trace: Path) -> list[Path]:
+        """Every regular file under the run dir (no link followed) except the two databases,
+        plus the audit log and the trace wherever they are."""
+        found: list[Path] = [self.audit_log, trace]
+        skip = ("ledger.sqlite3", "temporal.db")
+        for root, dirs, files in os.walk(self.run_dir, followlinks=False):
+            dirs[:] = [d for d in dirs if not Path(root, d).is_symlink()]
+            for name in files:
+                if name.startswith(skip) or name.endswith(".scrub"):
+                    continue
+                path = Path(root, name)
+                if path not in found:
+                    found.append(path)
+        return found
+
     def report(self, trace: Path) -> int:
         self.ingest_errors()
-        leaked = [p for p in (self.audit_log, trace, self.run_dir / "worker.log")
-                  if self.scrub_file(p)]
+        leaked = [p for p in self._scan_targets(trace) if self.scrub_file(p)]
         print(f"audit log: {self.audit_log}\ntrace: {trace}", flush=True)
         for path in leaked:
             print(f"FAIL: a passed key value is present in {path.name} (outside the run dir; "

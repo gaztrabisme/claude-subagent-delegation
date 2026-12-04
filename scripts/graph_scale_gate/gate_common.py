@@ -12,6 +12,7 @@ import os
 import stat
 import threading
 import time
+from collections.abc import Iterable
 from pathlib import Path
 from typing import Any
 
@@ -113,6 +114,8 @@ def _config_literals(cfg: dict[str, Any]) -> list[str]:
 
 
 _REGISTRY: set[str] = set()  # secrets of every real Gate config of this process; never shrinks
+_REG_NAMES: set[str] = set()  # key names those configs declare, resolved per call
+_REG_PATHS: set[str] = set()  # config.json paths of those Gates
 _REGISTRY_LOCK = threading.Lock()
 
 
@@ -125,21 +128,29 @@ def _config_secrets(path: str) -> set[str]:
     return {os.environ[n] for n in names if os.environ.get(n)} | set(literals)
 
 
-def register_secrets(values: list[str] | set[str]) -> None:
-    """A real Gate hands over the secrets it resolved (from the one verified snapshot): they are
-    redacted for the rest of the process."""
+def register_secrets(values: Iterable[str], names: Iterable[str] = (),
+                     path: str | None = None) -> None:
+    """A real Gate hands over what it resolved from its one verified snapshot: the secrets, every
+    key name its config declares and its config.json path. All stay redacted for the process."""
     with _REGISTRY_LOCK:
         _REGISTRY.update(values)
+        _REG_NAMES.update(names)
+        if path:
+            _REG_PATHS.add(path)
 
 
 def secret_values() -> list[str]:
-    """Key values this process holds, longest first: every registered Gate config plus the
-    current GATE_CONFIG. Fails closed: an unreadable current GATE_CONFIG raises (so audit()
-    writes nothing), and a failure is never cached."""
+    """Key values this process holds, longest first: everything registered (names resolved now)
+    plus the current GATE_CONFIG. An unreadable current GATE_CONFIG raises (so audit() writes
+    nothing) unless a Gate registered that very path; a failure is never cached."""
     path = os.environ.get("GATE_CONFIG")
-    values = _config_secrets(path) if path else set()
     with _REGISTRY_LOCK:
-        values |= _REGISTRY
+        values = set(_REGISTRY) | {os.environ[n] for n in _REG_NAMES if os.environ.get(n)}
+        registered = path in _REG_PATHS
+    if path and registered:  # its secrets are registered; the file itself must still be readable
+        json.loads(Path(path).read_text(encoding="utf-8"))
+    elif path:
+        values |= _config_secrets(path)
     return secret_variants(values)
 
 

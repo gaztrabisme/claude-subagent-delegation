@@ -300,7 +300,8 @@ class Gate:
             self.cfg["trace_path"] = str(self.trace)
         if args.dispatch == "real":  # the orchestrator's own audit() must redact too
             Path(self.env["GATE_CONFIG"]).write_text(json.dumps(self.cfg), encoding="utf-8")
-            register_secrets(self.secrets)  # children get GATE_CONFIG through self.env only
+            # children get GATE_CONFIG through self.env only
+            register_secrets(self.secrets, declared, self.env["GATE_CONFIG"])
 
     # -- processes -------------------------------------------------------
     def log(self, name: str) -> Any:

@@ -14,18 +14,21 @@ refuse() {
 }
 
 # Remove every PYTHON*, DYLD_*, LD_* variable and __PYVENV_LAUNCHER__ (CPython reads the
-# last one even under -I). Names come from `export -p` (a builtin; handles the dash
-# "export N=v" and bash "declare -x N=v" forms); names with odd characters are skipped
-# (they cannot be unset by name, and a shell never imports them).
+# last one even under -I). Names come from `export -p` (a builtin) in the dash form
+# "export N=v" and the bash forms "declare -x N=v", "declare -rx N=v" (any flags).
+# Lines whose name has characters outside [A-Za-z0-9_] are skipped: such names cannot
+# be unset by name (some shells do import them from the parent environment; that gap
+# is recorded in wiki/status/pin1/BUILD-r5-notes.md).
+# Any target that cannot be unset, or remains afterwards, makes the launcher refuse.
 scrub_names() {
   while IFS= read -r _l; do
     case $_l in
       export\ *) _l=${_l#export } ;;
-      declare\ -x\ *) _l=${_l#declare -x } ;;
+      declare\ -*\ *) _l=${_l#declare -* } ;;
       *) continue ;;
     esac
     _n=${_l%%=*}
-    case $_n in *[!A-Za-z0-9_]*) continue ;; esac
+    case $_n in ''|*[!A-Za-z0-9_]*) continue ;; esac
     case $_n in
       PYTHON*|DYLD_*|LD_*|__PYVENV_LAUNCHER__) printf '%s\n' "$_n" ;;
     esac
@@ -33,8 +36,19 @@ scrub_names() {
 }
 
 scrub_env() {
+  IFS=' 	
+'
   _names=$(export -p | scrub_names)
-  for _n in $_names; do unset "$_n"; done
+  while IFS= read -r _n; do
+    [ -n "$_n" ] || continue
+    # A readonly variable makes `unset` fatal to a POSIX shell: probe in a subshell first.
+    ( unset "$_n" ) 2>/dev/null || refuse "cannot remove environment variable $_n"
+    unset "$_n" || refuse "cannot remove environment variable $_n"
+  done <<EOF_NAMES
+$_names
+EOF_NAMES
+  _names=$(export -p | scrub_names)
+  [ -z "$_names" ] || refuse "an interpreter or loader environment variable could not be removed"
   unset _names _n _l
 }
 

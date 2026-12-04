@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import re
 
@@ -15,18 +16,53 @@ _SECRET_PATTERNS = (
 )
 
 
+MIN_SECRET = 4  # shorter values are placeholders; replacing them would corrupt unrelated text
+
+
+def secret_variants(values) -> list[str]:
+    """What to replace for each secret value, longest first: the stripped value, its
+    JSON-escaped form and each non-empty line of a multi-line value. Values (and lines)
+    shorter than MIN_SECRET after stripping are ignored."""
+    out: set[str] = set()
+    for value in values:
+        if not isinstance(value, str):
+            continue
+        stripped = value.strip()
+        if len(stripped) >= MIN_SECRET:
+            out.add(stripped)
+            out.add(json.dumps(stripped)[1:-1])
+        for line in value.splitlines():
+            if len(line.strip()) >= MIN_SECRET:
+                out.add(line.strip())
+                out.add(json.dumps(line.strip())[1:-1])
+    return sorted(out, key=len, reverse=True)
+
+
+class KeyNames(tuple):
+    """Env variable names whose values are secret, plus literal secret values.
+
+    A plain tuple of names works everywhere; `literals` carries `api_key = "..."`
+    values from config, which no environment variable holds.
+    """
+
+    literals: tuple[str, ...] = ()
+
+    def __new__(cls, names=(), literals=()):
+        self = super().__new__(cls, names)
+        self.literals = tuple(literals)
+        return self
+
+
 def redact_secrets(value: str, env_names=()) -> str:
     """Remove configured key values and common bearer/key formats from text."""
     text = str(value)
-    values = sorted(
-        {
-            value.strip()
-            for name in env_names
-            if (value := os.environ.get(name)) and len(value.strip()) >= 4
-        },
-        key=len,
-        reverse=True,
-    )
+    found = {
+        value.strip()
+        for name in env_names
+        if (value := os.environ.get(name)) and len(value.strip()) >= 4
+    }
+    found |= {v.strip() for v in getattr(env_names, "literals", ()) if len(v.strip()) >= 4}
+    values = sorted(found, key=len, reverse=True)
     for secret in values:
         wrapped = re.compile(r"\s*".join(re.escape(char) for char in secret))
         text = wrapped.sub("[REDACTED]", text)

@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import dataclasses
 import json
 import os
 import random
@@ -17,6 +18,10 @@ import time
 import uuid
 from pathlib import Path
 from typing import Any
+
+from gate_common import REAL_BAR, redact_obj
+
+REPO = Path(__file__).resolve().parents[2]  # the worker runs with cwd=REPO
 
 TASK = ("Create a file named ok.txt in the workspace containing exactly the word OK. "
         "Do nothing else.")
@@ -29,7 +34,7 @@ FAKE_FAIL_FIRST = frozenset({"root-2-r007", "root-1-r015"})  # attempt 1 fails, 
 def _append_line(path: Path, record: dict[str, Any]) -> None:
     fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o644)
     try:
-        os.write(fd, (json.dumps(record, separators=(",", ":")) + "\n").encode("utf-8"))
+        os.write(fd, (json.dumps(redact_obj(record), separators=(",", ":")) + "\n").encode("utf-8"))
     finally:
         os.close(fd)
 
@@ -59,11 +64,14 @@ class RealDispatcher:
         from subagent.guard.supervisor import Supervisor
         from subagent.runs import Registry
 
-        self.settings = config.load(Path.cwd())  # same call mcp_server makes at import
+        # exactly the files and the trace the orchestrator resolved; no discovery here
+        self.settings = dataclasses.replace(
+            config.load_paths([Path(p) for p in cfg.get("config_paths") or []]),
+            trace=cfg.get("trace_path"))
         self.registry = Registry(self.settings)
         self.supervisor = Supervisor(self.settings, self.registry, trace=self.registry.trace)
         self.run_dir = Path(cfg["run_dir"])
-        self.trace_path = self.registry.trace.path
+        self.trace_path = Path(cfg["trace_path"]) if cfg.get("trace_path") else None
 
     async def serve_supervisor(self, task_group: Any) -> None:
         """Start the approval socket the worker hooks talk to (mcp_server._lifespan)."""
@@ -105,6 +113,8 @@ class RealDispatcher:
                     "verified": verified}
         except RegistryError:
             return failed
+        except Exception as exc:  # noqa: BLE001 - any failure is a failed run, text redacted
+            return {**failed, "error": redact_obj(f"{type(exc).__name__}: {exc}")}
         finally:
             if agent is not None:
                 with contextlib.suppress(Exception):  # a close failure must not hide the result
@@ -112,12 +122,21 @@ class RealDispatcher:
 
     async def dispatch(self, req: dict[str, Any], attempt: int, cfg: dict[str, Any]
                        ) -> dict[str, Any]:
+        # Real dispatch is barred until N3f: refuse before any Registry call.
+        return {"outcome": "failed", "run_id": None, "cost_usd": 0.0, "verified": False,
+                "error": REAL_BAR}
+
+    async def _dispatch_unbarred(self, req: dict[str, Any], attempt: int, cfg: dict[str, Any]
+                                 ) -> dict[str, Any]:
         stop = threading.Event()
         try:
             return await asyncio.to_thread(self._run_blocking, req, attempt, stop)
         except asyncio.CancelledError:
             stop.set()
             raise
+        except Exception as exc:  # noqa: BLE001 - never let an exception text carry a key
+            return {"outcome": "failed", "run_id": None, "cost_usd": 0.0, "verified": False,
+                    "error": redact_obj(f"{type(exc).__name__}: {exc}")}
 
 
 _real: RealDispatcher | None = None
@@ -130,13 +149,14 @@ def real_dispatcher(cfg: dict[str, Any]) -> RealDispatcher:
     return _real
 
 
-def real_trace_path() -> Path:
-    """The trace file a real run writes, resolved from Settings as Registry does."""
-    from subagent import config
+def _abs_trace(settings: Any) -> Path:
     from subagent.telemetry.trace import open_trace
 
-    settings = config.load(Path.cwd())
-    path = open_trace(settings.trace, settings.session_root).path
+    raw = settings.trace
+    if raw and raw.strip().lower() not in ("off", "0", "false", ""):
+        expanded = Path(raw).expanduser()
+        raw = str(expanded if expanded.is_absolute() else REPO / expanded)
+    path = open_trace(raw, settings.session_root).path
     if path is None:
         raise SystemExit("the subagent trace is off; the gate needs it on")
     return Path(path)

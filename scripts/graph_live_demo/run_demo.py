@@ -25,7 +25,40 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 TERMINAL = {"completed", "failed", "cancelled", "budget_exhausted"}
+_BLOCKED = {signal.SIGTERM, signal.SIGHUP, signal.SIGINT}
+PS_TIMEOUT = 30
+ENV_ALLOW = ("PATH", "HOME", "LANG", "TERM", "TMPDIR", "LC_ALL", "LC_CTYPE", "USER", "LOGNAME",
+             "SHELL", "TZ")
 _CODE = "import sys; from subagent.cli import main; sys.exit(main(sys.argv[1:]))"
+
+
+def _unblock_signals() -> None:
+    signal.pthread_sigmask(signal.SIG_SETMASK, ())
+
+
+def _allow_env() -> dict[str, str]:
+    return {k: os.environ[k] for k in ENV_ALLOW if k in os.environ}
+
+
+def _declared_keys() -> tuple[list[str], list[str]]:
+    """(key names, literal api_key values) from the user config and the SUBAGENT_CONFIG file
+    only (never a repo file)."""
+    from subagent import config
+    # The child gets XDG_CONFIG_HOME only when a user config sits there (see Demo); without it
+    # the child reads ~/.config. Resolve under the same view so the demo reads what it reads.
+    xdg = os.environ.get("XDG_CONFIG_HOME", "").strip()
+    hidden = bool(xdg) and not (Path(xdg).expanduser() / "subagent" / "config.toml").is_file()
+    saved = os.environ.pop("XDG_CONFIG_HOME", None) if hidden else None
+    try:
+        paths = [Path(os.path.abspath(p)) for p in config.config_paths(None)]
+    finally:
+        if saved is not None:
+            os.environ["XDG_CONFIG_HOME"] = saved
+    settings = config.load_paths(paths)
+    names = sorted({n for cfg in settings.providers.values() for n in cfg.api_key_envs})
+    literals = [cfg.api_key_default for cfg in settings.providers.values()
+                if getattr(cfg, "api_key_default", None)]
+    return names, literals
 
 
 def free_port() -> int:
@@ -45,6 +78,33 @@ class Demo:
         self.address = f"127.0.0.1:{free_port()}"
         self.worker_proc: subprocess.Popen | None = None
         self.fake = args.dispatcher == "fake"
+        self.env = _allow_env()
+        self.secrets: list[str] = []
+        if not self.fake:  # registry: the declared provider keys and an absolute config path
+            names, literals = _declared_keys()
+            own = (*ENV_ALLOW, "SUBAGENT_CONFIG", "XDG_CONFIG_HOME")
+            clash = sorted(n for n in names if n in own)
+            if clash:  # names only, never values
+                raise SystemExit("refused: api_key_env names collide with variables the demo "
+                                 f"sets itself: {', '.join(clash)}")
+            named = os.environ.get("SUBAGENT_CONFIG", "").strip()
+            if named:
+                self.env["SUBAGENT_CONFIG"] = os.path.abspath(os.path.expanduser(named))
+                os.environ["SUBAGENT_CONFIG"] = self.env["SUBAGENT_CONFIG"]
+            xdg = os.environ.get("XDG_CONFIG_HOME", "").strip()
+            if xdg and (Path(xdg).expanduser() / "subagent" / "config.toml").is_file():
+                # the child discovers its own config: it must read the files resolved above
+                self.env["XDG_CONFIG_HOME"] = os.path.abspath(os.path.expanduser(xdg))
+            for name in names:
+                if os.environ.get(name):
+                    self.env[name] = os.environ[name]
+            self.secrets = sorted({self.env[n] for n in names if n in self.env} | set(literals),
+                                  key=len, reverse=True)
+
+    def redact(self, text: str) -> str:
+        for secret in self.secrets:  # longest first
+            text = text.replace(secret, "[redacted]")
+        return text
 
     # -- setup -------------------------------------------------------------
     def setup(self) -> None:
@@ -73,13 +133,16 @@ class Demo:
     # -- subprocess helpers ---------------------------------------------------
     def cli(self, *argv: str, check: bool = True) -> dict:
         proc = subprocess.run([sys.executable, "-P", "-c", _CODE, "graph", *argv, "--json"],
-                              cwd=self.project, capture_output=True, text=True, timeout=180)
+                              cwd=self.project, capture_output=True, text=True, timeout=180,
+                              env=self.env)
         try:
             out = json.loads(proc.stdout.strip().splitlines()[-1])
         except (ValueError, IndexError):
             out = {"ok": False, "error": {"code": "no_json", "message": proc.stdout + proc.stderr}}
+        if not out.get("ok") and out.get("error") is not None and self.secrets:
+            out["error"] = json.loads(self.redact(json.dumps(out["error"])))
         if check and not out.get("ok"):
-            raise SystemExit(f"graph {' '.join(argv)} failed: {out.get('error')}")
+            raise SystemExit(self.redact(f"graph {' '.join(argv)} failed: {out.get('error')}"))
         return out
 
     def worker_pids(self) -> list[int]:
@@ -95,12 +158,19 @@ class Demo:
     def start_fake_worker(self) -> None:
         self.cli("server", "start")
         with open(self.run_dir / "worker.log", "ab") as log:
-            self.worker_proc = subprocess.Popen(
-                [sys.executable, "-P", "-c", _CODE, "graph", "worker", "--dispatcher", "fake",
-                 "--fake-script", str(self.fake_script), "--address", self.address,
-                 "--state-dir", str(self.state)],
-                cwd=self.project, stdin=subprocess.DEVNULL, stdout=log,
-                stderr=subprocess.STDOUT, start_new_session=True)
+            # Block signals so none lands between spawn and recording the pid; the child
+            # clears the mask before exec.
+            old = signal.pthread_sigmask(signal.SIG_BLOCK, _BLOCKED)
+            try:
+                self.worker_proc = subprocess.Popen(
+                    [sys.executable, "-P", "-c", _CODE, "graph", "worker", "--dispatcher",
+                     "fake", "--fake-script", str(self.fake_script), "--address", self.address,
+                     "--state-dir", str(self.state)],
+                    cwd=self.project, stdin=subprocess.DEVNULL, stdout=log,
+                    stderr=subprocess.STDOUT, start_new_session=True,
+                    preexec_fn=_unblock_signals, env=self.env)
+            finally:
+                signal.pthread_sigmask(signal.SIG_SETMASK, old)
         deadline = time.time() + 40
         while time.time() < deadline:
             if self.worker_proc.pid in self.worker_pids():
@@ -149,7 +219,7 @@ class Demo:
             raise SystemExit(128 + signum)
 
         previous = {sig: signal.signal(sig, on_signal)
-                    for sig in (signal.SIGTERM, signal.SIGHUP)}
+                    for sig in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT)}
         try:
             return self._run()
         finally:
@@ -192,7 +262,17 @@ class Demo:
             final = self.cli("status", root, "--detail", check=False)
             return self.report(root, final, restart_mid_run, deadline)
         finally:
-            self.cleanup()
+            # Nothing may interrupt cleanup: block, ignore, then run it once. Cleanup sits in
+            # its own finally, so a signal landing before the mask takes effect cannot skip it.
+            try:
+                old = signal.pthread_sigmask(signal.SIG_BLOCK, _BLOCKED)
+                try:
+                    for sig in _BLOCKED:
+                        signal.signal(sig, signal.SIG_IGN)
+                finally:
+                    signal.pthread_sigmask(signal.SIG_SETMASK, old)
+            finally:
+                self.cleanup()
 
     # -- report -------------------------------------------------------------------
     def trace_cost(self, run_ids: set[str]) -> float:
@@ -273,7 +353,11 @@ def main() -> int:
     parser.add_argument("--provider", default="omlx")
     parser.add_argument("--budget", type=float, default=0.50)
     parser.add_argument("--max-minutes", type=float, default=40.0)
-    return Demo(parser.parse_args()).run()
+    args = parser.parse_args()
+    if args.dispatcher == "registry":
+        print("real mode is barred until package N3f merges (decisions S140)", file=sys.stderr)
+        return 2
+    return Demo(args).run()
 
 
 def _toml(value: object) -> str:
@@ -297,8 +381,13 @@ def _alive(pid: int) -> bool:
         os.kill(pid, 0)
     except OSError:
         return False
-    out = subprocess.run(["ps", "-o", "stat=", "-p", str(pid)], capture_output=True,
-                         text=True).stdout.strip()
+    env = {k: os.environ[k] for k in ("PATH", "HOME", "LANG", "TERM", "TMPDIR")
+           if k in os.environ}
+    try:
+        out = subprocess.run(["ps", "-o", "stat=", "-p", str(pid)], capture_output=True,
+                             text=True, timeout=PS_TIMEOUT, env=env).stdout.strip()
+    except subprocess.TimeoutExpired:
+        return True  # unknown: treat as alive so cleanup escalates to SIGKILL
     return bool(out) and not out.startswith("Z")
 
 

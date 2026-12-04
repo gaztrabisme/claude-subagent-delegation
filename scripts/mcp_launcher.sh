@@ -13,6 +13,31 @@ refuse() {
   exit 78
 }
 
+# Remove every PYTHON*, DYLD_*, LD_* variable and __PYVENV_LAUNCHER__ (CPython reads the
+# last one even under -I). Names come from `export -p` (a builtin; handles the dash
+# "export N=v" and bash "declare -x N=v" forms); names with odd characters are skipped
+# (they cannot be unset by name, and a shell never imports them).
+scrub_names() {
+  while IFS= read -r _l; do
+    case $_l in
+      export\ *) _l=${_l#export } ;;
+      declare\ -x\ *) _l=${_l#declare -x } ;;
+      *) continue ;;
+    esac
+    _n=${_l%%=*}
+    case $_n in *[!A-Za-z0-9_]*) continue ;; esac
+    case $_n in
+      PYTHON*|DYLD_*|LD_*|__PYVENV_LAUNCHER__) printf '%s\n' "$_n" ;;
+    esac
+  done
+}
+
+scrub_env() {
+  _names=$(export -p | scrub_names)
+  for _n in $_names; do unset "$_n"; done
+  unset _names _n _l
+}
+
 # 1. Environment file (values are never printed).
 ENV_FILE="${SUBAGENT_ENV_FILE:-$HOME/.config/agent-capabilities/subagent.env}"
 if [ -r "$ENV_FILE" ] && [ -f "$ENV_FILE" ]; then
@@ -23,6 +48,8 @@ if [ -r "$ENV_FILE" ] && [ -f "$ENV_FILE" ]; then
 else
   printf 'subagent-mcp launcher: warning: environment file not readable, continuing without it\n' >&2
 fi
+
+scrub_env
 
 # 2. Session root and pin.
 ROOT="${SUBAGENT_SESSION_ROOT:-$HOME/.subagent/sessions}"
@@ -77,7 +104,7 @@ if not (os.path.isfile(ep) and os.access(ep, os.X_OK)):
     bad("entry point venv/bin/subagent-mcp missing or not executable")
 if nl(ep):
     bad("entry point path contains a newline or carriage return")
-print("OK"); print(commit); print(ep); print(py)
+print("OK"); print(commit); print(ep); print(os.path.join(os.path.realpath(ip), "venv", "bin", "python"))
 '
 OUT=$("$PY" -I -c "$CHECK" "$ROOT" 2>/dev/null) || {
   # Shell builtins only below: nothing here is looked up on PATH.
@@ -98,5 +125,5 @@ EOF_OUT
 # 4. Run the pin.
 SUBAGENT_SERVED_COMMIT="$COMMIT"
 export SUBAGENT_SERVED_COMMIT
-unset PYTHONPATH PYTHONHOME PYTHONSTARTUP PYTHONUSERBASE
+scrub_env
 exec "$PINPY" -I "$ENTRY" "$@"

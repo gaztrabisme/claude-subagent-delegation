@@ -121,7 +121,7 @@ def _gate_cfg(tmp_path, monkeypatch, tag, base_extra=""):
     cfg_file = _config_files(tmp_path, monkeypatch, base_extra)
     monkeypatch.delenv("GATE_CONFIG", raising=False)
     _mod, gate = make_gate(tmp_path, monkeypatch, "real", Shim(), tag)
-    cfg = json.loads(Path(os.environ["GATE_CONFIG"]).read_text())
+    cfg = json.loads((gate.run_dir / "config.json").read_text())  # TCR-N3f-3: the Gate's own file
     return cfg_file, gate, cfg
 
 
@@ -208,9 +208,10 @@ def test_every_config_path_must_have_a_digest(tmp_path, monkeypatch, shape):
 def test_worker_side_literals_are_not_read_from_an_unverified_file(tmp_path, monkeypatch):
     """gate_common's _config_literals loads config_paths for the worker's redactor: a changed file is refused
     (fail closed), never silently read."""
-    cfg_file, _gate, cfg = _gate_cfg(tmp_path, monkeypatch, "c1")
+    cfg_file, gate, cfg = _gate_cfg(tmp_path, monkeypatch, "c1")
     cfg_file.write_text(cfg_file.read_text() + _provider("late", LIT_B))
-    monkeypatch.setenv("GATE_CONFIG", os.environ["GATE_CONFIG"])
+    # TCR-N3f-3: this test plays the worker, whose GATE_CONFIG is the Gate's own file (a Gate no longer sets the parent's)
+    monkeypatch.setenv("GATE_CONFIG", str(gate.run_dir / "config.json"))
     monkeypatch.setenv("GATE_AUDIT_LOG", str(tmp_path / "w-audit.jsonl"))
     common = _fresh(monkeypatch, "gate_common", "c1")
     with pytest.raises(Exception):  # noqa: B017,PT011

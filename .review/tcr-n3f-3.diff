@@ -1,0 +1,190 @@
+diff --git a/tests/graph_gate/n3f/test_n3f.py b/tests/graph_gate/n3f/test_n3f.py
+index 63791f0..2b252e2 100644
+--- a/tests/graph_gate/n3f/test_n3f.py
++++ b/tests/graph_gate/n3f/test_n3f.py
+@@ -92,7 +92,7 @@ def _real_gate(tmp_path, monkeypatch, tag, values=None):
+     setup_env(tmp_path, monkeypatch, values or {KEY: "n3f-key-value-2b3c4d5e"})
+     monkeypatch.delenv("GATE_CONFIG", raising=False)
+     mod, gate = make_gate(tmp_path, monkeypatch, "real", Shim(), tag)
+-    cfg_file = Path(os.environ["GATE_CONFIG"])
++    cfg_file = gate.run_dir / "config.json"  # TCR-N3f-3: the Gate's own file, not the parent's GATE_CONFIG
+     return mod, gate, json.loads(cfg_file.read_text())
+ 
+ 
+@@ -222,7 +222,7 @@ def test_skipped_short_literal_is_reported_by_provider_name_never_by_value(tmp_p
+     monkeypatch.delenv("GATE_CONFIG", raising=False)
+     _mod, gate = make_gate(tmp_path, monkeypatch, "real", Shim(), "l1")
+     seen = "".join(capsys.readouterr())
+-    for path in (gate.audit_log, Path(os.environ["GATE_CONFIG"])):
++    for path in (gate.audit_log, gate.run_dir / "config.json"):  # TCR-N3f-3: the Gate's own file
+         if path.exists():
+             seen += path.read_text()
+     assert "localprov" in seen, "the provider whose literal key was skipped is not named anywhere"
+diff --git a/tests/graph_gate/n3f_r2/test_n3f_r2.py b/tests/graph_gate/n3f_r2/test_n3f_r2.py
+index 2f7564b..9cd00ff 100644
+--- a/tests/graph_gate/n3f_r2/test_n3f_r2.py
++++ b/tests/graph_gate/n3f_r2/test_n3f_r2.py
+@@ -121,7 +121,7 @@ def _gate_cfg(tmp_path, monkeypatch, tag, base_extra=""):
+     cfg_file = _config_files(tmp_path, monkeypatch, base_extra)
+     monkeypatch.delenv("GATE_CONFIG", raising=False)
+     _mod, gate = make_gate(tmp_path, monkeypatch, "real", Shim(), tag)
+-    cfg = json.loads(Path(os.environ["GATE_CONFIG"]).read_text())
++    cfg = json.loads((gate.run_dir / "config.json").read_text())  # TCR-N3f-3: the Gate's own file
+     return cfg_file, gate, cfg
+ 
+ 
+@@ -208,9 +208,10 @@ def test_every_config_path_must_have_a_digest(tmp_path, monkeypatch, shape):
+ def test_worker_side_literals_are_not_read_from_an_unverified_file(tmp_path, monkeypatch):
+     """gate_common's _config_literals loads config_paths for the worker's redactor: a changed file is refused
+     (fail closed), never silently read."""
+-    cfg_file, _gate, cfg = _gate_cfg(tmp_path, monkeypatch, "c1")
++    cfg_file, gate, cfg = _gate_cfg(tmp_path, monkeypatch, "c1")
+     cfg_file.write_text(cfg_file.read_text() + _provider("late", LIT_B))
+-    monkeypatch.setenv("GATE_CONFIG", os.environ["GATE_CONFIG"])
++    # TCR-N3f-3: this test plays the worker, whose GATE_CONFIG is the Gate's own file (a Gate no longer sets the parent's)
++    monkeypatch.setenv("GATE_CONFIG", str(gate.run_dir / "config.json"))
+     monkeypatch.setenv("GATE_AUDIT_LOG", str(tmp_path / "w-audit.jsonl"))
+     common = _fresh(monkeypatch, "gate_common", "c1")
+     with pytest.raises(Exception):  # noqa: B017,PT011
+diff --git a/tests/graph_gate/n3f_r3/test_n3f_r3.py b/tests/graph_gate/n3f_r3/test_n3f_r3.py
+index cd75551..580cbb9 100644
+--- a/tests/graph_gate/n3f_r3/test_n3f_r3.py
++++ b/tests/graph_gate/n3f_r3/test_n3f_r3.py
+@@ -53,23 +53,34 @@ def _collect():
+ def test_a_value_set_before_the_gate_is_restored_when_it_is_collected(tmp_path, env):
+     os.environ["GATE_CONFIG"] = OUTER
+     mod, gate = _gate(tmp_path, None, "r1")
+-    assert os.environ["GATE_CONFIG"] == str(gate.run_dir / "config.json"), "a live Gate must own GATE_CONFIG"
++    # TCR-N3f-3: was "a live Gate owns GATE_CONFIG" and "collecting restores it". D-r5: a Gate never touches the
++    # parent's variable, so it is unchanged while the Gate lives and after it is collected; the children's value
++    # comes through Gate.env. (Redaction while the Gate lives and after collection is pinned in n3f_r5.)
++    assert os.environ["GATE_CONFIG"] == OUTER, "a live Gate changed the parent's GATE_CONFIG"
++    assert gate.env["GATE_CONFIG"] == str(gate.run_dir / "config.json"), "the children lost their GATE_CONFIG"
+     del gate, mod
+     _collect()
+     assert os.environ.get("GATE_CONFIG") == OUTER, \
+-        "collecting the Gate did not restore the GATE_CONFIG that was set before it"
++        "collecting the Gate changed the GATE_CONFIG that was set before it"
+ 
+ 
+-def test_collecting_one_gate_keeps_the_config_of_another_live_gate(tmp_path, env):
++def test_collecting_one_gate_keeps_the_config_of_another_live_gate(tmp_path, env, monkeypatch):
++    # TCR-N3f-3: was "GATE_CONFIG follows the newest live Gate, survives B's collection, is gone after A's". D-r5:
++    # no Gate sets the variable, so it stays absent throughout, and the property that mattered (live Gate A's key
++    # is still redacted after Gate B is collected) is asserted on the audit record instead of on the variable.
+     os.environ.pop("GATE_CONFIG", None)
+-    _mod_a, gate_a = _gate(tmp_path, None, "r2a", sub="a")
+-    path_a = str(gate_a.run_dir / "config.json")
++    log = tmp_path / "r3-audit.jsonl"
++    monkeypatch.setenv("GATE_AUDIT_LOG", str(log))
++    mod_a, gate_a = _gate(tmp_path, None, "r2a", sub="a")
+     mod_b, gate_b = _gate(tmp_path, None, "r2b", sub="b")
+-    assert os.environ["GATE_CONFIG"] == str(gate_b.run_dir / "config.json")
++    assert "GATE_CONFIG" not in os.environ, "a Gate set the parent's GATE_CONFIG"
+     del gate_b, mod_b
+     _collect()
+-    assert os.environ.get("GATE_CONFIG") == path_a, \
+-        "collecting Gate B removed or replaced the GATE_CONFIG that live Gate A relies on"
++    assert "GATE_CONFIG" not in os.environ, "collecting Gate B set the parent's GATE_CONFIG"
++    mod_a.audit("note", detail=f"provider said {KEYVAL}")
++    written = log.read_text()
++    assert "provider said" in written, "the audit record was not written"
++    assert KEYVAL not in written, "collecting Gate B stopped live Gate A's key from being redacted"
+     del gate_a
+     _collect()
+     assert "GATE_CONFIG" not in os.environ, "the last Gate to go left a value that nothing owns"
+diff --git a/tests/graph_gate/n3f_r4/test_n3f_r4.py b/tests/graph_gate/n3f_r4/test_n3f_r4.py
+index 3ee3724..808c0d9 100644
+--- a/tests/graph_gate/n3f_r4/test_n3f_r4.py
++++ b/tests/graph_gate/n3f_r4/test_n3f_r4.py
+@@ -1,6 +1,7 @@
+ """N3f round 4: secret_values() redacts with the union of every config it may need (spec: SPEC.md)."""
+ from __future__ import annotations
+ 
++import gc
+ import json
+ import os
+ import sys
+@@ -71,8 +72,9 @@ def _audit_record(tmp_path: Path, **fields) -> str:
+ 
+ def test_the_older_live_gates_literal_is_redacted(tmp_path, monkeypatch):
+     gate_a = _gate(tmp_path, monkeypatch, "a", LIT_A)
+-    gate_b = _gate(tmp_path, monkeypatch, "b", LIT_B)
+-    assert os.environ["GATE_CONFIG"] == str(gate_b.run_dir / "config.json")
++    _gate_b = _gate(tmp_path, monkeypatch, "b", LIT_B)
++    # TCR-N3f-3: was "GATE_CONFIG is the newest Gate's"; D-r5: a Gate never sets the parent's variable.
++    assert "GATE_CONFIG" not in os.environ, "a Gate set the parent's GATE_CONFIG"
+     text = _audit_record(tmp_path, detail=f"A said {LIT_A}, B said {LIT_B}")
+     assert LIT_B not in text, "the newest Gate's own literal was not redacted"
+     assert LIT_A not in text, "the older live Gate's literal was not redacted (only the newest claim is read)"
+@@ -90,20 +92,23 @@ def _hand_config(tmp_path: Path, name: str, env_name: str) -> str:
+ 
+ 
+ def test_a_value_set_between_two_claims_is_not_lost_when_they_are_released(tmp_path, monkeypatch):
+-    for env_name, value in (("N3F4_ENV_A", VAL_A), ("N3F4_ENV_B", VAL_B), ("N3F4_ENV_X", VAL_X)):
+-        monkeypatch.setenv(env_name, value)
+-    path_a = _hand_config(tmp_path, "a", "N3F4_ENV_A")
+-    path_b = _hand_config(tmp_path, "b", "N3F4_ENV_B")
++    # TCR-N3f-3: the claim stack (claim_gate_config/release_gate_config) is removed by D-r5. The same situation, an
++    # outer harness setting its own config while Gates come and go, is built with real Gates, and the weak
++    # "redacted or still in GATE_CONFIG" is now both: X is redacted AND the variable still holds X, after each step.
++    monkeypatch.setenv("N3F4_ENV_X", VAL_X)
+     path_x = _hand_config(tmp_path, "x", "N3F4_ENV_X")
+-    common = _common()
+-    token_a = common.claim_gate_config(path_a)
++    gate_a = _gate(tmp_path, monkeypatch, "a", LIT_A)
+     os.environ["GATE_CONFIG"] = path_x  # an outer harness sets its own config while Gate A is live
+-    token_b = common.claim_gate_config(path_b)
+-    for step, token in (("B released", token_b), ("A released", token_a)):
+-        common.release_gate_config(token)
+-        redacted = VAL_X not in _audit_record(tmp_path, detail=f"x {VAL_X}")
+-        assert redacted or os.environ.get("GATE_CONFIG") == path_x, (
+-            f"after {step}, the externally set config X is neither redacting nor still in GATE_CONFIG")
++    gate_b = _gate(tmp_path, monkeypatch, "b", LIT_B)
++    for step, victim in (("B released", "b"), ("A released", "a")):
++        if victim == "b":
++            del gate_b
++        else:
++            del gate_a
++        for _ in range(3):
++            gc.collect()
++        assert VAL_X not in _audit_record(tmp_path, detail=f"x {VAL_X}"), f"after {step}, X is not redacted"
++        assert os.environ.get("GATE_CONFIG") == path_x, f"after {step}, GATE_CONFIG no longer holds X"
+ 
+ 
+ # ---- (3) a vanished GATE_CONFIG with two live Gates redacts both -----------------------------------------------------
+@@ -121,9 +126,15 @@ def test_with_two_live_gates_and_no_variable_both_keys_are_redacted(tmp_path, mo
+ 
+ 
+ def test_an_unreadable_config_among_the_live_claims_writes_nothing(tmp_path, monkeypatch):
+-    gate_a = _gate(tmp_path, monkeypatch, "a", LIT_A)
++    # TCR-N3f-3: was "a live Gate's deleted config.json makes audit() raise". D-r5 reads a Gate's config once at
++    # registration, so that is no longer asserted (n3f_r5 pins the opposite: it does not raise). The meaning that
++    # stays, fail closed on an unreadable config, moves to the CURRENT GATE_CONFIG: deleted, audit() raises and
++    # writes nothing.
++    _gate_a = _gate(tmp_path, monkeypatch, "a", LIT_A)
+     _gate_b = _gate(tmp_path, monkeypatch, "b", LIT_B)
+-    (gate_a.run_dir / "config.json").unlink()  # the older Gate's config can no longer be read
++    current = Path(_hand_config(tmp_path, "cur", "N3F4_ENV_X"))
++    os.environ["GATE_CONFIG"] = str(current)
++    current.unlink()  # the config the process currently points at can no longer be read
+     log = tmp_path / "r4-audit.jsonl"
+     log.unlink(missing_ok=True)
+     os.environ["GATE_AUDIT_LOG"] = str(log)
+diff --git a/tests/graph_gate/n3port/test_n3port.py b/tests/graph_gate/n3port/test_n3port.py
+index 588252c..626198e 100644
+--- a/tests/graph_gate/n3port/test_n3port.py
++++ b/tests/graph_gate/n3port/test_n3port.py
+@@ -350,8 +350,10 @@ def test_orchestrator_process_has_gate_config_so_its_audit_redacts(tmp_path, mon
+     monkeypatch.delenv("GATE_CONFIG", raising=False)
+     mod, gate = make_gate(tmp_path, monkeypatch, "real", Shim(), "d3")
+     (gate.run_dir / "config.json").write_text(json.dumps(gate.cfg))
+-    assert os.environ.get("GATE_CONFIG") == str(gate.run_dir / "config.json"), \
+-        "the orchestrator's own process has no GATE_CONFIG, so its audit() cannot redact"
++    # TCR-N3f-3: a Gate no longer writes the parent's GATE_CONFIG; its children get it through Gate.env, and the
++    # orchestrator's own audit() redacts through the registry (asserted below, unchanged).
++    assert "GATE_CONFIG" not in os.environ, "the Gate changed the parent's GATE_CONFIG"
++    assert gate.env["GATE_CONFIG"] == str(gate.run_dir / "config.json"), "the children lost their GATE_CONFIG"
+     monkeypatch.setenv("N3P_KEY", VAL)
+     mod.audit("note", detail=f"provider said {VAL}")
+     assert VAL.encode() not in gate.audit_log.read_bytes()

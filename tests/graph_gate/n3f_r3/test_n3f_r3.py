@@ -53,23 +53,34 @@ def _collect():
 def test_a_value_set_before_the_gate_is_restored_when_it_is_collected(tmp_path, env):
     os.environ["GATE_CONFIG"] = OUTER
     mod, gate = _gate(tmp_path, None, "r1")
-    assert os.environ["GATE_CONFIG"] == str(gate.run_dir / "config.json"), "a live Gate must own GATE_CONFIG"
+    # TCR-N3f-3: was "a live Gate owns GATE_CONFIG" and "collecting restores it". D-r5: a Gate never touches the
+    # parent's variable, so it is unchanged while the Gate lives and after it is collected; the children's value
+    # comes through Gate.env. (Redaction while the Gate lives and after collection is pinned in n3f_r5.)
+    assert os.environ["GATE_CONFIG"] == OUTER, "a live Gate changed the parent's GATE_CONFIG"
+    assert gate.env["GATE_CONFIG"] == str(gate.run_dir / "config.json"), "the children lost their GATE_CONFIG"
     del gate, mod
     _collect()
     assert os.environ.get("GATE_CONFIG") == OUTER, \
-        "collecting the Gate did not restore the GATE_CONFIG that was set before it"
+        "collecting the Gate changed the GATE_CONFIG that was set before it"
 
 
-def test_collecting_one_gate_keeps_the_config_of_another_live_gate(tmp_path, env):
+def test_collecting_one_gate_keeps_the_config_of_another_live_gate(tmp_path, env, monkeypatch):
+    # TCR-N3f-3: was "GATE_CONFIG follows the newest live Gate, survives B's collection, is gone after A's". D-r5:
+    # no Gate sets the variable, so it stays absent throughout, and the property that mattered (live Gate A's key
+    # is still redacted after Gate B is collected) is asserted on the audit record instead of on the variable.
     os.environ.pop("GATE_CONFIG", None)
-    _mod_a, gate_a = _gate(tmp_path, None, "r2a", sub="a")
-    path_a = str(gate_a.run_dir / "config.json")
+    log = tmp_path / "r3-audit.jsonl"
+    monkeypatch.setenv("GATE_AUDIT_LOG", str(log))
+    mod_a, gate_a = _gate(tmp_path, None, "r2a", sub="a")
     mod_b, gate_b = _gate(tmp_path, None, "r2b", sub="b")
-    assert os.environ["GATE_CONFIG"] == str(gate_b.run_dir / "config.json")
+    assert "GATE_CONFIG" not in os.environ, "a Gate set the parent's GATE_CONFIG"
     del gate_b, mod_b
     _collect()
-    assert os.environ.get("GATE_CONFIG") == path_a, \
-        "collecting Gate B removed or replaced the GATE_CONFIG that live Gate A relies on"
+    assert "GATE_CONFIG" not in os.environ, "collecting Gate B set the parent's GATE_CONFIG"
+    mod_a.audit("note", detail=f"provider said {KEYVAL}")
+    written = log.read_text()
+    assert "provider said" in written, "the audit record was not written"
+    assert KEYVAL not in written, "collecting Gate B stopped live Gate A's key from being redacted"
     del gate_a
     _collect()
     assert "GATE_CONFIG" not in os.environ, "the last Gate to go left a value that nothing owns"

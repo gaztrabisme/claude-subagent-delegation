@@ -92,7 +92,7 @@ def _real_gate(tmp_path, monkeypatch, tag, values=None):
     setup_env(tmp_path, monkeypatch, values or {KEY: "n3f-key-value-2b3c4d5e"})
     monkeypatch.delenv("GATE_CONFIG", raising=False)
     mod, gate = make_gate(tmp_path, monkeypatch, "real", Shim(), tag)
-    cfg_file = Path(os.environ["GATE_CONFIG"])
+    cfg_file = gate.run_dir / "config.json"  # TCR-N3f-3: the Gate's own file, not the parent's GATE_CONFIG
     return mod, gate, json.loads(cfg_file.read_text())
 
 
@@ -222,7 +222,7 @@ def test_skipped_short_literal_is_reported_by_provider_name_never_by_value(tmp_p
     monkeypatch.delenv("GATE_CONFIG", raising=False)
     _mod, gate = make_gate(tmp_path, monkeypatch, "real", Shim(), "l1")
     seen = "".join(capsys.readouterr())
-    for path in (gate.audit_log, Path(os.environ["GATE_CONFIG"])):
+    for path in (gate.audit_log, gate.run_dir / "config.json"):  # TCR-N3f-3: the Gate's own file
         if path.exists():
             seen += path.read_text()
     assert "localprov" in seen, "the provider whose literal key was skipped is not named anywhere"

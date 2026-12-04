@@ -1,6 +1,7 @@
 """N3f round 4: secret_values() redacts with the union of every config it may need (spec: SPEC.md)."""
 from __future__ import annotations
 
+import gc
 import json
 import os
 import sys
@@ -71,8 +72,9 @@ def _audit_record(tmp_path: Path, **fields) -> str:
 
 def test_the_older_live_gates_literal_is_redacted(tmp_path, monkeypatch):
     gate_a = _gate(tmp_path, monkeypatch, "a", LIT_A)
-    gate_b = _gate(tmp_path, monkeypatch, "b", LIT_B)
-    assert os.environ["GATE_CONFIG"] == str(gate_b.run_dir / "config.json")
+    _gate_b = _gate(tmp_path, monkeypatch, "b", LIT_B)
+    # TCR-N3f-3: was "GATE_CONFIG is the newest Gate's"; D-r5: a Gate never sets the parent's variable.
+    assert "GATE_CONFIG" not in os.environ, "a Gate set the parent's GATE_CONFIG"
     text = _audit_record(tmp_path, detail=f"A said {LIT_A}, B said {LIT_B}")
     assert LIT_B not in text, "the newest Gate's own literal was not redacted"
     assert LIT_A not in text, "the older live Gate's literal was not redacted (only the newest claim is read)"
@@ -90,20 +92,23 @@ def _hand_config(tmp_path: Path, name: str, env_name: str) -> str:
 
 
 def test_a_value_set_between_two_claims_is_not_lost_when_they_are_released(tmp_path, monkeypatch):
-    for env_name, value in (("N3F4_ENV_A", VAL_A), ("N3F4_ENV_B", VAL_B), ("N3F4_ENV_X", VAL_X)):
-        monkeypatch.setenv(env_name, value)
-    path_a = _hand_config(tmp_path, "a", "N3F4_ENV_A")
-    path_b = _hand_config(tmp_path, "b", "N3F4_ENV_B")
+    # TCR-N3f-3: the claim stack (claim_gate_config/release_gate_config) is removed by D-r5. The same situation, an
+    # outer harness setting its own config while Gates come and go, is built with real Gates, and the weak
+    # "redacted or still in GATE_CONFIG" is now both: X is redacted AND the variable still holds X, after each step.
+    monkeypatch.setenv("N3F4_ENV_X", VAL_X)
     path_x = _hand_config(tmp_path, "x", "N3F4_ENV_X")
-    common = _common()
-    token_a = common.claim_gate_config(path_a)
+    gate_a = _gate(tmp_path, monkeypatch, "a", LIT_A)
     os.environ["GATE_CONFIG"] = path_x  # an outer harness sets its own config while Gate A is live
-    token_b = common.claim_gate_config(path_b)
-    for step, token in (("B released", token_b), ("A released", token_a)):
-        common.release_gate_config(token)
-        redacted = VAL_X not in _audit_record(tmp_path, detail=f"x {VAL_X}")
-        assert redacted or os.environ.get("GATE_CONFIG") == path_x, (
-            f"after {step}, the externally set config X is neither redacting nor still in GATE_CONFIG")
+    gate_b = _gate(tmp_path, monkeypatch, "b", LIT_B)
+    for step, victim in (("B released", "b"), ("A released", "a")):
+        if victim == "b":
+            del gate_b
+        else:
+            del gate_a
+        for _ in range(3):
+            gc.collect()
+        assert VAL_X not in _audit_record(tmp_path, detail=f"x {VAL_X}"), f"after {step}, X is not redacted"
+        assert os.environ.get("GATE_CONFIG") == path_x, f"after {step}, GATE_CONFIG no longer holds X"
 
 
 # ---- (3) a vanished GATE_CONFIG with two live Gates redacts both -----------------------------------------------------
@@ -121,9 +126,15 @@ def test_with_two_live_gates_and_no_variable_both_keys_are_redacted(tmp_path, mo
 
 
 def test_an_unreadable_config_among_the_live_claims_writes_nothing(tmp_path, monkeypatch):
-    gate_a = _gate(tmp_path, monkeypatch, "a", LIT_A)
+    # TCR-N3f-3: was "a live Gate's deleted config.json makes audit() raise". D-r5 reads a Gate's config once at
+    # registration, so that is no longer asserted (n3f_r5 pins the opposite: it does not raise). The meaning that
+    # stays, fail closed on an unreadable config, moves to the CURRENT GATE_CONFIG: deleted, audit() raises and
+    # writes nothing.
+    _gate_a = _gate(tmp_path, monkeypatch, "a", LIT_A)
     _gate_b = _gate(tmp_path, monkeypatch, "b", LIT_B)
-    (gate_a.run_dir / "config.json").unlink()  # the older Gate's config can no longer be read
+    current = Path(_hand_config(tmp_path, "cur", "N3F4_ENV_X"))
+    os.environ["GATE_CONFIG"] = str(current)
+    current.unlink()  # the config the process currently points at can no longer be read
     log = tmp_path / "r4-audit.jsonl"
     log.unlink(missing_ok=True)
     os.environ["GATE_AUDIT_LOG"] = str(log)

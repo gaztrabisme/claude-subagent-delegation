@@ -70,7 +70,9 @@ def test_scrub_temp_is_0600_and_does_not_follow_symlink(tmp_path, monkeypatch):
 
 
 def test_scrub_runs_only_after_shutdown_completed(tmp_path, monkeypatch):
-    _, gate = _gate(tmp_path, monkeypatch, "order")
+    mod, gate = _gate(tmp_path, monkeypatch, "order")
+    # The bar is lifted only to exercise the post-bar paths; tests/graph_gate/n3port pins the default.
+    monkeypatch.setattr(mod, "real_barred", lambda cfg: False)
     order = []
 
     def boom(*a, **k):

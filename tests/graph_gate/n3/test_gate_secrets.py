@@ -114,6 +114,8 @@ def test_real_run_writes_no_key_value_anywhere(tmp_path, monkeypatch, capsys):
     try:
         mod, gate = make_gate(tmp_path, monkeypatch, "real", shim, "t4")
         _patch_run(mod, monkeypatch)
+        # The bar is lifted only to exercise the post-bar paths; tests/graph_gate/n3port pins the default.
+        monkeypatch.setattr(mod, "real_barred", lambda cfg: False)
         gate.run()
         for p in shim.real:
             p.wait(20)

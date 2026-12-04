@@ -91,6 +91,8 @@ def _clean(env, where):
 @pytest.mark.parametrize("dispatch", ["fake", "real"])
 def test_report_ps_and_signal_children_get_clean_env(tmp_path, monkeypatch, parent_env, dispatch):
     mod, gate, rec = _gate(tmp_path, monkeypatch, dispatch)
+    # The bar is lifted only to exercise the post-bar paths; tests/graph_gate/n3port pins the default.
+    monkeypatch.setattr(mod, "real_barred", lambda cfg: False)
     monkeypatch.setattr(mod, "wait_for", lambda *a, **k: None)
     monkeypatch.setattr(mod, "stop", lambda *a, **k: None)
     monkeypatch.setattr(mod, "_killpg", lambda *a, **k: None)

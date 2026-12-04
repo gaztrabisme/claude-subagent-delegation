@@ -35,7 +35,7 @@ ALLOWLIST: dict[tuple[str, str], str] = {
         "(the behaviour tests cover them)",
     ("src/subagent/config.py", "_provider"):
         "float(_num(...)) around the run_timeout, idle_timeout and no_progress knobs",
-    ("src/subagent/config.py", "load"):
+    ("src/subagent/config.py", "load_paths"):
         "float(_num(...)) around timeout, backoff, sampling and ratio knobs",
 }
 

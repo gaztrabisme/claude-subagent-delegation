@@ -21,10 +21,10 @@ ALLOWLIST: dict[tuple[str, str, str], str] = {
      "int(self.summary_tokens * self.chars_per_token)"):
         "characters allowed for a summary: a configuration knob (a count times a ratio), "
         "not a cost, credit or token amount read from a trace or a price",
-    ("src/subagent/config.py", "load", "summary_tokens=int(_int(core, \"summary_tokens\", 2000))"):
+    ("src/subagent/config.py", "load_paths", "summary_tokens=int(_int(core, \"summary_tokens\", 2000))"):
         "the summary-length knob of [core], already read by the config's typed integer getter; "
         "a setting, not an amount",
-    ("src/subagent/config.py", "load", "chars_per_token=float(_num(core, \"chars_per_token\", 3.5))"):
+    ("src/subagent/config.py", "load_paths", "chars_per_token=float(_num(core, \"chars_per_token\", 3.5))"):
         "the characters-per-token ratio of [core], read by the config's typed knob getter; "
         "a setting, not an amount",
 }
@@ -110,9 +110,9 @@ def test_allowlist_names_no_amount_reader():
 
 
 def test_a_waiver_covers_one_line_not_the_function():
-    # config.load holds two waived lines; a third flagged line in the same function is not waived
-    hits = [h for h in scan_all() if (h.file, h.qualname) == ("src/subagent/config.py", "load")]
-    other = Hit("src/subagent/config.py", "load", "int-call", 1, "usd = int(cost_value)", "int(cost_value)")
+    # config.load_paths holds two waived lines; a third flagged line in the same function is not waived
+    hits = [h for h in scan_all() if (h.file, h.qualname) == ("src/subagent/config.py", "load_paths")]
+    other = Hit("src/subagent/config.py", "load_paths", "int-call", 1, "usd = int(cost_value)", "int(cost_value)")
     assert all(_waived(h) for h in hits)
     assert not _waived(other)
 

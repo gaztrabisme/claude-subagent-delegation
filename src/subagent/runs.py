@@ -1075,7 +1075,10 @@ class Agent:
         self.agent_id = agent_id
         self.approval_key = approval_key
         self.name = name
-        self.workspace = workspace
+        # One canonical workspace per agent: every guard rule and child path is
+        # judged against the directory the caller actually named, however it was
+        # spelled (symlinked parent, trailing slash, `.`/`..`, leading `//`).
+        self.workspace = Path(os.path.realpath(str(workspace)))
         self.model = model
         self.settings = settings
         self._on_close = on_close
@@ -1125,7 +1128,7 @@ class Agent:
 
         Called only by the delegate entry points; every other agent starts with no grant.
         """
-        state = Path(self.workspace).absolute() / ".subagent"
+        state = Path(os.path.realpath(str(self.workspace))) / ".subagent"
         self.guard_context["state_allow"] = [
             str(state / "result.json"),
             str(state / "test_change_request.md"),

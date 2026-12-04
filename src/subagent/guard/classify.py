@@ -639,6 +639,14 @@ def _inside_both(path: Path, root: Path) -> bool:
     return _inside_logically(path, root) and inside(path, root)
 
 
+def _canonical_spelling(path: Path) -> Path:
+    """Collapse a leading `//` (POSIX leaves exactly two slashes implementation-defined)."""
+    text = str(path)
+    if text.startswith("//"):
+        return Path("/" + text.lstrip("/"))
+    return path
+
+
 def _resolve(word: str, base: Path) -> Path:
     """`word` as a file tool would name it, relative to `base`.
 
@@ -649,7 +657,9 @@ def _resolve(word: str, base: Path) -> Path:
         path = Path(word).expanduser()
     except RuntimeError:
         path = Path(word)
-    return path if path.is_absolute() else base / path
+    if path.is_absolute():
+        return _canonical_spelling(path)
+    return base / path
 
 
 def _unresolvable(word: str) -> bool:
@@ -1472,10 +1482,16 @@ def _under_folded(path: Path, roots: frozenset[Path]) -> bool:
     """True when `path` sits under any `root`, case-folded, textually or resolved."""
     if not roots:
         return False
-    candidates = [Path(os.path.normpath(str(path)))]
+    candidates = [_canonical_spelling(Path(os.path.normpath(str(path))))]
     with suppress(OSError, RuntimeError):
-        candidates.append(path.resolve())
-    root_parts = [_folded_parts(root) for root in roots]
+        candidates.append(_canonical_spelling(path.resolve()))
+    root_parts = []
+    for root in roots:
+        root_parts.append(_folded_parts(_canonical_spelling(root)))
+        with suppress(OSError, RuntimeError):
+            # A root may itself be a symlinked spelling of the workspace (or of
+            # a protected test), so compare its real path as well as it is given.
+            root_parts.append(_folded_parts(_canonical_spelling(root.resolve())))
     for candidate in candidates:
         parts = _folded_parts(candidate)
         if any(len(parts) >= len(rp) and parts[: len(rp)] == rp for rp in root_parts):
@@ -1490,12 +1506,30 @@ def _guard_rules(
 
     The context keys are absolute paths; anything relative resolves against the
     workspace. Without a context no rule fires.
+
+    The workspace may be named through a symlink, a trailing slash, `.`/`..` or
+    a leading `//`. Every rule is kept against both the spelling it was given
+    and that spelling's real path, so a target named through either one lands on
+    the same rule.
     """
-    state_root = frozenset({workspace / STATE_DIR_NAME})
+    roots = {_canonical_spelling(workspace)}
+    with suppress(OSError, RuntimeError):
+        roots.add(_canonical_spelling(Path(os.path.realpath(str(workspace)))))
+    state_root = frozenset(root / STATE_DIR_NAME for root in roots)
     if not context:
         return frozenset(), frozenset(), state_root
-    protected = frozenset(_resolve(str(p), workspace) for p in context.get("protected") or ())
-    state_allow = frozenset(_resolve(str(p), workspace) for p in context.get("state_allow") or ())
+
+    def spelled(values) -> frozenset[Path]:
+        found: set[Path] = set()
+        for value in values or ():
+            path = _resolve(str(value), workspace)
+            found.add(path)
+            with suppress(OSError, RuntimeError):
+                found.add(Path(os.path.realpath(str(path))))
+        return frozenset(found)
+
+    protected = spelled(context.get("protected"))
+    state_allow = spelled(context.get("state_allow"))
     return protected, state_allow, state_root
 
 
@@ -1614,9 +1648,28 @@ def _report_name_escape(target: Path, workspace: Path, state_allow: frozenset[Pa
 
 
 def _is_state_allow_entry(target: Path, state_allow: frozenset[Path]) -> bool:
-    """True when `target` is exactly one allowlist entry, case-sensitively: no prefix match."""
-    parts = Path(os.path.normpath(str(target))).parts
-    return any(parts == Path(os.path.normpath(str(p))).parts for p in state_allow)
+    """True when `target` is exactly one allowlist entry: no prefix match.
+
+    The comparison is exact-case and does not normalise symlinks by itself; the
+    canonical spelling is also tried so that a workspace given through a
+    symlinked parent names the same report file as its real root.
+    """
+    parts = _canonical_spelling(Path(os.path.normpath(str(target)))).parts
+    entries = [_canonical_spelling(Path(os.path.normpath(str(p)))).parts
+               for p in state_allow]
+    if any(parts == entry for entry in entries):
+        return True
+    try:
+        real = Path(os.path.realpath(str(target)))
+    except (OSError, RuntimeError):
+        return False
+    for entry in state_allow:
+        try:
+            if real == Path(os.path.realpath(str(entry))):
+                return True
+        except (OSError, RuntimeError):
+            continue
+    return False
 
 
 def _state_allow_escapes(path: Path, state_root: frozenset[Path]) -> bool:
@@ -1626,29 +1679,50 @@ def _state_allow_escapes(path: Path, state_root: frozenset[Path]) -> bool:
     every component from the workspace down to the file must be a real directory
     (not a symlink), the file itself must not be a symlink, an existing file must
     have st_nlink 1, and its real path must be exactly its workspace-relative path.
+
+    The workspace itself may be named through a symlinked parent, so a target is
+    matched by the state-dir suffix and its workspace prefix is compared after
+    canonicalisation. Symlinks *inside* the state tree are still refused: only
+    the prefix before `.subagent/` may be an alias.
     """
     if ".." in path.parts:
         return True
     try:
-        for root in state_root:
-            workspace = root.parent
-            try:
-                rel = Path(os.path.normpath(str(path))).relative_to(root)
-            except ValueError:
+        lexical = _canonical_spelling(Path(os.path.normpath(str(path))))
+        real = Path(os.path.realpath(str(path)))
+    except (OSError, RuntimeError):
+        return True
+    for root in state_root:
+        root_path = _canonical_spelling(Path(os.path.normpath(str(root))))
+        try:
+            root_real = Path(os.path.realpath(str(root)))
+            rel = real.relative_to(root_real)
+        except (OSError, RuntimeError, ValueError):
+            continue
+        tail = (root_path.name, *rel.parts)
+        if len(lexical.parts) < len(tail) or lexical.parts[-len(tail):] != tail:
+            continue
+        prefix = Path(*lexical.parts[:-len(tail)])
+        try:
+            if prefix.is_symlink():
+                # The workspace root itself may not be an arbitrary link to the
+                # report file: only aliases *above* the workspace are accepted.
+                return True
+            if Path(os.path.realpath(str(prefix))) != Path(os.path.realpath(str(root_real.parent))):
                 continue
-            current = workspace
-            for part in (root.name, *rel.parts[:-1]):
+        except (OSError, RuntimeError):
+            continue
+        try:
+            current = prefix
+            for part in tail[:-1]:
                 current = current / part
                 if current.is_symlink() or (current.exists() and not current.is_dir()):
                     return True
             if path.is_symlink():
                 return True
-            expected = Path(os.path.realpath(workspace)) / root.name / rel
-            if Path(os.path.realpath(path)) != expected:
-                return True
             return bool(path.exists() and path.stat().st_nlink > 1)
-    except (OSError, RuntimeError):
-        pass
+        except (OSError, RuntimeError):
+            return True
     return True
 
 
@@ -2173,33 +2247,42 @@ def _classify(
         paths = _tool_paths(name, tool_input)
         if paths is None:
             return Verdict(ESCALATE, "write call with no readable path", {"tool": name})
+        worst: Verdict | None = None
         for raw in paths:
             target = _resolve(str(raw), base)
             why = is_sensitive(target, context)
             if why:
-                return Verdict(DENY, f"refused: {why}", {"tool": name, "path": str(target)})
-            if context and _under_folded(target, protected):
-                return Verdict(DENY, TEST_FILES_READ_ONLY, {"tool": name, "path": str(target)})
-            if context and _report_name_escape(target, workspace, state_allow):
-                return Verdict(
+                verdict = Verdict(DENY, f"refused: {why}",
+                                  {"tool": name, "path": str(target)})
+            elif context and _under_folded(target, protected):
+                verdict = Verdict(DENY, TEST_FILES_READ_ONLY,
+                                  {"tool": name, "path": str(target)})
+            elif context and _report_name_escape(target, workspace, state_allow):
+                verdict = Verdict(
                     DENY,
                     "refused: a report file name reached through a link out of the workspace",
                     {"tool": name, "path": str(target)},
                 )
-            if context and _under_folded(target, state_root) and (
+            elif context and _under_folded(target, state_root) and (
                 not _is_state_allow_entry(target, state_allow)
                 or _state_allow_escapes(target, state_root)
             ):
-                return Verdict(
+                verdict = Verdict(
                     DENY,
                     f"refused: writes under {STATE_DIR_NAME}/ are limited to the state files",
                     {"tool": name, "path": str(target)},
                 )
+            else:
+                verdict = classify_path_write(str(target), workspace, context=context)
+            # MultiEdit touches every path it names, so its verdict is the most
+            # restrictive one any of those paths would get on its own.
+            if worst is None or SEVERITY[verdict.action] > SEVERITY[worst.action]:
+                worst = verdict
         if name == "MultiEdit" and not context:
             return Verdict(ESCALATE, f"unrecognized tool `{name}`", {"tool": name})
-        target = _resolve(str(paths[0]), base)
-        verdict = classify_path_write(str(target), workspace, context=context)
-        return Verdict(verdict.action, verdict.reason, {"tool": name, **verdict.facts})
+        if worst is None:
+            return Verdict(ESCALATE, "write call with no readable path", {"tool": name})
+        return Verdict(worst.action, worst.reason, {"tool": name, **worst.facts})
     return Verdict(ESCALATE, f"unrecognized tool `{name}`", {"tool": name})
 
 

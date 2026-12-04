@@ -105,8 +105,10 @@ that `boot` returns and later turns pass back in.
   stdout, but usually not through this hook: dsh passes the translator in from
   `spawn`, while `CodexProcess.events` builds a `Translator()` directly and
   `AntigravityProcess` builds its own from the session. Neither codex nor
-  antigravity calls the provider's `translator()`. `harness.py` is the only
-  caller of the hook: `_translator` builds it, and `_verify_fixtures` feeds it.
+  antigravity calls the provider's `translator()`. The hook has two callers:
+  `providers/dsh.py:DshProvider.spawn`, which passes the result to
+  `DshProcess`, and `harness.py:_translator`, whose result
+  `_verify_fixtures` feeds.
   See section 3.
 - **`spawn(cfg, settings, agent_id, prompt, cwd, session, model) -> Process`** —
   called per turn by `runs.py:Agent._spawn`. Returns a `Process` subclass

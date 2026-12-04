@@ -639,6 +639,14 @@ def _inside_both(path: Path, root: Path) -> bool:
     return _inside_logically(path, root) and inside(path, root)
 
 
+def _canonical_spelling(path: Path) -> Path:
+    """Collapse a leading `//` (POSIX leaves exactly two slashes implementation-defined)."""
+    text = str(path)
+    if text.startswith("//"):
+        return Path("/" + text.lstrip("/"))
+    return path
+
+
 def _resolve(word: str, base: Path) -> Path:
     """`word` as a file tool would name it, relative to `base`.
 
@@ -649,7 +657,9 @@ def _resolve(word: str, base: Path) -> Path:
         path = Path(word).expanduser()
     except RuntimeError:
         path = Path(word)
-    return path if path.is_absolute() else base / path
+    if path.is_absolute():
+        return _canonical_spelling(path)
+    return base / path
 
 
 def _unresolvable(word: str) -> bool:
@@ -1472,10 +1482,16 @@ def _under_folded(path: Path, roots: frozenset[Path]) -> bool:
     """True when `path` sits under any `root`, case-folded, textually or resolved."""
     if not roots:
         return False
-    candidates = [Path(os.path.normpath(str(path)))]
+    candidates = [_canonical_spelling(Path(os.path.normpath(str(path))))]
     with suppress(OSError, RuntimeError):
-        candidates.append(path.resolve())
-    root_parts = [_folded_parts(root) for root in roots]
+        candidates.append(_canonical_spelling(path.resolve()))
+    root_parts = []
+    for root in roots:
+        root_parts.append(_folded_parts(_canonical_spelling(root)))
+        with suppress(OSError, RuntimeError):
+            # A root may itself be a symlinked spelling of the workspace (or of
+            # a protected test), so compare its real path as well as it is given.
+            root_parts.append(_folded_parts(_canonical_spelling(root.resolve())))
     for candidate in candidates:
         parts = _folded_parts(candidate)
         if any(len(parts) >= len(rp) and parts[: len(rp)] == rp for rp in root_parts):
@@ -1490,12 +1506,34 @@ def _guard_rules(
 
     The context keys are absolute paths; anything relative resolves against the
     workspace. Without a context no rule fires.
+
+    The workspace may be named through a symlink, a trailing slash, `.`/`..` or
+    a leading `//`. Every rule is kept against both the spelling it was given
+    and that spelling's real path, so a target named through either one lands on
+    the same rule.
     """
-    state_root = frozenset({workspace / STATE_DIR_NAME})
+    roots = {_canonical_spelling(workspace)}
+    with suppress(OSError, RuntimeError):
+        roots.add(_canonical_spelling(Path(os.path.realpath(str(workspace)))))
+    state_root = frozenset(root / STATE_DIR_NAME for root in roots)
     if not context:
         return frozenset(), frozenset(), state_root
-    protected = frozenset(_resolve(str(p), workspace) for p in context.get("protected") or ())
-    state_allow = frozenset(_resolve(str(p), workspace) for p in context.get("state_allow") or ())
+
+    def spelled(values, *, follow_links: bool) -> frozenset[Path]:
+        found: set[Path] = set()
+        for value in values or ():
+            path = _resolve(str(value), workspace)
+            found.add(path)
+            if follow_links:
+                with suppress(OSError, RuntimeError):
+                    found.add(Path(os.path.realpath(str(path))))
+        return frozenset(found)
+
+    protected = spelled(context.get("protected"), follow_links=True)
+    # The report-file grant keeps its exact entry paths. Only the workspace
+    # prefix is canonicalised later; resolving a grant entry would let a
+    # symlinked `result.json` extend the grant to whatever it points at.
+    state_allow = spelled(context.get("state_allow"), follow_links=False)
     return protected, state_allow, state_root
 
 
@@ -1613,10 +1651,74 @@ def _report_name_escape(target: Path, workspace: Path, state_allow: frozenset[Pa
         return True
 
 
+def _state_components(path: Path) -> tuple[tuple[str, ...], tuple[str, ...]] | None:
+    """(workspace-prefix parts, `.subagent/...` suffix parts), or None."""
+    parts = _canonical_spelling(Path(os.path.normpath(str(path)))).parts
+    for index in range(len(parts) - 1, -1, -1):
+        if parts[index] == STATE_DIR_NAME:
+            return parts[:index], parts[index:]
+    return None
+
+
 def _is_state_allow_entry(target: Path, state_allow: frozenset[Path]) -> bool:
-    """True when `target` is exactly one allowlist entry, case-sensitively: no prefix match."""
-    parts = Path(os.path.normpath(str(target))).parts
-    return any(parts == Path(os.path.normpath(str(p))).parts for p in state_allow)
+    """True when `target` is exactly one allowlist entry: no prefix match.
+
+    Only the workspace prefix is canonicalised. The `.subagent/...` suffix must
+    match the entry's suffix exactly, so a symlink or hardlink at the report
+    file never grants writes to the file it points at.
+    """
+    target_parts = _state_components(target)
+    if target_parts is None:
+        return False
+    target_prefix, target_suffix = target_parts
+    for entry in state_allow:
+        entry_parts = _state_components(entry)
+        if entry_parts is None or target_suffix != entry_parts[1]:
+            continue
+        try:
+            target_root = Path(*target_prefix) if target_prefix else Path(".")
+            entry_root = Path(*entry_parts[0]) if entry_parts[0] else Path(".")
+            if Path(os.path.realpath(str(target_root))) == Path(os.path.realpath(str(entry_root))):
+                return True
+        except (OSError, RuntimeError):
+            continue
+    return False
+
+
+def _state_allow_tainted(state_allow: frozenset[Path]) -> bool:
+    """True when a grant entry is itself a symlink or a hardlink."""
+    for entry in state_allow:
+        try:
+            if entry.is_symlink() or (entry.exists() and entry.stat().st_nlink > 1):
+                return True
+        except (OSError, RuntimeError):
+            return True
+    return False
+
+
+def _state_allow_link_target(target: Path, state_allow: frozenset[Path]) -> bool:
+    """True when `target` is the file another granted entry links to.
+
+    The grant is exact entries only, so a symlink or hardlink at a report file
+    must not move the allowance to whatever file it shares. This check only
+    produces DENY; it never grants anything.
+    """
+    try:
+        target_real = Path(os.path.realpath(str(target)))
+    except (OSError, RuntimeError):
+        return False
+    for entry in state_allow:
+        try:
+            linked = entry.is_symlink() or (entry.exists() and entry.stat().st_nlink > 1)
+            if not linked:
+                continue
+            if target.exists() and entry.samefile(target):
+                return True
+            if Path(os.path.realpath(str(entry))) == target_real:
+                return True
+        except (OSError, RuntimeError):
+            continue
+    return False
 
 
 def _state_allow_escapes(path: Path, state_root: frozenset[Path]) -> bool:
@@ -1626,29 +1728,49 @@ def _state_allow_escapes(path: Path, state_root: frozenset[Path]) -> bool:
     every component from the workspace down to the file must be a real directory
     (not a symlink), the file itself must not be a symlink, an existing file must
     have st_nlink 1, and its real path must be exactly its workspace-relative path.
+
+    The workspace itself may be named through a symlinked parent, so only the
+    workspace prefix is canonicalised. The `.subagent/...` suffix is judged from
+    its lexical components; links below the workspace are never followed.
     """
     if ".." in path.parts:
         return True
+    lexical = _canonical_spelling(Path(os.path.normpath(str(path))))
+    parts = lexical.parts
     try:
-        for root in state_root:
-            workspace = root.parent
-            try:
-                rel = Path(os.path.normpath(str(path))).relative_to(root)
-            except ValueError:
+        index = len(parts) - 1 - parts[::-1].index(STATE_DIR_NAME)
+    except ValueError:
+        return True
+    prefix = Path(*parts[:index]) if index else Path(".")
+    suffix = parts[index:]
+    if prefix.is_symlink():
+        # The workspace root itself may not be an arbitrary link to the report
+        # file: only aliases *above* the workspace are accepted.
+        return True
+    try:
+        prefix_real = Path(os.path.realpath(str(prefix)))
+    except (OSError, RuntimeError):
+        return True
+    for root in state_root:
+        root_path = _canonical_spelling(Path(os.path.normpath(str(root))))
+        if root_path.name != STATE_DIR_NAME:
+            continue
+        try:
+            if Path(os.path.realpath(str(root_path.parent))) != prefix_real:
                 continue
-            current = workspace
-            for part in (root.name, *rel.parts[:-1]):
+        except (OSError, RuntimeError):
+            continue
+        try:
+            current = prefix
+            for part in suffix[:-1]:
                 current = current / part
                 if current.is_symlink() or (current.exists() and not current.is_dir()):
                     return True
             if path.is_symlink():
                 return True
-            expected = Path(os.path.realpath(workspace)) / root.name / rel
-            if Path(os.path.realpath(path)) != expected:
-                return True
             return bool(path.exists() and path.stat().st_nlink > 1)
-    except (OSError, RuntimeError):
-        pass
+        except (OSError, RuntimeError):
+            return True
     return True
 
 
@@ -2074,7 +2196,7 @@ READ_TOOLS = frozenset({
 NETWORK_TOOLS = frozenset({"WebFetch", "WebSearch", "web_fetch", "web_search"})
 NESTED_TOOLS = frozenset({"Agent", "Task", "Skill", "TaskCreate", "TaskUpdate"})
 
-PATH_KEYS = ("path", "file_path", "filePath", "target", "filename", "file")
+PATH_KEYS = ("path", "file_path", "filePath", "notebook_path", "target", "filename", "file")
 COMMAND_KEYS = ("command", "cmd", "script", "input")
 
 
@@ -2127,6 +2249,14 @@ def _classify(
     paths or to the state dir outside the allowlist are denied here.
     """
     name = (tool_name or "").strip()
+    # Resolve the workspace fully once. A relative spelling is made absolute
+    # against cwd first; realpath then resolves symlinks *before* applying any
+    # `..` component, so `<link>/..` is the directory the OS means, not the
+    # lexical collapse. The real path decides every rule.
+    spelling = Path(os.path.expanduser(str(workspace)))
+    if not spelling.is_absolute():
+        spelling = Path.cwd() / spelling
+    workspace = Path(os.path.realpath(str(spelling)))
     protected, state_allow, state_root = _guard_rules(context, workspace)
     if name.startswith("mcp__") or name in NESTED_TOOLS:
         return Verdict(
@@ -2170,36 +2300,71 @@ def _classify(
         verdict = classify_bash(str(command), workspace, cwd=base, context=context)
         return Verdict(verdict.action, verdict.reason, {"tool": name, **verdict.facts})
     if name in WRITE_TOOLS or name == "MultiEdit":
-        paths = _tool_paths(name, tool_input)
+        malformed = False
+        if name == "MultiEdit":
+            paths, malformed = _multiedit_paths(tool_input)
+        else:
+            paths = _tool_paths(tool_input)
         if paths is None:
             return Verdict(ESCALATE, "write call with no readable path", {"tool": name})
+        worst: Verdict | None = None
         for raw in paths:
             target = _resolve(str(raw), base)
             why = is_sensitive(target, context)
             if why:
-                return Verdict(DENY, f"refused: {why}", {"tool": name, "path": str(target)})
-            if context and _under_folded(target, protected):
-                return Verdict(DENY, TEST_FILES_READ_ONLY, {"tool": name, "path": str(target)})
-            if context and _report_name_escape(target, workspace, state_allow):
-                return Verdict(
+                verdict = Verdict(DENY, f"refused: {why}",
+                                  {"tool": name, "path": str(target)})
+            elif context and _under_folded(target, protected):
+                verdict = Verdict(DENY, TEST_FILES_READ_ONLY,
+                                  {"tool": name, "path": str(target)})
+            elif context and _report_name_escape(target, workspace, state_allow):
+                verdict = Verdict(
                     DENY,
                     "refused: a report file name reached through a link out of the workspace",
                     {"tool": name, "path": str(target)},
                 )
-            if context and _under_folded(target, state_root) and (
+            elif context and _state_allow_link_target(target, state_allow):
+                verdict = Verdict(
+                    DENY,
+                    "refused: a report-file link does not extend the grant to its target",
+                    {"tool": name, "path": str(target)},
+                )
+            elif context and _state_allow_tainted(state_allow) and not inside(target, workspace):
+                verdict = Verdict(
+                    DENY,
+                    "refused: a linked report-file grant does not extend outside the workspace",
+                    {"tool": name, "path": str(target)},
+                )
+            elif context and _under_folded(target, state_root) and (
                 not _is_state_allow_entry(target, state_allow)
                 or _state_allow_escapes(target, state_root)
             ):
-                return Verdict(
+                verdict = Verdict(
                     DENY,
                     f"refused: writes under {STATE_DIR_NAME}/ are limited to the state files",
                     {"tool": name, "path": str(target)},
                 )
-        if name == "MultiEdit" and not context:
+            else:
+                verdict = classify_path_write(str(target), workspace, context=context)
+            # MultiEdit touches every path it names, so its verdict is the most
+            # restrictive one any of those paths would get on its own.
+            if worst is None or SEVERITY[verdict.action] > SEVERITY[worst.action]:
+                worst = verdict
+        if name == "MultiEdit" and not context and (
+            worst is None or SEVERITY[worst.action] < SEVERITY[ESCALATE]
+        ):
             return Verdict(ESCALATE, f"unrecognized tool `{name}`", {"tool": name})
-        target = _resolve(str(paths[0]), base)
-        verdict = classify_path_write(str(target), workspace, context=context)
-        return Verdict(verdict.action, verdict.reason, {"tool": name, **verdict.facts})
+        if malformed and (
+            worst is None or SEVERITY[worst.action] < SEVERITY[ESCALATE]
+        ):
+            worst = Verdict(
+                ESCALATE,
+                "MultiEdit has a malformed or missing path",
+                {"tool": name},
+            )
+        if worst is None:
+            return Verdict(ESCALATE, "write call with no readable path", {"tool": name})
+        return Verdict(worst.action, worst.reason, {"tool": name, **worst.facts})
     return Verdict(ESCALATE, f"unrecognized tool `{name}`", {"tool": name})
 
 
@@ -2223,20 +2388,103 @@ def _first(payload: dict, keys: tuple[str, ...]):
     return None
 
 
-def _tool_paths(name: str, payload: dict) -> list | None:
-    """The paths a write tool names: one for the file tools, one per edit for MultiEdit."""
-    if name == "MultiEdit" and isinstance(payload, dict):
-        edits = payload.get("edits")
-        if not isinstance(edits, list):
-            return None
-        found = []
-        for edit in edits:
-            if isinstance(edit, dict):
-                for key in ("file_path", "file", "path"):
-                    if edit.get(key) is not None:
-                        found.append(edit[key])
-                        break
-        return found or None
+# MultiEdit has one known shape: a top-level path and a list of edits with their
+# own path fields. Anything else is denied by default rather than guessed at.
+_MULTI_PATH_KEYS = frozenset({
+    "file_path", "path", "file", "notebook_path", "filePath", "filepath",
+})
+_MULTI_EDIT_KEYS = _MULTI_PATH_KEYS | frozenset({
+    "old_string", "new_string", "replace_all",
+})
+
+
+def _collect_paths(value: object) -> list[str]:
+    """Every non-empty string anywhere below `value` (for deny-only judging)."""
+    found: list[str] = []
+    if isinstance(value, str):
+        if value.strip():
+            found.append(value)
+    elif isinstance(value, list):
+        for item in value:
+            found.extend(_collect_paths(item))
+    elif isinstance(value, dict):
+        for item in value.values():
+            found.extend(_collect_paths(item))
+    return found
+
+
+def _path_field(value: object) -> tuple[list[str], bool]:
+    """(paths, malformed) for a known path field: exactly one non-empty string."""
+    if isinstance(value, str):
+        return (([value], False) if value.strip() else ([], True))
+    return _collect_paths(value), True
+
+
+def _multiedit_paths(payload: object) -> tuple[list[str], bool]:
+    """Every path a MultiEdit names, plus whether the shape is unreadable.
+
+    Only the known keys are trusted. A top-level or edit path must be one
+    non-empty string; a path list, nested list, dict, number, null or empty
+    string marks the call malformed. Values under unknown keys are still
+    collected recursively so a bad path hidden there gets the same verdict as a
+    single Write, but the unknown key itself always makes the call not ALLOW.
+    """
+    if not isinstance(payload, dict):
+        return [], True
+    found: list[str] = []
+    malformed = False
+    for key, value in payload.items():
+        if key == "edits":
+            continue
+        if key in _MULTI_PATH_KEYS:
+            nested, bad = _path_field(value)
+            found.extend(nested)
+            malformed = malformed or bad
+        else:
+            found.extend(_collect_paths(value))
+            malformed = True
+    edits = payload.get("edits")
+    if not isinstance(edits, list):
+        return found, True
+    if not edits:
+        malformed = True
+    for edit in edits:
+        if isinstance(edit, dict):
+            edit_has_path = False
+            for key, value in edit.items():
+                if key in _MULTI_PATH_KEYS:
+                    edit_has_path = True
+                    nested, bad = _path_field(value)
+                    found.extend(nested)
+                    malformed = malformed or bad
+                elif key in ("old_string", "new_string"):
+                    if not isinstance(value, str):
+                        found.extend(_collect_paths(value))
+                        malformed = True
+                elif key == "replace_all":
+                    if not isinstance(value, bool):
+                        found.extend(_collect_paths(value))
+                        malformed = True
+                elif key in _MULTI_EDIT_KEYS:
+                    continue
+                else:
+                    found.extend(_collect_paths(value))
+                    malformed = True
+            if not edit_has_path:
+                malformed = True
+        elif isinstance(edit, str):
+            if edit.strip():
+                found.append(edit)
+            else:
+                malformed = True
+        else:
+            found.extend(_collect_paths(edit))
+            malformed = True
+    return found, malformed
+
+
+def _tool_paths(payload: dict) -> list | None:
+    """The paths a write tool names: one for the file tools."""
     path = _first(payload, PATH_KEYS)
     return [path] if path is not None else None
 

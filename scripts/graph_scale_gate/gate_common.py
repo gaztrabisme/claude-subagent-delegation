@@ -91,68 +91,70 @@ except ImportError:  # run as a script from a checkout: the package is under REP
     from subagent.secrets import MIN_SECRET, secret_variants  # noqa: F401
 
 
-_CACHE: dict[Any, Any] = {}
+def _strs(value: Any) -> list[str]:
+    """A string is one entry, a list keeps its string entries, anything else is nothing."""
+    if isinstance(value, str):
+        return [value]
+    return [v for v in value if isinstance(v, str)] if isinstance(value, list) else []
 
 
-def _config_literals(cfg: dict[str, Any]) -> list[str]:
-    """Literal provider api_key values (secrets too). Any failure propagates: no fail-open."""
-    if cfg.get("dispatch") != "real":
-        return []
+def _config_scan(cfg: dict[str, Any], verified: bool) -> tuple[set[str], set[str]]:
+    """(key names, literal api_key values) a run config declares, whatever its dispatch says: its
+    key_names plus the api_key_env names and literals of its config files. Failures propagate."""
     try:
         from subagent import config
     except ImportError:
         import sys
         sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "src"))
         from subagent import config
-    if "config_sha256" in cfg:
+    cfg = {**cfg, "config_paths": _strs(cfg.get("config_paths"))}
+    if verified and "config_sha256" in cfg:
         snapshots = verified_config_snapshots(cfg)
-    else:  # a config.json from before digests: the redactor only adds secrets, so one read is safe
-        snapshots = [(Path(p), snapshot_file(p)) for p in cfg.get("config_paths") or []]
-    settings = config.load_blobs(snapshots)
-    return [c.api_key_default for c in settings.providers.values()
-            if getattr(c, "api_key_default", None)]
+    else:  # the redactor only adds secrets, so one plain read is safe
+        snapshots = [(Path(p), snapshot_file(p)) for p in cfg["config_paths"]]
+    providers = config.load_blobs(snapshots).providers.values()
+    names = set(_strs(cfg.get("key_names"))) | {n for c in providers for n in c.api_key_envs}
+    return names, {c.api_key_default for c in providers if getattr(c, "api_key_default", None)}
 
 
 _REGISTRY: set[str] = set()  # secrets of every real Gate config of this process; never shrinks
-_REG_NAMES: set[str] = set()  # key names those configs declare, resolved per call
-_REG_PATHS: set[str] = set()  # config.json paths of those Gates
+_REG_NAMES: set[str] = set()  # key names ever read from a config, resolved per call
+_REG_FILES: set[tuple[int, int]] = set()  # (st_dev, st_ino) of the registered config.json files
 _REGISTRY_LOCK = threading.Lock()
 
 
-def _config_secrets(path: str) -> set[str]:
-    stamp = (path, os.stat(path).st_mtime_ns)
-    if stamp not in _CACHE:
-        cfg = json.loads(Path(path).read_text(encoding="utf-8"))
-        _CACHE[stamp] = (list(cfg.get("key_names") or []), _config_literals(cfg))
-    names, literals = _CACHE[stamp]
-    return {os.environ[n] for n in names if os.environ.get(n)} | set(literals)
+def _file_id(path: str) -> tuple[int, int]:
+    st = os.stat(os.path.expanduser(path))
+    return st.st_dev, st.st_ino
 
 
 def register_secrets(values: Iterable[str], names: Iterable[str] = (),
                      path: str | None = None) -> None:
     """A real Gate hands over what it resolved from its one verified snapshot: the secrets, every
-    key name its config declares and its config.json path. All stay redacted for the process."""
+    key name its config declares and its config.json file. All stay redacted for the process."""
     with _REGISTRY_LOCK:
         _REGISTRY.update(values)
         _REG_NAMES.update(names)
         if path:
-            _REG_PATHS.add(os.path.realpath(path))
+            _REG_FILES.add(_file_id(path))
 
 
 def secret_values() -> list[str]:
-    """Key values this process holds, longest first: everything registered (names resolved now)
-    plus the current GATE_CONFIG. An unreadable current GATE_CONFIG raises (so audit() writes
-    nothing) unless a Gate registered that very path; a failure is never cached."""
+    """Key values this process holds, longest first: everything registered plus the current
+    GATE_CONFIG as its files are now. An unregistered current config is digest-checked and an
+    unreadable one raises (so audit() writes nothing); a registered one is read as it is."""
     path = os.environ.get("GATE_CONFIG")
+    names: set[str] = set()
+    literals: set[str] = set()
+    if path:
+        cfg = json.loads(Path(os.path.expanduser(path)).read_text(encoding="utf-8"))
+        with _REGISTRY_LOCK:
+            registered = _file_id(path) in _REG_FILES
+        names, literals = _config_scan(cfg, verified=not registered)
     with _REGISTRY_LOCK:
-        values = set(_REGISTRY) | {os.environ[n] for n in _REG_NAMES if os.environ.get(n)}
-        registered = bool(path) and os.path.realpath(path) in _REG_PATHS
-    if path and registered:  # the registry holds the verified snapshot; add what the files hold now
-        cfg = json.loads(Path(path).read_text(encoding="utf-8"))
-        values |= {os.environ[n] for n in cfg.get("key_names") or [] if os.environ.get(n)}
-        values |= set(_config_literals({k: v for k, v in cfg.items() if k != "config_sha256"}))
-    elif path:
-        values |= _config_secrets(path)
+        _REG_NAMES.update(names)
+        values = set(_REGISTRY) | literals
+        values |= {os.environ[n] for n in _REG_NAMES if os.environ.get(n)}
     return secret_variants(values)
 
 

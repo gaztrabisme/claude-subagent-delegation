@@ -360,10 +360,10 @@ class ClaudeProvider:
         self, settings: Settings, agent_id: str, cfg: ProviderConfig
     ) -> tuple[str | None, Session]:
         """Write the agent's settings file; the reason claude cannot run, or None."""
-        session = Session(provider=cfg.name, home=settings.agent_home(agent_id))
         refusal = os_boundary_refusal(DRIVER_CLAUDE)
         if refusal:
-            return refusal, session
+            return refusal, Session(provider=cfg.name)
+        session = Session(provider=cfg.name, home=settings.agent_home(agent_id))
         binary = self.binary(cfg)
         try:
             settings.hooks_config(agent_id, cfg, cfg.model)

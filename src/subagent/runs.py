@@ -55,6 +55,7 @@ from .providers.base import (
     RunContext,
     Session,
     capabilities,
+    os_boundary_refusal,
 )
 
 # classify_exit and exit_event are re-exported: they were part of this
@@ -1677,6 +1678,9 @@ class Agent:
             raise RuntimeError(
                 "antigravity driver runs only under the server's macOS sandbox-exec profile"
             )
+        boundary = os_boundary_refusal(self.cfg.driver)
+        if boundary:
+            raise RuntimeError(boundary)
         self._egress_run_id = run.run_id
         if self.cfg.driver in _PROFILE_DRIVERS:
             self._start_egress_proxy()
@@ -3187,7 +3191,12 @@ class Registry:
         provider_explicit: bool | None = None,
         override_envelope: str | None = None,
     ) -> Agent:
+        # An explicit deny_read cannot be honoured off macOS: say so first, as before.
+        check_platform(normalize_paths(deny_read or []))
         chosen = self.select_provider(provider, fallback)
+        boundary = os_boundary_refusal(chosen.driver)
+        if boundary:
+            raise RegistryError(boundary)
         refusal = self.settings.workspace_refusal(workspace)
         if refusal is not None:
             raise RegistryError(refusal)
@@ -3288,6 +3297,9 @@ class Registry:
             raise RegistryError(
                 f"session record names provider {provider_name!r}, which is not declared"
             )
+        boundary = os_boundary_refusal(chosen.driver)
+        if boundary:
+            raise RegistryError(boundary)
         agent_id = record.get("agent_id")
         if not isinstance(agent_id, str) or not agent_id.startswith("loop-"):
             raise RegistryError("session record agent_id must match loop-<uuid4>")

@@ -193,6 +193,9 @@ class ProviderConfig:
 
     def unavailable(self) -> str | None:
         """Why this build cannot run a child on this provider, or None."""
+        boundary = os_boundary_refusal(self.driver)
+        if boundary:
+            return boundary
         if self.extra.get("auth") == "login":
             return None
         if self.driver != DRIVER_CLAUDE:

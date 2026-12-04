@@ -414,6 +414,12 @@ def _doctor_row(settings: Settings, cfg: ProviderConfig, args: argparse.Namespac
     if not args.no_probe:
         if path is None:
             hard = True
+        if boundary_refusal:
+            # A refused lane is never probed: no health check, no prompt turn.
+            # The missing binary above still counts; the refusal does not.
+            row["health_ok"] = False
+            row["health"] = "skipped: refused"
+            return row, hard
         gate = health_check(cfg)
         row["health_ok"] = gate.ok
         row["health"] = gate.message or ("ok" if gate.ok else "failed")

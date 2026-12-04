@@ -71,7 +71,7 @@ def _base_view(settings) -> dict:
 
 # The only provider fields G1t (72a5681) changed: prices are read through read_amount and come back as float.
 # Paths are relative to one provider.
-PRICE_FIELDS = ("monthly_usd_cap", "pricing.values")
+PRICE_FIELDS = ("extra.monthly_usd_cap", "pricing.values")  # the cap is kept in ProviderConfig.extra
 
 
 def _floats(node):
@@ -136,6 +136,19 @@ def _isolate(tmp_path, monkeypatch):
     monkeypatch.setenv("XDG_CONFIG_HOME", str(xdg))
     monkeypatch.delenv(config.CONFIG_ENV, raising=False)
     return xdg
+
+
+def test_integer_price_and_cap_match_the_baseline(base_config, tmp_path, monkeypatch):
+    """An int monthly_usd_cap and int prices are floats since G1t; the baseline kept the int. That is the one allowed
+    difference, and it must not show up as a failure."""
+    _isolate(tmp_path, monkeypatch)
+    extra = write_config(tmp_path / "ints.toml", {"providers": {"pi": {
+        "driver": "claude", "base_url": "http://127.0.0.1:1", "model": "m",
+        "monthly_usd_cap": 80, "pricing": {"kind": "subscription", "monthly_usd": 80}}}})
+    new = config.load_paths(config.config_paths(None, extra))
+    assert new.providers["pi"].extra["monthly_usd_cap"] == 80.0
+    assert isinstance(new.providers["pi"].extra["monthly_usd_cap"], float)
+    _assert_same(base_config, None, extra, "integer cap and price")
 
 
 def test_examples_exist():

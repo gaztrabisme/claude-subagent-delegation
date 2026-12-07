@@ -879,8 +879,10 @@ def _close_gemini_quota_lanes(settings: Any) -> None:
     The reader carries its own 300 s cache, so two antigravity lanes in one
     pass, or two passes inside the window, run agy once. A missing reading (agy
     absent, timeout, unparsable output) or no stop changes nothing: no closure
-    is written, an existing closure is left exactly as it is, and a healthy
-    reading never reopens a lane. Called from the lane refresh only.
+    is written and a healthy reading never reopens a lane. The closure is
+    written with close_if_later, so a stop reading only extends: a stale or
+    shorter reading cannot reopen a live closure, shorten a longer one, or
+    erase a harness_unverified hold. Called from the lane refresh only.
     """
     lanes = _antigravity_lanes(settings)
     if not lanes:
@@ -898,7 +900,7 @@ def _close_gemini_quota_lanes(settings: Any) -> None:
     message = reason if isinstance(reason, str) and reason.strip() else "gemini quota is spent"
     state = LaneState(settings.session_root)
     for name in lanes:
-        state.close(name, until, GEMINI_STOP_CODE, message)
+        state.close_if_later(name, until, GEMINI_STOP_CODE, message)
 
 
 def deepseek_balance(payload: Any) -> dict[str, Any] | None:

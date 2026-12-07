@@ -222,6 +222,19 @@ def _now() -> float:
     return time.time()
 
 
+def _redact_obj(obj: Any, keys: Any) -> Any:
+    """`obj` with every string redacted, recursively through dicts, lists and tuples."""
+    if isinstance(obj, str):
+        return redact_secrets(obj, keys)
+    if isinstance(obj, dict):
+        return {k: _redact_obj(v, keys) for k, v in obj.items()}
+    if isinstance(obj, list):
+        return [_redact_obj(v, keys) for v in obj]
+    if isinstance(obj, tuple):
+        return tuple(_redact_obj(v, keys) for v in obj)
+    return obj
+
+
 def _clip(text: str, limit: int) -> str:
     text = " ".join(text.split())
     return text if len(text) <= limit else text[: limit - 1] + "…"
@@ -814,7 +827,7 @@ class Run:
     event_count: int = 0
     transcript: deque[str] = field(default_factory=lambda: deque(maxlen=400))
     # Key names and literals a child's text is scrubbed against as it enters the run.
-    redact_keys: Any = ()
+    redact_keys: Any = field(default=(), repr=False)
     status_ready: threading.Event = field(default_factory=threading.Event, repr=False)
     done: threading.Event = field(default_factory=threading.Event)
     # MCP waits end at a human gate as well as at a terminal result. `done`
@@ -948,7 +961,7 @@ class Run:
                     out[key] = copy.deepcopy(self.native_outcome[key])
         if self.usage_unreported and "usage_unreported" not in out:
             out["usage_unreported"] = list(self.usage_unreported)
-        return out
+        return _redact_obj(out, self.redact_keys)
 
     def detail(self) -> dict[str, Any]:
         out = self.summary()
@@ -960,9 +973,6 @@ class Run:
             for key in ("run_id", "agent_id", "state", "phase", "lane", "provider",
                         "driver", "fallback", "finish_reason", "usage"):
                 out[key] = summary[key]
-            for key in ("result", "error", "error_detail"):
-                if isinstance(out.get(key), str):
-                    out[key] = redact_secrets(out[key], self.redact_keys)
             if self.hops:
                 out["hops"] = list(self.hops)
             if self.cold_load and "cold_load" not in out:
@@ -976,7 +986,7 @@ class Run:
                     out["verification"] = self.verification_result.as_dict()
                 if self.goal is not None:
                     out["uat"] = self.uat or []
-            return out
+            return _redact_obj(out, self.redact_keys)
         out["result"] = self.result_text
         if self.distilled:
             out["distilled"] = True
@@ -997,7 +1007,7 @@ class Run:
             out["error"] = self.error
         if self.error_detail:
             out["error_detail"] = self.error_detail
-        return out
+        return _redact_obj(out, self.redact_keys)
 
     @property
     def needs_human(self) -> bool:
@@ -2953,7 +2963,10 @@ class Agent:
                 )
             if event.get("is_error"):
                 run.state = FAILED
-                reported = str(event.get("error") or text or "claude reported an error")
+                reported = redact_secrets(
+                    str(event.get("error") or text or "claude reported an error"),
+                    self.settings.leaked_keys,
+                )
                 # Never surface the cosmetic model warning as the cause.
                 run.error = _strip_model_warning(reported) or reported
                 # Synthetic exit events carry an honest error_kind
@@ -2979,13 +2992,16 @@ class Agent:
             raise ValueError(f"invalid native outcome state: {state!r}")
         if observe_wait:
             run.observe_native_wait(outcome, _now())
+        outcome = _redact_obj(copy.deepcopy(outcome), self.settings.leaked_keys)
         run.native_outcome = copy.deepcopy(outcome)
         run.native_verification = capabilities(self.driver).native_verification
         run.state = state
         run.phase = outcome.get("phase", PHASE_DONE if state in TERMINAL_STATES else PHASE_RUNNING)
         run.finish_reason = outcome.get("finish_reason")
-        run.final_response = redact_secrets(
-            outcome.get("result", "") or "", self.settings.leaked_keys
+        raw_result = outcome.get("result")
+        run.final_response = (
+            "" if raw_result is None
+            else raw_result if isinstance(raw_result, str) else str(raw_result)
         )
         run.result_text = run.final_response
         run.error = outcome.get("error")

@@ -28,6 +28,11 @@ _STATE = {"completed": "completed", "completed_unverified": "unverified",
           "failed": "failed", "cancelled": "cancelled"}
 
 
+# A hard read bound for files that are redacted and then clipped. It is far above
+# the clip, so a key cut by this bound cannot reach the clipped text.
+_READ_HARD_CAP = 1024 * 1024
+
+
 def _read_fresh(path: Path, cap: int, since: float) -> str | None:
     """Text of `path` when it was written at or after `since`; None otherwise."""
     try:
@@ -90,7 +95,7 @@ class RegistryDispatcher:
                     agent.close("graph task finished")
 
     @staticmethod
-    def _outcome(run: Run, agent: Agent, workspace: Path, started: float, keys: Any,
+    def _outcome(run: Run, agent: Agent, workspace: Path, started: float, keys: Any = None,
                  forced: str | None = None) -> TaskOutcome:
         detail = run.detail()
         status = forced or _STATE.get(run.state, "failed")
@@ -98,17 +103,20 @@ class RegistryDispatcher:
             status = "lane_refused"
         text = str(detail.get("result") or run.result_text or run.final_response or "")
         result_json: dict | None = None
+        keys = run.redact_keys if keys is None else keys
         raw = _read_fresh(workspace / ".subagent" / "result.json", _RESULT_JSON_CAP, started)
-        if raw is not None:
-            raw = redact_secrets(raw, keys)
+        # The cap is decided on the raw read: redaction changes the length.
         if raw is not None and len(raw) <= _RESULT_JSON_CAP:
+            raw = redact_secrets(raw, keys)
             try:
                 loaded = json.loads(raw)
                 result_json = loaded if isinstance(loaded, dict) else None
             except ValueError:
                 result_json = None
         verdict = result_json.get("verdict") if result_json else None
-        tcr = _read_fresh(workspace / ".subagent" / "test_change_request.md", _TCR_CAP, started)
+        # Redact the whole text (bounded far above the clip), then clip.
+        tcr = _read_fresh(workspace / ".subagent" / "test_change_request.md",
+                          _READ_HARD_CAP, started)
         if tcr:
             tcr = redact_secrets(tcr, keys)
         cost = run.cost or {}

@@ -2936,7 +2936,7 @@ class Agent:
                     f"run used {run.usage.total} tokens, over "
                     f"[core].turn_token_budget of {budget}",
                 )
-            text = str(event.get("result") or "")
+            text = redact_secrets(str(event.get("result") or ""), self.settings.leaked_keys)
             run.final_response = text
             bypass = event.get("sandbox_bypass")
             if (event.get("error_kind") == "sandbox_bypass" and isinstance(bypass, dict)
@@ -2978,7 +2978,9 @@ class Agent:
         run.state = state
         run.phase = outcome.get("phase", PHASE_DONE if state in TERMINAL_STATES else PHASE_RUNNING)
         run.finish_reason = outcome.get("finish_reason")
-        run.final_response = outcome.get("result", "")
+        run.final_response = redact_secrets(
+            outcome.get("result", "") or "", self.settings.leaked_keys
+        )
         run.result_text = run.final_response
         run.error = outcome.get("error")
         run.error_detail = outcome.get("error_detail")

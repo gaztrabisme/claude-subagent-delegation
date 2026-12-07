@@ -85,17 +85,30 @@ def _num(v: Any) -> float | None:
     return read_amount(v)
 
 
-def _ts(rec: Mapping[str, Any]) -> float:
-    """A record's epoch timestamp, whether stored as a float or an ISO string."""
+def _ts(rec: Mapping[str, Any]) -> float | None:
+    """A record's epoch timestamp, whether stored as a float or an ISO string.
+
+    None when the timestamp is unusable: missing, unparsable or naive (an ISO
+    string or datetime with no zone, so no defensible UTC hour). Pricing reads
+    that as peak, never as epoch 0 and never in the host's local time. An ISO
+    string with `Z` or an offset is converted to UTC.
+    """
     ts = rec.get("ts")
+    if isinstance(ts, dt.datetime):
+        if ts.tzinfo is None or ts.tzinfo.utcoffset(ts) is None:
+            return None
+        return ts.astimezone(dt.UTC).timestamp()
     if isinstance(ts, (int, float)):
         return float(ts)
     if isinstance(ts, str):
         try:
-            return dt.datetime.fromisoformat(ts.replace("Z", "+00:00")).timestamp()
+            when = dt.datetime.fromisoformat(ts.replace("Z", "+00:00"))
         except ValueError:
-            return 0.0
-    return 0.0
+            return None
+        if when.tzinfo is None or when.tzinfo.utcoffset(when) is None:
+            return None  # naive: no defensible UTC hour
+        return when.astimezone(dt.UTC).timestamp()
+    return None
 
 
 def _percentile(values: list[Any], p: float) -> float | None:
@@ -752,7 +765,8 @@ def _priced_run_rows(settings: Any, records: list[dict[str, Any]]):
     for row in run_rows:
         _price_row(row, specs)
     delegation_records = sorted(
-        (r for r in records if r.get("kind") == "delegation"), key=_ts
+        (r for r in records if r.get("kind") == "delegation"),
+        key=lambda r: _ts(r) or 0.0,  # unusable ts sorts first, never compared as None
     )
     recorded = _recorded_run_usd(delegation_records, aliases)
     for row in run_rows:
@@ -788,7 +802,7 @@ def build(traces: list[Path], since: dt.datetime | None, bench_run: str | None) 
     records = read_records(traces)
     if since is not None:
         cutoff = since.timestamp()
-        records = [r for r in records if _ts(r) >= cutoff]
+        records = [r for r in records if (_t := _ts(r)) is not None and _t >= cutoff]
     if bench_run is not None:
         records = [r for r in records if r.get("bench_run_id") == bench_run]
 

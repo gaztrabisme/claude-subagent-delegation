@@ -1,0 +1,3 @@
+e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855  tests/cost_offpeak_r2/__init__.py
+cdef683070171c97e368a033b8faa162f2e686cd00847d9c9fa6cdaa9b6ac7a2  tests/cost_offpeak_r2/SPEC.md
+36c7aa85405014995a06e77028c608aadb35d49292b1697a7ce5fb38c54ad8a8  tests/cost_offpeak_r2/test_cost_offpeak_r2.py

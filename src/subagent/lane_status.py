@@ -31,6 +31,7 @@ from .lane_state import LaneState
 from .providers.base import os_boundary_refusal, uncontained_refusal
 from .router import clip
 from .secrets import redact_secrets
+from .telemetry.cost import _offpeak_multiplier
 from .telemetry.trace import Trace, open_trace
 
 FILENAME = "lane_status.json"
@@ -1373,4 +1374,9 @@ def _has_price(cfg: Any) -> bool:
                 return False
         except (TypeError, ValueError):
             return False
+    if (kind == "per_token" and "offpeak_multiplier" in values
+            and _offpeak_multiplier(values["offpeak_multiplier"]) is None):
+        # A present but invalid multiplier prices no run: the lane is unpriced
+        # and its month spend fails closed (None), never 0.0.
+        return False
     return True

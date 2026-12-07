@@ -655,6 +655,9 @@ GEMINI_USAGE_ARGV = ["agy", "--sandbox", "-p", "/usage", "--output-format", "jso
 GEMINI_USAGE_TIMEOUT_SECONDS = 30.0
 GEMINI_USAGE_CACHE_SECONDS = 300.0
 GEMINI_STOP_THRESHOLDS = {"weekly": 0.25, "5h": 0.15}
+# The lane_state.json code a spent-quota closure carries (runs.py writes the
+# refusal's own code, e.g. codex_usage_limit).
+GEMINI_STOP_CODE = "gemini_quota"
 _GEMINI_WINDOWS = ("weekly", "5h")
 # window -> (remaining key, reset key) in a parse_gemini_usage result.
 _GEMINI_USAGE_KEYS = {
@@ -855,6 +858,49 @@ def reset_gemini_usage_cache() -> None:
         _gemini_usage_cache = None
 
 
+def _antigravity_lanes(settings: Any) -> list[str]:
+    """The configured lane names whose provider driver is antigravity.
+
+    Chosen by driver, never by lane name: a claude lane called "gemini" is not
+    one, and an antigravity lane called anything else is.
+    """
+    providers = getattr(settings, "providers", None)
+    if not isinstance(providers, Mapping):
+        return []
+    return [
+        name for name, cfg in providers.items()
+        if getattr(cfg, "driver", "") == "antigravity"
+    ]
+
+
+def _close_gemini_quota_lanes(settings: Any) -> None:
+    """Close the antigravity lanes while the Gemini quota is under a stop limit.
+
+    The reader carries its own 300 s cache, so two antigravity lanes in one
+    pass, or two passes inside the window, run agy once. A missing reading (agy
+    absent, timeout, unparsable output) or no stop changes nothing: no closure
+    is written, an existing closure is left exactly as it is, and a healthy
+    reading never reopens a lane. Called from the lane refresh only.
+    """
+    lanes = _antigravity_lanes(settings)
+    if not lanes:
+        return
+    usage = gemini_usage()
+    if usage is None:
+        return
+    stop = gemini_stop(usage)
+    if not isinstance(stop, Mapping):
+        return
+    until = _parse_time(stop.get("closed_until"))
+    if until is None:
+        return
+    reason = stop.get("reason")
+    message = reason if isinstance(reason, str) and reason.strip() else "gemini quota is spent"
+    state = LaneState(settings.session_root)
+    for name in lanes:
+        state.close(name, until, GEMINI_STOP_CODE, message)
+
+
 def deepseek_balance(payload: Any) -> dict[str, Any] | None:
     """Reduce the DeepSeek balance response to stable usage fields."""
     if not isinstance(payload, Mapping):
@@ -906,6 +952,13 @@ def probe_stale_lanes(
     store.redact_keys = tuple(dict.fromkeys((
         *store.redact_keys, *getattr(settings, "leaked_keys", ()),
     )))
+    # The quota read happens before the first snapshot, on every pass, stale or
+    # not, so an antigravity lane is already a closure by the time
+    # lanes_to_probe decides what to prompt. It must never stop the refresh.
+    try:
+        _close_gemini_quota_lanes(settings)
+    except Exception:  # noqa: BLE001 - an unreadable quota is not a failed refresh
+        log.warning("gemini quota closure step skipped", exc_info=True)
     # The probe's own child runs with trace off; its record belongs to the
     # server's trace, so resolve that here rather than from probe_settings.
     probe_trace = trace if trace is not None else open_trace(

@@ -1,4 +1,7 @@
-"""Through runs.py: the holder runs before the bridge proxy is built and started (SPEC 5, 6)."""
+"""Through runs.py: the holder runs before the bridge proxy is built and started (SPEC 5, 6).
+
+The real `bridge_proxy` runs (it calls `ensure_gateway`); only the BridgeProxy class is stubbed.
+"""
 
 from __future__ import annotations
 
@@ -14,34 +17,6 @@ from .conftest import EMPTY, LANE
 HOLDER = "subagent-hold-1"
 
 
-@pytest.fixture
-def order(monkeypatch, lane_env, proxy):
-    """Snapshot the fake's containers at the moment the proxy is built and started."""
-    from subagent.vm import AppleContainerBackend
-
-    from tests.p3_driver.conftest import StubProxy
-
-    seen: dict[str, list] = {"built": [], "started": []}
-    real_bridge = AppleContainerBackend.bridge_proxy
-
-    def snap() -> dict[str, str]:
-        return {n: c["state"] for n, c in lane_env.state_json()["containers"].items()}
-
-    def bridge_proxy(self, vm, routes, **kwargs):
-        seen["built"].append(snap())
-        return real_bridge(self, vm, routes, **kwargs)
-
-    real_start = StubProxy.start
-
-    def start(self):
-        seen["started"].append(snap())
-        return real_start(self)
-
-    monkeypatch.setattr(AppleContainerBackend, "bridge_proxy", bridge_proxy)
-    monkeypatch.setattr(StubProxy, "start", start)
-    return seen
-
-
 def _go(tmp_path, settings, worktree):
     reg = Registry(settings, start_reaper=False, trace=Trace(tmp_path / "trace.jsonl"))
     try:
@@ -52,23 +27,23 @@ def _go(tmp_path, settings, worktree):
 
 
 def test_holder_is_running_when_the_proxy_is_built_and_started(
-        make_lane_settings, lane_env, tmp_path, worktree, order):
+        make_lane_settings, lane_env, tmp_path, worktree, proxy):
     run = _go(tmp_path, make_lane_settings(), worktree)
     assert run.state == COMPLETED, (run.state, run.error)
-    assert len(order["built"]) == 1 and len(order["started"]) == 1
-    assert order["built"][0].get(HOLDER) == "running"
-    assert order["started"][0].get(HOLDER) == "running"
+    assert len(proxy["built"]) == 1 and len(proxy["started"]) == 1
+    assert proxy["built"][0].get(HOLDER) == "running"
+    assert proxy["started"][0].get(HOLDER) == "running"
 
 
 def test_holder_start_precedes_the_proxy_in_the_call_log(
-        make_lane_settings, lane_env, tmp_path, worktree, order):
+        make_lane_settings, lane_env, tmp_path, worktree, proxy):
     _go(tmp_path, make_lane_settings(), worktree)
     names = [str(c["parsed"]["other"].get("name", "")) for c in lane_env.runs()]
     assert HOLDER in names
     assert names.index(HOLDER) < names.index("subagent-run-1")
 
 
-def test_a_finished_run_leaves_no_holder(make_lane_settings, lane_env, tmp_path, worktree, order):
+def test_a_finished_run_leaves_no_holder(make_lane_settings, lane_env, tmp_path, worktree, proxy):
     _go(tmp_path, make_lane_settings(), worktree)
     assert lane_env.resources() == EMPTY
 
@@ -89,8 +64,6 @@ def test_holder_failure_ends_the_run_without_a_proxy_or_worker(
     monkeypatch.setattr(AppleContainerBackend, "_run_cli", run_cli)
     run = _go(tmp_path, make_lane_settings(), worktree)
     assert run.state == FAILED, (run.state, run.error)
-    assert proxy.started == 0 and proxy.calls == []
+    assert proxy["built"] == [] and proxy["start_calls"] == 0
     assert lane_env.worker_runs() == []
-    assert not [c for c in lane_env.runs()
-                if str(c["parsed"]["other"].get("name", "")).startswith("subagent-xfer-")]
     assert lane_env.resources() == EMPTY

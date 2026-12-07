@@ -757,6 +757,8 @@ class AppleContainerBackend:
         # Set by cancel(): a container operation that has not spawned yet must
         # not start, and one already running is killed by _active_process.
         self._cancelled = threading.Event()
+        # Holders this object started and verified; only these are trusted on inspect.
+        self._holders: set[str] = set()
 
     # --- process plumbing -------------------------------------------------
 
@@ -1102,6 +1104,7 @@ class AppleContainerBackend:
             _run_name(vm.slot), _verify_name(vm.slot),
             _xfer_name(vm.slot), _canary_name(vm.slot), _holder_name(vm.slot),
         )
+        self._holders.discard(_holder_name(vm.slot))
         for name in containers:
             self._destroy_one("container", name, removed, missing, failed)
         self._destroy_one("volume", vm.volume, removed, missing, failed)
@@ -1606,15 +1609,24 @@ class AppleContainerBackend:
         except ValueError:
             return False
         rows = data if isinstance(data, list) else [data]
-        return bool(rows) and isinstance(rows[0], dict) and rows[0].get("status") == "running"
+        if not rows or not isinstance(rows[0], dict):
+            return False
+        status = rows[0].get("status")
+        if isinstance(status, dict):
+            status = status.get("state")
+        return isinstance(status, str) and status == "running"
 
     def ensure_gateway(self, vm: VmSlot) -> None:
         """Keep one hardened sleeping container on the slot network so the gateway
         address exists on the host before BridgeProxy binds it."""
         self._check_cancelled()
         name = _holder_name(vm.slot)
-        if self._holder_running(name):
+        running = self._holder_running(name)
+        if running and name in self._holders:
             return
+        # A holder this object did not start (or that stopped) is replaced, so the
+        # running one always has the hardening of this code.
+        self._holders.discard(name)
         self._remove_container(name)
         argv = [
             "run", "-d", "--name", name, "--network", vm.network,
@@ -1628,6 +1640,7 @@ class AppleContainerBackend:
             self._checked(argv, "holder_failed")
             if not self._holder_running(name):
                 raise IsolationError("holder_failed", f"{name} is not running")
+            self._holders.add(name)
         except IsolationError as exc:
             self._remove_container(name)
             if exc.reason == "holder_failed":

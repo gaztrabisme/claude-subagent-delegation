@@ -16,6 +16,7 @@ from __future__ import annotations
 import argparse
 import datetime as dt
 import json
+import math
 import os
 import re
 import sys
@@ -240,12 +241,50 @@ def _peak_note(ts: float, offpeak: Any) -> str | None:
     return "offpeak" if off else "peak"
 
 
+# COST-OFFPEAK: the built-in peak window — Monday to Friday, UTC, hours
+# [01:00, 04:00) and [06:00, 10:00). Everything else is off-peak: all other
+# weekday hours and all of Saturday and Sunday. It applies whenever a
+# provider's pricing table carries `offpeak_multiplier`; boundaries are exact.
+_PEAK_WINDOWS = ((1, 4), (6, 10))
+
+
+def _offpeak_multiplier(raw: Any) -> float | None:
+    """The `offpeak_multiplier` value: a finite number greater than 0, or None
+    when it is present but invalid (None, 0, negative, non-finite, a bool, a
+    string). An invalid multiplier leaves the run unpriced — never 0, never the
+    unmultiplied price."""
+    if isinstance(raw, bool) or not isinstance(raw, (int, float)):
+        return None
+    try:
+        f = float(raw)
+    except OverflowError:
+        return None
+    if not math.isfinite(f) or f <= 0:
+        return None
+    return f
+
+
+def _builtin_peak(ts: Any) -> bool | None:
+    """True/False when `ts` falls in the built-in peak window (Mon-Fri UTC,
+    hours [01,04) and [06,10)), else None when `ts` is unusable. The weekday is
+    the UTC weekday of the timestamp."""
+    try:
+        when = dt.datetime.fromtimestamp(ts, dt.UTC)
+    except (TypeError, ValueError, OSError, OverflowError):
+        return None
+    return when.weekday() < 5 and any(lo <= when.hour < hi for lo, hi in _PEAK_WINDOWS)
+
+
 def price_run(usage, credits, provider_cfg, pricing, ts) -> dict[str, Any]:
     """Price one finished run in-process, at run end.
 
     Returns {"provider_usd", "counterfactual_usd", "kind", "note"}. per_token
-    uses the configured rates (the timestamp only labels peak/offpeak when the
-    provider declares `offpeak_hours_utc`); credits are priced at
+    uses the configured rates: the timestamp labels peak/offpeak when the
+    provider declares `offpeak_hours_utc`, and when it declares
+    `offpeak_multiplier` the built-in peak window prices the run's END (`ts`) —
+    an off-peak end costs the multiplier, a present-but-invalid multiplier (or
+    an unusable `ts`) leaves the run unpriced. counterfactual_usd is never
+    multiplied, and the other kinds ignore the key. credits are priced at
     `usd_per_credit`; local at `usd`; a known flat_plan fee is spread at report
     time, while an absent monthly price stays unknown.
     """
@@ -284,6 +323,18 @@ def price_run(usage, credits, provider_cfg, pricing, ts) -> dict[str, Any]:
                 / M
             )
         note = _peak_note(ts, values.get("offpeak_hours_utc"))
+        if "offpeak_multiplier" in values:
+            # The run is priced wholly by its end: no split across a window edge.
+            mult = _offpeak_multiplier(values["offpeak_multiplier"])
+            peak = _builtin_peak(ts)
+            if mult is None or peak is None:
+                # Present but invalid, or an unusable end timestamp: unknown,
+                # never 0 and never the unmultiplied price.
+                provider_usd = None
+            elif not peak and provider_usd is not None:
+                provider_usd = read_amount(provider_usd * mult)
+            if note is None and peak is not None:
+                note = "peak" if peak else "offpeak"
     elif kind == "credits":
         rate = _num(values.get("usd_per_credit"))
         # absent credits are not a cost; a present but rejected value is unknown
@@ -617,6 +668,17 @@ def provider_costs(
                         )
                         / M
                     )
+                    if "offpeak_multiplier" in spec:
+                        # The same rule as price_run, by the record's end `ts`:
+                        # an off-peak record costs the multiplier, and a
+                        # present-but-invalid multiplier (or an unusable `ts`)
+                        # leaves the record unpriced.
+                        mult = _offpeak_multiplier(spec["offpeak_multiplier"])
+                        peak = _builtin_peak(r["ts"])
+                        if mult is None or peak is None:
+                            cost = None
+                        elif not peak and cost is not None:
+                            cost = read_amount(cost * mult)
         r["provider_usd"] = cost
 
 

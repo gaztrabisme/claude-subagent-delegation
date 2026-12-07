@@ -440,6 +440,10 @@ def _xfer_name(slot: int) -> str:
     return f"subagent-xfer-{slot}"
 
 
+def _holder_name(slot: int) -> str:
+    return f"subagent-hold-{slot}"
+
+
 def _canary_name(slot: int) -> str:
     return f"subagent-canary-{slot}"
 
@@ -1096,7 +1100,7 @@ class AppleContainerBackend:
         failed: dict[str, str] = {}
         containers = (
             _run_name(vm.slot), _verify_name(vm.slot),
-            _xfer_name(vm.slot), _canary_name(vm.slot),
+            _xfer_name(vm.slot), _canary_name(vm.slot), _holder_name(vm.slot),
         )
         for name in containers:
             self._destroy_one("container", name, removed, missing, failed)
@@ -1590,6 +1594,46 @@ class AppleContainerBackend:
         ]
         self._checked(argv, "helper_failed")
 
+    def _holder_running(self, name: str) -> bool:
+        try:
+            code, out, _ = self._run_cli(["inspect", name])
+        except IsolationError:
+            return False
+        if code != 0:
+            return False
+        try:
+            data = json.loads(_decode(out))
+        except ValueError:
+            return False
+        rows = data if isinstance(data, list) else [data]
+        return bool(rows) and isinstance(rows[0], dict) and rows[0].get("status") == "running"
+
+    def ensure_gateway(self, vm: VmSlot) -> None:
+        """Keep one hardened sleeping container on the slot network so the gateway
+        address exists on the host before BridgeProxy binds it."""
+        self._check_cancelled()
+        name = _holder_name(vm.slot)
+        if self._holder_running(name):
+            return
+        self._remove_container(name)
+        argv = [
+            "run", "-d", "--name", name, "--network", vm.network,
+            "--cpus", str(self.config.cpus), "-m", self.config.memory,
+            "-u", self.config.user, "--ulimit",
+            f"nproc={self.config.nproc}:{self.config.nproc}",
+            "--read-only", "--cap-drop", "ALL",
+            vm.image_tag, "sleep", "86400",
+        ]
+        try:
+            self._checked(argv, "holder_failed")
+            if not self._holder_running(name):
+                raise IsolationError("holder_failed", f"{name} is not running")
+        except IsolationError as exc:
+            self._remove_container(name)
+            if exc.reason == "holder_failed":
+                raise
+            raise IsolationError("holder_failed", exc.detail or str(exc)) from exc
+
     def _remove_container(self, name: str) -> None:
         try:
             code, _, _ = self._run_cli(["rm", "-f", name])
@@ -1961,6 +2005,7 @@ class AppleContainerBackend:
         max_tokens: int,
         **extra: Any,
     ) -> BridgeProxy:
+        self.ensure_gateway(vm)
         route_list = list(routes)
         options = dict(extra)
         options["bearer_auth"] = True

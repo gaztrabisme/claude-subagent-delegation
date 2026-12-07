@@ -13,6 +13,7 @@ Options (a subset of the real CLI, enough for the claude driver):
   --settings FILE      Claude settings.json holding the PreToolUse hook
   --resume ID          reuse ID as the session id (echoed in system/init)
   FAKE_FAIL_MODEL=M    exit 1 with a cli_error before any work, for that model
+  FAKE_NO_HOOK_OK=1    run the scenario script without a PreToolUse hook (container worker)
   .subagent/fake_message.txt  if the scenario writes it, it is the final message
 """
 
@@ -86,7 +87,8 @@ if hook:
                           text=True, env=env)
     if proc.returncode != 0:
         denied = (proc.stderr or proc.stdout or "denied").strip()
-else:
+elif os.environ.get("FAKE_NO_HOOK_OK") != "1":
+    # FAKE_NO_HOOK_OK=1 stands for the container worker, which has no host guard hook.
     denied = "no PreToolUse hook in the settings file"
 
 if denied:

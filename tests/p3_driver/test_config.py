@@ -25,6 +25,7 @@ def test_container_isolation_is_recognised(tmp_path):
 def test_default_and_host_lanes_are_not_container_lanes(tmp_path):
     from subagent.container_driver import is_container_lane
 
+    (tmp_path / "a").mkdir()
     _, default = _lane(tmp_path / "a", isolation=None)
     assert is_container_lane(default) is False
     (tmp_path / "b").mkdir()

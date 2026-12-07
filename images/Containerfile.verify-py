@@ -1,0 +1,22 @@
+# subagent-verify-py:v1 - offline verification image: Python and uv, no canary.
+ARG BASE_IMAGE
+FROM ${BASE_IMAGE}
+ARG UV_VERSION
+ARG PYTHON_VERSION
+USER root
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends python3 python3-venv python3-pip git \
+    && apt-get clean \
+    && find /var/lib/apt/lists -type f -delete
+RUN python3 -m venv /opt/uv \
+    && /opt/uv/bin/pip install --no-cache-dir uv==${UV_VERSION} \
+    && ln -s /opt/uv/bin/uv /usr/local/bin/uv
+RUN (userdel -r node || true) \
+    && groupadd -g 1000 worker \
+    && useradd -u 1000 -g 1000 -m -d /home/worker -s /bin/sh worker
+ENV HOME=/home/worker
+ENV UV_PYTHON_INSTALL_DIR=/opt/python
+RUN uv python install ${PYTHON_VERSION} \
+    && chmod -R a+rX /opt/python
+WORKDIR /workspace
+USER 1000:1000

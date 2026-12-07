@@ -1,0 +1,19 @@
+# subagent-claude:v1 - locked worker image. Built by `subagent vm build-images`.
+ARG BASE_IMAGE
+FROM ${BASE_IMAGE}
+ARG CLAUDE_VERSION
+USER root
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends python3 \
+    && apt-get clean \
+    && find /var/lib/apt/lists -type f -delete
+RUN npm install -g @anthropic-ai/claude-code@${CLAUDE_VERSION} \
+    && npm cache clean --force
+RUN (userdel -r node || true) \
+    && groupadd -g 1000 worker \
+    && useradd -u 1000 -g 1000 -m -d /home/worker -s /bin/sh worker
+COPY subagent-canary /usr/local/bin/subagent-canary
+RUN chmod 0755 /usr/local/bin/subagent-canary
+ENV HOME=/home/worker
+WORKDIR /workspace
+USER 1000:1000

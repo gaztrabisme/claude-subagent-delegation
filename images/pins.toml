@@ -1,0 +1,14 @@
+# Version pins for the operator image build (`subagent vm build-images`).
+# Bases are local tagged refs: the build never pulls.
+[base]
+claude = "node:22-slim"
+verify_py = "node:22-slim"
+
+[claude]
+version = "2.1.332"
+
+[uv]
+version = "0.6.11"
+
+[python]
+version = "3.12.8"

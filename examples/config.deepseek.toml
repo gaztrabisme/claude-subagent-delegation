@@ -13,9 +13,10 @@ vendor = "deepseek"
 network_allow = ["api.deepseek.com"]
 
 [providers.deepseek.pricing]
-# Peak rates, USD per 1M tokens. Off-peak is half; peak is used here so the
-# saving is never overstated.
+# Peak rates, USD per 1M tokens. Runs that end outside the peak window
+# (Mon-Fri UTC 01-04 and 06-10) are priced at offpeak_multiplier times these.
 kind = "per_token"
+offpeak_multiplier = 0.5
 input = 1.32
 output = 3.96
 cache_read = 0.044

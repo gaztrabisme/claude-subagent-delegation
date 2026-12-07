@@ -12,9 +12,11 @@ import json
 import threading
 from collections.abc import Callable
 from pathlib import Path
+from typing import Any
 
 from ..config import Settings
 from ..runs import Agent, Registry, RegistryError, Run
+from ..secrets import redact_secrets
 from .dispatch import DispatchError, TaskOutcome, TaskRequest
 
 _SLICE_S = 5.0
@@ -79,15 +81,16 @@ class RegistryDispatcher:
                     run.done.wait(_CANCEL_GRACE_S)
                     break
             if was_cancelled:
-                return self._outcome(run, agent, workspace, started, forced="cancelled")
-            return self._outcome(run, agent, workspace, started)
+                return self._outcome(run, agent, workspace, started, self.settings.leaked_keys,
+                                 forced="cancelled")
+            return self._outcome(run, agent, workspace, started, self.settings.leaked_keys)
         finally:
             if agent is not None:
                 with contextlib.suppress(Exception):  # a close failure must not hide the result
                     agent.close("graph task finished")
 
     @staticmethod
-    def _outcome(run: Run, agent: Agent, workspace: Path, started: float,
+    def _outcome(run: Run, agent: Agent, workspace: Path, started: float, keys: Any,
                  forced: str | None = None) -> TaskOutcome:
         detail = run.detail()
         status = forced or _STATE.get(run.state, "failed")
@@ -96,6 +99,8 @@ class RegistryDispatcher:
         text = str(detail.get("result") or run.result_text or run.final_response or "")
         result_json: dict | None = None
         raw = _read_fresh(workspace / ".subagent" / "result.json", _RESULT_JSON_CAP, started)
+        if raw is not None:
+            raw = redact_secrets(raw, keys)
         if raw is not None and len(raw) <= _RESULT_JSON_CAP:
             try:
                 loaded = json.loads(raw)
@@ -104,6 +109,8 @@ class RegistryDispatcher:
                 result_json = None
         verdict = result_json.get("verdict") if result_json else None
         tcr = _read_fresh(workspace / ".subagent" / "test_change_request.md", _TCR_CAP, started)
+        if tcr:
+            tcr = redact_secrets(tcr, keys)
         cost = run.cost or {}
         usd = cost.get("provider_usd")
         return TaskOutcome(

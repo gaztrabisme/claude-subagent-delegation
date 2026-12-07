@@ -575,7 +575,7 @@ def _live_note(run: Run, event: dict[str, Any]) -> None:
         noted = True
     text = _assistant_text(event)
     if text:
-        run.note(f"assistant: {_clip(text, 240)}")
+        run.note(f"assistant: {_clip(redact_secrets(text, run.redact_keys), 240)}")
         noted = True
     if noted:
         event["_noted"] = True
@@ -813,6 +813,8 @@ class Run:
     warning: str | None = None
     event_count: int = 0
     transcript: deque[str] = field(default_factory=lambda: deque(maxlen=400))
+    # Key names and literals a child's text is scrubbed against as it enters the run.
+    redact_keys: Any = ()
     status_ready: threading.Event = field(default_factory=threading.Event, repr=False)
     done: threading.Event = field(default_factory=threading.Event)
     # MCP waits end at a human gate as well as at a terminal result. `done`
@@ -958,6 +960,9 @@ class Run:
             for key in ("run_id", "agent_id", "state", "phase", "lane", "provider",
                         "driver", "fallback", "finish_reason", "usage"):
                 out[key] = summary[key]
+            for key in ("result", "error", "error_detail"):
+                if isinstance(out.get(key), str):
+                    out[key] = redact_secrets(out[key], self.redact_keys)
             if self.hops:
                 out["hops"] = list(self.hops)
             if self.cold_load and "cold_load" not in out:
@@ -1000,7 +1005,7 @@ class Run:
 
     def note(self, line: str) -> None:
         self.event_count += 1
-        self.transcript.append(line)
+        self.transcript.append(redact_secrets(line, self.redact_keys))
 
 
 class Agent:
@@ -1200,6 +1205,7 @@ class Agent:
                else {}),
         )
         run.transcript = deque(maxlen=self.settings.transcript_limit)
+        run.redact_keys = self.settings.leaked_keys
         with self._wake:
             # A release claim may land between the check above and this queue
             # append. Re-check under the same lock the claim takes.
@@ -2549,7 +2555,7 @@ class Agent:
         text = ""
         for event in events:
             if event.get("type") == "result":
-                text = str(event.get("result") or "")
+                text = redact_secrets(str(event.get("result") or ""), self.settings.leaked_keys)
         return text.strip()
 
     def _turn(self, run: Run, prompt: str, resume: str | None) -> None:
@@ -2902,7 +2908,7 @@ class Agent:
                     run.note(f"tool_use: {name}")
             text = _assistant_text(event)
             if text and not noted:
-                run.note(f"assistant: {_clip(text, 240)}")
+                run.note(f"assistant: {_clip(redact_secrets(text, run.redact_keys), 240)}")
             return
         if kind == "result":
             if capabilities(self.driver).native_outcome and "outcome" in event:

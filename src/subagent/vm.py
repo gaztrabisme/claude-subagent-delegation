@@ -445,6 +445,26 @@ _HOLDER_LOCKS: dict[str, threading.Lock] = {}
 _HOLDER_LOCKS_GUARD = threading.Lock()
 
 
+# Slot allocations (slot, slot_token) whose holder ensure_gateway refused as foreign;
+# destroy of such an allocation must not sweep the holder name by name.
+_HOLDER_CONFLICTS: set[tuple[int, str]] = set()
+
+
+def _record_conflict(vm: VmSlot) -> None:
+    with _HOLDER_LOCKS_GUARD:
+        _HOLDER_CONFLICTS.add((vm.slot, vm.slot_token))
+
+
+def _clear_conflict(vm: VmSlot) -> None:
+    with _HOLDER_LOCKS_GUARD:
+        _HOLDER_CONFLICTS.discard((vm.slot, vm.slot_token))
+
+
+def _conflict_recorded(vm: VmSlot) -> bool:
+    with _HOLDER_LOCKS_GUARD:
+        return (vm.slot, vm.slot_token) in _HOLDER_CONFLICTS
+
+
 def _holder_lock(name: str) -> threading.Lock:
     with _HOLDER_LOCKS_GUARD:
         return _HOLDER_LOCKS.setdefault(name, threading.Lock())
@@ -1112,11 +1132,21 @@ class AppleContainerBackend:
         failed: dict[str, str] = {}
         containers = (
             _run_name(vm.slot), _verify_name(vm.slot),
-            _xfer_name(vm.slot), _canary_name(vm.slot), _holder_name(vm.slot),
+            _xfer_name(vm.slot), _canary_name(vm.slot),
         )
-        self._holders.discard(_holder_name(vm.slot))
+        holder = _holder_name(vm.slot)
+        self._holders.discard(holder)
         for name in containers:
             self._destroy_one("container", name, removed, missing, failed)
+        if _conflict_recorded(vm):
+            # ensure_gateway refused this name as foreign: remove it only if inspect
+            # proves our label; otherwise leave it, reporting neither removed nor failed.
+            kind, row = self._holder_probe(holder)
+            if row is not None and self._row_owned_by_label(row, vm.slot):
+                self._destroy_one("container", holder, removed, missing, failed)
+        else:
+            self._destroy_one("container", holder, removed, missing, failed)
+        _clear_conflict(vm)
         self._destroy_one("volume", vm.volume, removed, missing, failed)
         self._destroy_one("network", vm.network, removed, missing, failed)
         report = DestroyReport(tuple(removed), tuple(missing), failed)
@@ -1607,22 +1637,27 @@ class AppleContainerBackend:
         ]
         self._checked(argv, "helper_failed")
 
-    def _holder_row(self, name: str) -> dict[str, Any] | None:
-        """The inspected row of `name`, or None when the CLI reports no container."""
+    def _holder_probe(self, name: str) -> tuple[str, dict[str, Any] | None]:
+        """("none", None): the CLI reports no such container (non-zero exit);
+        ("unknown", None): inspect raised or printed something that is not a list of
+        objects, so nothing is proven; ("row", row): the first inspected row."""
         try:
             code, out, _ = self._run_cli(["inspect", name])
         except IsolationError:
-            return None
+            return "unknown", None
         if code != 0:
-            return None
+            return "none", None
         try:
             data = json.loads(_decode(out))
         except ValueError:
-            return None
-        rows = data if isinstance(data, list) else [data]
-        if not rows or not isinstance(rows[0], dict):
-            return None
-        return rows[0]
+            return "unknown", None
+        if not isinstance(data, list) or not data or not isinstance(data[0], dict):
+            return "unknown", None
+        return "row", data[0]
+
+    def _holder_row(self, name: str) -> dict[str, Any] | None:
+        """The inspected row of `name`, or None when there is none or it is unreadable."""
+        return self._holder_probe(name)[1]
 
     @staticmethod
     def _row_running(row: dict[str, Any] | None) -> bool:
@@ -1654,7 +1689,14 @@ class AppleContainerBackend:
         self._check_cancelled()
         name = _holder_name(vm.slot)
         with _holder_lock(name):
-            self._ensure_gateway_locked(vm, name)
+            self._check_cancelled()
+            try:
+                self._ensure_gateway_locked(vm, name)
+            except IsolationError as exc:
+                if exc.reason == "holder_conflict":
+                    _record_conflict(vm)
+                raise
+            _clear_conflict(vm)
 
     def _ensure_gateway_locked(self, vm: VmSlot, name: str) -> None:
         row = self._holder_row(name)
@@ -1663,6 +1705,17 @@ class AppleContainerBackend:
         if owned and self._row_running(row):
             return
         self._holders.discard(name)
+        # The holder is a spawn like any other: same slot, image and network gates.
+        self._check_slot(vm.slot)
+        self._check_image_ref(vm.image_tag)
+        lock = self._image_lock(vm)
+        if vm.image_tag not in lock:
+            raise SpawnRefused(
+                "image_unlocked", f"tag {vm.image_tag!r} is not in the image lock"
+            )
+        self._image_gate(vm, lock[vm.image_tag])
+        self._network_gate(vm)
+        self._check_cancelled()
         if owned:
             # Ours but not running: replace it.
             self._remove_container(name)
@@ -1682,19 +1735,18 @@ class AppleContainerBackend:
             code, detail = None, exc.detail or str(exc)
         if code != 0:
             # Nothing is known to be created by this call: reconcile by inspecting.
-            existing = self._holder_row(name)
-            if existing is None:
+            kind, existing = self._holder_probe(name)
+            if kind == "none":
                 raise IsolationError("holder_failed", detail)
-            if self._row_owned_by_label(existing, vm.slot):
+            if existing is not None and self._row_owned_by_label(existing, vm.slot):
                 if self._row_running(existing):
                     return  # adopted; not recorded, re-proven by label each call
-                if code is None:
-                    # The raised run left our labelled, stopped holder behind.
-                    self._remove_container(name)
-                    raise IsolationError("holder_failed", detail)
+                self._remove_container(name)
+                raise IsolationError("holder_failed", detail)
             raise IsolationError(
                 "holder_conflict",
-                f"{name} exists and is not a running holder of slot {vm.slot}; left untouched",
+                f"{name} exists or is unreadable and is not a proven holder of slot "
+                f"{vm.slot}; left untouched",
             )
         try:
             if not self._holder_running(name):

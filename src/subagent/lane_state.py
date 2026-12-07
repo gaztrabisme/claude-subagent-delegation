@@ -189,6 +189,44 @@ class LaneState:
             data[lane] = entry
             self._write(data)
 
+    def close_if_later(self, lane: str, until: datetime, code: str, message: str) -> bool:
+        """Close `lane` only when `until` outlasts whatever already closes it.
+
+        The read, the compare and the write are one critical section under
+        `_locked` (the lock `close` uses), so a stop reading can neither reopen
+        a live closure with a stale or shorter reading nor erase a
+        `harness_unverified` hold that landed after the read. Returns False and
+        writes nothing when `until` is not in the future, when the existing
+        entry is a `harness_unverified` hold (live or expired), or when the
+        existing closure is still live and reaches at least as far as `until`.
+        Otherwise writes the entry `close` would write, with `until` capped at
+        MAX_CLOSE after now, and returns True: an expired entry with any other
+        code is replaced, and a live entry with a shorter `closed_until` is
+        extended.
+        """
+        now = _now()
+        if until <= now:
+            return False
+        until = min(until, now + MAX_CLOSE)
+        with self._locked():
+            data = self._load()
+            entry = data.get(lane)
+            entry = dict(entry) if isinstance(entry, dict) else {}
+            if entry.get("code") == "harness_unverified":
+                return False
+            held_until = _parse(entry.get("closed_until"))
+            if held_until is not None and held_until > now and held_until >= until:
+                return False
+            entry.update({
+                "closed_until": until.isoformat(),
+                "code": code,
+                "message": message,
+                "set_at": now.isoformat(),
+            })
+            data[lane] = entry
+            self._write(data)
+        return True
+
     def record_verified(self, lane: str, version: str) -> None:
         """Remember the harness version that passed conformance checks."""
         if not isinstance(version, str) or not version:

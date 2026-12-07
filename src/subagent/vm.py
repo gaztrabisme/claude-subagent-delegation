@@ -440,6 +440,16 @@ def _xfer_name(slot: int) -> str:
     return f"subagent-xfer-{slot}"
 
 
+_HOLDER_LABEL = "subagent.holder"
+_HOLDER_LOCKS: dict[str, threading.Lock] = {}
+_HOLDER_LOCKS_GUARD = threading.Lock()
+
+
+def _holder_lock(name: str) -> threading.Lock:
+    with _HOLDER_LOCKS_GUARD:
+        return _HOLDER_LOCKS.setdefault(name, threading.Lock())
+
+
 def _holder_name(slot: int) -> str:
     return f"subagent-hold-{slot}"
 
@@ -1597,47 +1607,90 @@ class AppleContainerBackend:
         ]
         self._checked(argv, "helper_failed")
 
-    def _holder_running(self, name: str) -> bool:
+    def _holder_row(self, name: str) -> dict[str, Any] | None:
+        """The inspected row of `name`, or None when the CLI reports no container."""
         try:
             code, out, _ = self._run_cli(["inspect", name])
         except IsolationError:
-            return False
+            return None
         if code != 0:
-            return False
+            return None
         try:
             data = json.loads(_decode(out))
         except ValueError:
-            return False
+            return None
         rows = data if isinstance(data, list) else [data]
         if not rows or not isinstance(rows[0], dict):
+            return None
+        return rows[0]
+
+    @staticmethod
+    def _row_running(row: dict[str, Any] | None) -> bool:
+        if row is None:
             return False
-        status = rows[0].get("status")
+        status = row.get("status")
         if isinstance(status, dict):
             status = status.get("state")
         return isinstance(status, str) and status == "running"
 
+    @staticmethod
+    def _row_owned_by_label(row: dict[str, Any] | None, slot: int) -> bool:
+        if row is None:
+            return False
+        conf = row.get("configuration")
+        labels = conf.get("labels") if isinstance(conf, dict) else None
+        if not isinstance(labels, dict):
+            return False
+        value = labels.get(_HOLDER_LABEL)
+        return isinstance(value, str) and value == str(slot)
+
+    def _holder_running(self, name: str) -> bool:
+        return self._row_running(self._holder_row(name))
+
     def ensure_gateway(self, vm: VmSlot) -> None:
         """Keep one hardened sleeping container on the slot network so the gateway
-        address exists on the host before BridgeProxy binds it."""
+        address exists on the host before BridgeProxy binds it. Only a holder proven
+        to be ours (label, or this object's own record) is adopted or removed."""
         self._check_cancelled()
         name = _holder_name(vm.slot)
-        running = self._holder_running(name)
-        if running and name in self._holders:
+        with _holder_lock(name):
+            self._ensure_gateway_locked(vm, name)
+
+    def _ensure_gateway_locked(self, vm: VmSlot, name: str) -> None:
+        row = self._holder_row(name)
+        owned = row is not None and (
+            name in self._holders or self._row_owned_by_label(row, vm.slot))
+        if owned and self._row_running(row):
+            self._holders.add(name)
             return
-        # A holder this object did not start (or that stopped) is replaced, so the
-        # running one always has the hardening of this code.
         self._holders.discard(name)
-        self._remove_container(name)
+        if owned:
+            # Ours but not running: replace it.
+            self._remove_container(name)
         argv = [
             "run", "-d", "--name", name, "--network", vm.network,
+            "--label", f"{_HOLDER_LABEL}={vm.slot}",
             "--cpus", str(self.config.cpus), "-m", self.config.memory,
             "-u", self.config.user, "--ulimit",
             f"nproc={self.config.nproc}:{self.config.nproc}",
             "--read-only", "--cap-drop", "ALL",
             vm.image_tag, "sleep", "86400",
         ]
+        code, _, err = self._run_cli(argv)
+        if code != 0:
+            # Nothing was created by this call: never remove what is there.
+            existing = self._holder_row(name)
+            if existing is not None:
+                if self._row_running(existing) and self._row_owned_by_label(
+                        existing, vm.slot):
+                    self._holders.add(name)
+                    return
+                raise IsolationError(
+                    "holder_conflict",
+                    f"{name} exists and is not a running holder of slot {vm.slot}; left untouched",
+                )
+            raise IsolationError("holder_failed", _decode(err).strip() or f"exit {code}")
         try:
-            self._checked(argv, "holder_failed")
             if not self._holder_running(name):
                 raise IsolationError("holder_failed", f"{name} is not running")
             self._holders.add(name)

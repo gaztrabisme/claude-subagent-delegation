@@ -767,7 +767,7 @@ class AppleContainerBackend:
         # Set by cancel(): a container operation that has not spawned yet must
         # not start, and one already running is killed by _active_process.
         self._cancelled = threading.Event()
-        # Holders this object started and verified; only these are trusted on inspect.
+        # Holders this object ran itself and verified (never adopted ones).
         self._holders: set[str] = set()
 
     # --- process plumbing -------------------------------------------------
@@ -1661,7 +1661,6 @@ class AppleContainerBackend:
         owned = row is not None and (
             name in self._holders or self._row_owned_by_label(row, vm.slot))
         if owned and self._row_running(row):
-            self._holders.add(name)
             return
         self._holders.discard(name)
         if owned:
@@ -1676,20 +1675,27 @@ class AppleContainerBackend:
             "--read-only", "--cap-drop", "ALL",
             vm.image_tag, "sleep", "86400",
         ]
-        code, _, err = self._run_cli(argv)
+        try:
+            code, _, err = self._run_cli(argv)
+            detail = _decode(err).strip() or f"exit {code}"
+        except IsolationError as exc:
+            code, detail = None, exc.detail or str(exc)
         if code != 0:
-            # Nothing was created by this call: never remove what is there.
+            # Nothing is known to be created by this call: reconcile by inspecting.
             existing = self._holder_row(name)
-            if existing is not None:
-                if self._row_running(existing) and self._row_owned_by_label(
-                        existing, vm.slot):
-                    self._holders.add(name)
-                    return
-                raise IsolationError(
-                    "holder_conflict",
-                    f"{name} exists and is not a running holder of slot {vm.slot}; left untouched",
-                )
-            raise IsolationError("holder_failed", _decode(err).strip() or f"exit {code}")
+            if existing is None:
+                raise IsolationError("holder_failed", detail)
+            if self._row_owned_by_label(existing, vm.slot):
+                if self._row_running(existing):
+                    return  # adopted; not recorded, re-proven by label each call
+                if code is None:
+                    # The raised run left our labelled, stopped holder behind.
+                    self._remove_container(name)
+                    raise IsolationError("holder_failed", detail)
+            raise IsolationError(
+                "holder_conflict",
+                f"{name} exists and is not a running holder of slot {vm.slot}; left untouched",
+            )
         try:
             if not self._holder_running(name):
                 raise IsolationError("holder_failed", f"{name} is not running")

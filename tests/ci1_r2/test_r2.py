@@ -181,9 +181,13 @@ def test_restore_protected_never_removes_the_volume_root_lost_found(
     backend.restore_protected(ready, protected)
     assert (vol / "tests" / "test_a.py").read_bytes() == \
         (worktree / "tests" / "test_a.py").read_bytes()
-    assert (vol / spelling / "w.txt").read_text() == "w\n"
-    assert [p.name for p in vol.iterdir() if fold(p.name) == LF] == [spelling]
-    assert not [t for t in _rm_targets(fake) if root_is_lf(t[len("/workspace/"):])]
+    assert not (vol / spelling / "w.txt").exists()
+    if spelling == LF:
+        assert (vol / LF).is_dir() and not (vol / LF).is_symlink()
+        assert [p.name for p in vol.iterdir() if fold(p.name) == LF] == [LF]
+        assert "/workspace/lost+found" not in _rm_targets(fake)
+    else:
+        assert [p.name for p in vol.iterdir() if fold(p.name) == LF] == []
 
 
 def test_restore_protected_keeps_an_empty_exact_lost_found(backend, ready, vol, worktree):

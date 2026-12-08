@@ -37,6 +37,7 @@ model `_folded_member_path` uses for collisions.
    (`**`, or patterns naming `lost+found`, `Lost+Found/**`, `LOST+FOUND/**`): no `rm` argv
    names it, and the directory and its contents are still in the volume afterwards.
    Ordinary protected paths are still restored to the host's bytes.
+   Narrowed by TCR-CI1-R3-1: only the exact lowercase root directory is kept; see `tests/ci1_r3/SPEC.md`.
 4. **Root helper ownership and modes** (Neon LOW).
    - Every `chown` exec (copy_in and restore_protected) has `-h` (or `--no-dereference`)
      and `-R` (or `--recursive`) as options **before** the owner operand, so it does not

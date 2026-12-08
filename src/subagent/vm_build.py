@@ -53,8 +53,68 @@ def _run(argv: list[str]) -> subprocess.CompletedProcess:
         raise BuildError(f"cannot run {argv[0]}: {exc}") from exc
 
 
+_BASE_RE = re.compile(
+    r"(?P<name>[A-Za-z0-9][A-Za-z0-9._/:-]*)@(?P<digest>sha256:[0-9a-f]{64})")
+_VERSION_RE = re.compile(r"[0-9A-Za-z][0-9A-Za-z._+-]*")
+_VERSION_KEYS = ("CLAUDE_VERSION", "UV_VERSION", "PYTHON_VERSION")
+
+
+def _split_base(ref: object) -> tuple[str, str]:
+    """A base is NAME[:TAG]@sha256:<64 hex>; anything else is refused."""
+    if not isinstance(ref, str) or (m := _BASE_RE.fullmatch(ref)) is None:
+        raise BuildError(f"base image must be NAME[:TAG]@sha256:<64 hex>, got {ref!r}")
+    return m.group("name"), m.group("digest")
+
+
+def _check_values(values: dict) -> None:
+    _split_base(values["BASE_IMAGE"])
+    for key in _VERSION_KEYS:
+        v = values.get(key)
+        if not isinstance(v, str) or _VERSION_RE.fullmatch(v) is None:
+            raise BuildError(f"{key} is not a valid version: {v!r}")
+
+
+def _logical_lines(text: str) -> list[str]:
+    out, cur = [], ""
+    for raw in text.splitlines():
+        line = raw.rstrip()
+        if not cur and line.lstrip().startswith("#"):
+            continue
+        if line.endswith("\\"):
+            cur += line[:-1] + " "
+            continue
+        out.append((cur + line).strip())
+        cur = ""
+    if cur.strip():
+        out.append(cur.strip())
+    return [x for x in out if x]
+
+
+def _check_containerfile(name: str, text: str) -> list[str]:
+    """Return the declared ARG names; refuse a FROM or COPY --from outside the pinned base."""
+    aliases: set[str] = set()
+    declared: list[str] = []
+    for line in _logical_lines(text):
+        parts = line.split()
+        kw = parts[0].upper()
+        if kw == "ARG" and len(parts) > 1:
+            declared.append(re.split(r"[=\s]", parts[1], maxsplit=1)[0])
+        elif kw == "FROM":
+            rest = [p for p in parts[1:] if not p.startswith("--")]
+            if not rest or rest[0] not in ("${BASE_IMAGE}", "$BASE_IMAGE") \
+                    and rest[0].lower() not in aliases:
+                raise BuildError(f"{name}: FROM must name ${{BASE_IMAGE}} or an earlier stage")
+            if len(rest) >= 3 and rest[1].upper() == "AS":
+                aliases.add(rest[2].lower())
+        elif kw == "COPY":
+            for p in parts[1:]:
+                if p.lower().startswith("--from=") and p[7:].lower() not in aliases:
+                    raise BuildError(f"{name}: COPY --from must name an earlier stage")
+    return declared
+
+
 def _digest_of(ref: str) -> str:
-    proc = _run(["container", "image", "inspect", ref])
+    proc = _run(["container", "image", "inspect", "--", ref])
     if proc.returncode != 0:
         raise BuildError(f"image {ref} is not available locally: {proc.stderr.strip()}")
     try:
@@ -105,13 +165,19 @@ def build_images(images_dir: Path, lock_path: Path, only: str | None = None) -> 
     for spec in specs:
         values = _pin_values(pins, spec)
         text = (images_dir / spec.containerfile).read_text(encoding="utf-8")
-        declared = re.findall(r"^\s*ARG\s+(\w+)", text, re.M)
+        declared = _check_containerfile(spec.containerfile, text)
+        if "BASE_IMAGE" not in declared:
+            raise BuildError(f"{spec.containerfile} does not declare ARG BASE_IMAGE")
         unknown = [a for a in declared if a not in values]
         if unknown:
             raise BuildError(f"{spec.containerfile} declares unpinned ARG {unknown[0]}")
+        _check_values(values)
         plans.append((spec, {a: values[a] for a in declared}))
-    for _, args in plans:
-        _digest_of(args["BASE_IMAGE"])  # refuse the whole run before any build starts
+    for _, args in plans:  # refuse the whole run before any build starts
+        name, pinned = _split_base(args["BASE_IMAGE"])
+        local = _digest_of(args["BASE_IMAGE"])
+        if local != pinned:
+            raise BuildError(f"local {name} is {local}, the pin is {pinned}")
     for spec, args in plans:
         with tempfile.TemporaryDirectory(prefix="subagent-build-") as ctx:
             shutil.copy2(images_dir / spec.containerfile, Path(ctx) / spec.containerfile)
@@ -121,7 +187,7 @@ def build_images(images_dir: Path, lock_path: Path, only: str | None = None) -> 
                     "-t", spec.tag]
             for key, value in args.items():
                 argv += ["--build-arg", f"{key}={value}"]
-            argv.append(ctx)
+            argv += ["--", ctx]
             proc = _run(argv)
         if proc.returncode != 0:
             raise BuildError(f"build of {spec.tag} failed: {proc.stderr.strip()}")

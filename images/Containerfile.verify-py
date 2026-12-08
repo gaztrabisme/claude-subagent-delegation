@@ -9,14 +9,14 @@ RUN apt-get update \
     && apt-get clean \
     && find /var/lib/apt/lists -type f -delete
 RUN python3 -m venv /opt/uv \
-    && /opt/uv/bin/pip install --no-cache-dir uv==${UV_VERSION} \
+    && /opt/uv/bin/pip install --no-cache-dir uv=="${UV_VERSION}" \
     && ln -s /opt/uv/bin/uv /usr/local/bin/uv
 RUN (userdel -r node || true) \
     && groupadd -g 1000 worker \
     && useradd -u 1000 -g 1000 -m -d /home/worker -s /bin/sh worker
 ENV HOME=/home/worker
 ENV UV_PYTHON_INSTALL_DIR=/opt/python
-RUN uv python install ${PYTHON_VERSION} \
+RUN uv python install "${PYTHON_VERSION}" \
     && chmod -R a+rX /opt/python
 WORKDIR /workspace
 USER 1000:1000

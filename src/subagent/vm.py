@@ -19,6 +19,7 @@ import re
 import select
 import shutil
 import subprocess
+import sys
 import tarfile
 import tempfile
 import threading
@@ -60,6 +61,7 @@ REFUSAL_REASONS = frozenset({
     "volume_missing",
     "volume_size_mismatch",
     "canary_failed",
+    "bridge_unreachable",
     "env_refused",
     "token_invalid",
     "protected_unrestorable",
@@ -1310,10 +1312,12 @@ class AppleContainerBackend:
         if self._cancelled.is_set():
             raise IsolationError("cancelled", "container operation was cancelled")
 
-    def _gate_call(self, vm: VmSlot, *, network: bool, canary: bool) -> GateResult:
+    def _gate_call(
+        self, vm: VmSlot, *, network: bool, canary: bool, http: bool = False
+    ) -> GateResult:
         started = time.monotonic()
         try:
-            gate = self._gate(vm, network=network, canary=canary)
+            gate = self._gate(vm, network=network, canary=canary, http=http)
         except SpawnRefused as exc:
             self._trace(
                 "gate", vm.slot, outcome="refused", reason=exc.reason,
@@ -1337,7 +1341,9 @@ class AppleContainerBackend:
         )
         return gate
 
-    def _gate(self, vm: VmSlot, *, network: bool, canary: bool) -> GateResult:
+    def _gate(
+        self, vm: VmSlot, *, network: bool, canary: bool, http: bool = False
+    ) -> GateResult:
         self._cli_path()
         if network:
             self._network_gate(vm)
@@ -1349,7 +1355,7 @@ class AppleContainerBackend:
         digest = self._image_gate(vm, lock[vm.image_tag])
         self._volume_gate(vm)
         if canary:
-            self._canary_gate(vm)
+            self._canary_gate(vm, http=http)
         return GateResult(digest, vm.subnet, vm.gateway)
 
     def _network_gate(self, vm: VmSlot) -> None:
@@ -1464,7 +1470,7 @@ class AppleContainerBackend:
             return slot - 1
         return 2
 
-    def _canary_gate(self, vm: VmSlot) -> None:
+    def _canary_gate(self, vm: VmSlot, http: bool = False) -> None:
         name = _canary_name(vm.slot)
         other_port = 22 if vm.proxy_port != 22 else 8000
         other_gateway = f"{self.config.subnet_base}.{self._other_slot(vm.slot)}.1"
@@ -1480,6 +1486,8 @@ class AppleContainerBackend:
             "--block-udp", f"{vm.gateway}:53",
             "--block-v6",
         ]
+        if http:
+            argv += ["--http", f"{vm.gateway}:{vm.proxy_port}"]
         try:
             code, out, err = self._run_cli(
                 argv, timeout=self.config.canary_timeout
@@ -1494,6 +1502,18 @@ class AppleContainerBackend:
         if code != 0 or not any(line.strip() == "CANARY_OK" for line in text.splitlines()):
             self._remove_container(name)
             detail = (text + "\n" + _decode(err)).strip() or f"canary exited {code}"
+            lines = [line.strip() for line in text.splitlines()]
+            if any(line.startswith("CANARY_BRIDGE_UNREACHABLE") for line in lines) and not any(
+                line.startswith("CANARY_LEAK") for line in lines
+            ):
+                exe = os.path.realpath(sys.executable)
+                raise SpawnRefused(
+                    "bridge_unreachable",
+                    f"{detail}\nThe host bridge accepted no HTTP request from inside the slot. "
+                    f"Likely cause: the macOS Application Firewall blocks incoming connections "
+                    f"to {exe}. Check with: "
+                    f"/usr/libexec/ApplicationFirewall/socketfilterfw --getappblocked {exe}",
+                )
             raise SpawnRefused("canary_failed", detail)
 
     # --- run and verify ---------------------------------------------------
@@ -1588,7 +1608,9 @@ class AppleContainerBackend:
                 secret=vm.slot_token,
             )
             raise
-        gate = self._gate_call(vm, network=True, canary=self.config.canary == "live")
+        gate = self._gate_call(
+            vm, network=True, canary=self.config.canary == "live", http=True
+        )
         name = _run_name(vm.slot)
         entries = {
             "ANTHROPIC_BASE_URL": f"http://{vm.gateway}:{vm.proxy_port}",

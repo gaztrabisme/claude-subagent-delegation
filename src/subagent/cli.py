@@ -37,7 +37,7 @@ from types import SimpleNamespace
 from typing import Any
 from urllib.parse import urlsplit
 
-from . import config, envelope
+from . import config, envelope, firewall
 from .commands import init as init_command
 from .commands import install as install_command
 from .commands import providers as providers_command
@@ -622,9 +622,11 @@ def cmd_doctor(args: argparse.Namespace) -> int:
         if goal is not None and not any(row.kind == "command" for row in goal.rows)
         else None
     )
+    firewall_row = firewall.app_firewall_status()
     if args.json:
         response: dict[str, Any] = {
             "ok": not hard,
+            "app_firewall": firewall_row,
             "providers": rows,
             "workspace": workspace_row,
             "loop_auto": settings.loop.auto,
@@ -650,6 +652,8 @@ def cmd_doctor(args: argparse.Namespace) -> int:
                 print(row["warning"], file=sys.stderr)
             if row.get("network_warning") and row["network_warning"] != row.get("warning"):
                 print(row["network_warning"], file=sys.stderr)
+        if firewall_row.get("warning"):
+            print(firewall_row["warning"], file=sys.stderr)
         if goal_warning:
             print(goal_warning, file=sys.stderr)
         elif goal is not None:

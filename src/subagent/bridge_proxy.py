@@ -2,11 +2,13 @@
 from __future__ import annotations
 
 import contextlib
+import errno
 import hmac
 import http.client
 import http.server
 import ipaddress
 import json
+import logging
 import math
 import posixpath
 import re
@@ -16,6 +18,8 @@ from collections.abc import Callable, Collection, Sequence
 from dataclasses import dataclass
 from typing import Any
 from urllib.parse import parse_qsl, unquote, urlsplit
+
+_log = logging.getLogger("subagent.bridge_proxy")
 
 _STAT_KEYS = (
     "requests_total",
@@ -303,6 +307,15 @@ class _BridgeHTTPServer(http.server.ThreadingHTTPServer):
             if proxy.client_timeout is not None:
                 request.settimeout(proxy.client_timeout)
             self.finish_request(request, client_address)
+        except OSError as exc:
+            if exc.errno in (errno.ENOTCONN, errno.ECONNRESET):
+                _log.warning(
+                    "bridge client %s dropped the connection (%s)",
+                    client_address[0] if client_address else "?",
+                    errno.errorcode[exc.errno],
+                )
+            else:
+                self.handle_error(request, client_address)
         except Exception:
             self.handle_error(request, client_address)
         finally:

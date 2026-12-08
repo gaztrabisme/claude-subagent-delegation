@@ -1,0 +1,5 @@
+7c57dd3c2d7139f6afbca8516733a9bc20e24086d1154b6a6c11543e7e9aed85  tests/smoke2/SPEC.md
+e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855  tests/smoke2/__init__.py
+dd1ae4a9f710ede75b8e3ca63d585da6bae30069d8a8464baa726f0b0fac88dd  tests/smoke2/_harness.py
+15f788661e21303833ecda9d95a120a5b2de0c6be8dcfc81fdd4361fbbaafb31  tests/smoke2/test_smoke2.py
+# tests: 42

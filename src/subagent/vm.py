@@ -1141,8 +1141,8 @@ class AppleContainerBackend:
         self._holders.discard(holder)
         for name in containers:
             self._destroy_one("container", name, removed, missing, failed)
-        # Ownership is decided by the holder's own label, on every path; the conflict
-        # record is only a second keep-guard and never causes a removal.
+        # Ownership is decided by the holder's own label, on every path. The conflict
+        # record plays no part here: destroy never reads it.
         kind, row = self._holder_probe(holder)
         if kind == "none":
             missing.append(holder)
@@ -1659,9 +1659,16 @@ class AppleContainerBackend:
             data = json.loads(_decode(out))
         except ValueError:
             return "unknown", None
-        if not isinstance(data, list) or not data or not isinstance(data[0], dict):
+        if not isinstance(data, list) or len(data) != 1 or not isinstance(data[0], dict):
             return "unknown", None
-        return "row", data[0]
+        row = data[0]
+        conf = row.get("configuration")
+        cid = conf.get("id") if isinstance(conf, dict) else None
+        if not isinstance(cid, str) or cid != name:
+            return "unknown", None
+        if "id" in row and row["id"] != name:
+            return "unknown", None
+        return "row", row
 
     def _holder_row(self, name: str) -> dict[str, Any] | None:
         """The inspected row of `name`, or None when there is none or it is unreadable."""

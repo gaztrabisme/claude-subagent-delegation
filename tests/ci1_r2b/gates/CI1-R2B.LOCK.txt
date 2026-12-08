@@ -1,0 +1,6 @@
+0851daa1200be46753c91343ef0a032fbd79cf8ac361d99f6c86f3e889229a7a  tests/ci1_r2b/SPEC.md
+c75b23290462122e6bfc4df161585013b1a277722bf4e3af3e0db348812ba3ba  tests/ci1_r2b/TCR.md
+e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855  tests/ci1_r2b/__init__.py
+8051de12e67f0d0c19b120f4cbce107d10739ca11e4ee6a501f6cace697bbc61  tests/ci1_r2b/conftest.py
+b36f288de5b498033b6c166573a6ae1a418675b2cd528e659a93d6a716dd34bf  tests/ci1_r2b/test_chown_argv.py
+# tests: 3

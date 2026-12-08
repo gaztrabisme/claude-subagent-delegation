@@ -589,6 +589,12 @@ def _staged_matches_baseline(target: Path, expected: object) -> bool:
 
 _COLLISION_REASON = "path collides after casefold/NFC normalization"
 _BELOW_REFUSED_REASON = "member is below a refused path"
+_LOST_FOUND_REASON = "volume-root lost+found is never copied out"
+
+
+def _is_lost_found(name: str) -> bool:
+    """True when a root entry name folds to ``lost+found`` (NFC, casefold)."""
+    return _folded_member_path(name) == "lost+found"
 
 
 def _extract_host_tar(
@@ -622,6 +628,8 @@ def _extract_host_tar(
     total = 0
     entries: list[tuple[tarfile.TarInfo, str, tuple[str, ...], str]] = []
     large_unchanged: set[int] = set()
+    lost_found_roots: set[str] = set()
+    lost_found_bad: set[str] = set()
 
     # First pass: read only. Nothing is created under ``root`` until every
     # collision group and every unsafe member is known.
@@ -643,6 +651,18 @@ def _extract_host_tar(
                 continue
             if not parts:
                 continue  # the archive's "." / "./" root entry
+            if _is_lost_found(parts[0]):
+                # copy_in empties the volume root, so a lost+found present at
+                # copy_out time was created by the worker, not by the file
+                # system. Only the exact empty lowercase directory (what ext4
+                # recreates) is dropped silently; any other spelling, type or
+                # content is reported under its own name. Keep this filter: it
+                # stops a worker's case-variant from reaching the host.
+                lost_found_roots.add(parts[0])
+                if parts[0] != "lost+found" or len(parts) > 1 or not member.isdir():
+                    lost_found_bad.add(parts[0])
+                    refused[normalised] = _LOST_FOUND_REASON
+                continue
             reason = _member_refusal(member, max_member_bytes)
             index = len(entries)
             entries.append((member, normalised, parts, reason))
@@ -654,6 +674,12 @@ def _extract_host_tar(
                 == getattr(expected, "sha256", None)
             ):
                 large_unchanged.add(index)
+
+    # Two root spellings of lost+found are a fold collision: refuse both.
+    if len(lost_found_roots) > 1:
+        lost_found_bad.update(lost_found_roots)
+    for name in lost_found_bad:
+        refused[name] = _LOST_FOUND_REASON
 
     baseline_by_fold: dict[str, set[str]] = {}
     for rel in baseline_entries:
@@ -708,6 +734,7 @@ def _extract_host_tar(
             if (
                 normalised is None
                 or not parts
+                or _is_lost_found(parts[0])
                 or normalised in refused
                 or normalised in unchanged
             ):
@@ -1640,6 +1667,17 @@ class AppleContainerBackend:
             "run", "-d", "--name", name, "--network", "none",
             "--cpus", str(self.config.cpus), "-m", self.config.memory,
             "--read-only",
+            # The helper works on the volume as root: a fresh ext4 volume has a
+            # root-owned /workspace and lost+found that uid 1000 can neither wipe,
+            # extract into nor chown. It has no network, a read-only root file
+            # system and only the slot volume, and it drops every capability but
+            # three: CHOWN (final `chown -R user`), DAC_OVERRIDE (read, remove and
+            # write worker files whatever their mode or owner), FOWNER (removing
+            # entries under a sticky-bit directory owned by another uid, and
+            # mode changes on files the helper does not own). No SETUID/SETGID/MKNOD/
+            # NET_*/SYS_*. The worker container's own user and flags are unchanged.
+            "-u", "0", "--cap-drop", "ALL",
+            "--cap-add", "CHOWN", "--cap-add", "DAC_OVERRIDE", "--cap-add", "FOWNER",
             "-v", f"{vm.volume}:/workspace", vm.image_tag,
             "sh", "-c", "sleep 3600",
         ]
@@ -1803,16 +1841,18 @@ class AppleContainerBackend:
             try:
                 self._start_helper(vm, helper)
                 self._checked(
-                    ["exec", helper, "find", "/workspace", "-mindepth", "1", "-delete"],
+                    ["exec", "-u", "0", helper, "find", "/workspace", "-mindepth", "1", "-delete"],
                     "copy_in_failed",
                 )
                 self._checked(
-                    ["exec", "-i", helper, "tar", "-xf", "-", "-C", "/workspace"],
+                    ["exec", "-i", "-u", "0", helper, "tar", "-xf", "-",
+                     "--no-same-owner", "--no-same-permissions", "-C", "/workspace"],
                     "copy_in_failed",
                     data=_tar_dir(stage),
                 )
                 self._checked(
-                    ["exec", helper, "chown", "-R", self.config.user, "/workspace"],
+                    ["exec", "-u", "0", helper, "chown", "-h", "-R",
+                     self.config.user, "/workspace"],
                     "copy_in_failed",
                 )
             finally:
@@ -1891,7 +1931,7 @@ class AppleContainerBackend:
             try:
                 self._start_helper(vm, helper)
                 code, err = self._run_cli_to_file(
-                    ["exec", helper, "tar", "-cf", "-", "-C", "/workspace", "."],
+                    ["exec", "-u", "0", helper, "tar", "-cf", "-", "-C", "/workspace", "."],
                     archive,
                     cap=self.config.copy_out_max_bytes,
                 )
@@ -2020,7 +2060,7 @@ class AppleContainerBackend:
             try:
                 self._start_helper(vm, helper)
                 code, err = self._run_cli_to_file(
-                    ["exec", helper, "tar", "-cf", "-", "-C", "/workspace", "."],
+                    ["exec", "-u", "0", helper, "tar", "-cf", "-", "-C", "/workspace", "."],
                     archive,
                     cap=self.config.copy_out_max_bytes,
                 )
@@ -2034,17 +2074,19 @@ class AppleContainerBackend:
                 self._check_cancelled()
                 if removals:
                     self._checked(
-                        ["exec", helper, "rm", "-rf", "--", *removals],
+                        ["exec", "-u", "0", helper, "rm", "-rf", "--", *removals],
                         "copy_in_failed",
                     )
                 if any(stage.iterdir()):
                     self._checked(
-                        ["exec", "-i", helper, "tar", "-xf", "-", "-C", "/workspace"],
+                        ["exec", "-i", "-u", "0", helper, "tar", "-xf", "-",
+                     "--no-same-owner", "--no-same-permissions", "-C", "/workspace"],
                         "copy_in_failed",
                         data=_tar_dir(stage),
                     )
                 self._checked(
-                    ["exec", helper, "chown", "-R", self.config.user, "/workspace"],
+                    ["exec", "-u", "0", helper, "chown", "-h", "-R",
+                     self.config.user, "/workspace"],
                     "copy_in_failed",
                 )
             finally:
@@ -2132,8 +2174,8 @@ class AppleContainerBackend:
         with tarfile.open(archive_path, mode="r:*") as archive:
             for member in archive:
                 normalised, parts = _split_member_name(member.name)
-                if not parts:
-                    continue
+                if not parts or (parts == ("lost+found",) and member.isdir()):
+                    continue  # never remove the exact volume-root lost+found
                 if any(
                     staging._glob_match_folded(normalised, pattern) for pattern in protected
                 ) or (normalised in ancestors and not member.isdir()):

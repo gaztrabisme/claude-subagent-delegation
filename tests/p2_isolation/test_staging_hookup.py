@@ -46,8 +46,7 @@ def test_copy_in_hands_ownership_to_the_worker_user_after_extracting(backend, vm
     kinds = [c["command"][0] for c in execs]
     assert kinds.index("tar") < kinds.index("chown")
     chown = fake.state_json()["chown"]
-    assert chown and chown[-1]["args"][:2] == ["-R", "1000:1000"]
-    assert chown[-1]["args"][-1] == "/workspace"
+    assert chown and chown[-1]["args"] == ["-h", "-R", "1000:1000", "/workspace"]
 
 
 def test_transfer_helper_is_networkless_volume_only_and_gone_afterwards(backend, vm, fake):

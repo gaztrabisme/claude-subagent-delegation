@@ -1,0 +1,7 @@
+14df0a5e71ba1df027f905dd2ffb0dff1a78ee0613642b0950d3faca517592d1  tests/ci1/SPEC.md
+e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855  tests/ci1/__init__.py
+d8ac36eb39aeb1c9fdf2d6186a7e1248e4d7974f9f1cb5f5d76731ddf5d8795c  tests/ci1/conftest.py
+8eaeb2d3078e070382d1bd4b5f521654e335f6d702c1fda47b95b8c79481e986  tests/ci1/fakes/ci1_container.py
+ecd3545ac1d9c5bc7add4f29e0b20a20fdf97fd6591116bc8cfc0c31a4bf7baf  tests/ci1/fakes/ci1_tools.py
+a2f9270a7c0f44371a788b3fb829c5d9658894dd483354d60d0c4aa58304247d  tests/ci1/test_lost_found.py
+# tests: 25

@@ -1,0 +1,4 @@
+{
+  "subagent-claude:v1": "sha256:0a35a23af240a1f60f38074ed7051b0041286c43a67e2ca2c65bf27bbb723c3d",
+  "subagent-verify-py:v1": "sha256:bc6bb3c7229874ccaaca06f7c22a59883d34fd648d4c1d54f35819057684ce2d"
+}

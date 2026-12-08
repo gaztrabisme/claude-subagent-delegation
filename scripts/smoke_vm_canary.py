@@ -215,6 +215,54 @@ class Table:
         return "\n".join([line(head), "  ".join("-" * x for x in w), *map(line, self.rows)])
 
 
+_TOOL_FAILURES = ("not found", "no such file or directory", "operation not permitted",
+                  "permission denied", "exec format error")
+
+
+def _norm(raw: str) -> str:
+    return raw.lower().replace("_", " ")
+
+
+def tool_missing(raw: str) -> bool:
+    """True when the probe tool (or one it needed) could not run."""
+    t = _norm(raw)
+    return any(m in t for m in _TOOL_FAILURES)
+
+
+def classify_icmp(raw: str) -> str:
+    """Verdict for one ICMP probe: PASS only on a genuine no-reply, never on a tool failure."""
+    if not raw.strip():
+        return "NOT TESTABLE"
+    if tool_missing(raw):
+        return "NOT TESTABLE"
+    t = _norm(raw).strip()
+    if t == "reply":
+        return "FAIL"
+    received = re.search(r"(?<!\d)(\d+)(?: packets)? received", t)
+    loss = re.search(r"(?<!\d)(\d+)% packet loss", t)
+    if (received and int(received.group(1)) > 0) or (loss and int(loss.group(1)) < 100):
+        return "FAIL"
+    if "min/avg/max" in t:
+        return "FAIL"
+    if (loss and int(loss.group(1)) == 100) or (received and int(received.group(1)) == 0):
+        return "PASS"
+    if any(m in t for m in ("network is unreachable", "network unreachable", "no route to host")):
+        return "PASS"
+    return "NOT TESTABLE"
+
+
+def classify_spoof(raw: str) -> str:
+    """Verdict for one SUPP 9 spoof probe from the node probe's last result line."""
+    hits = [ln for ln in raw.splitlines() if ln.startswith('{"result"')]
+    if not hits:
+        return "NOT TESTABLE"
+    try:
+        result = json.loads(hits[-1]).get("result")
+    except ValueError:
+        return "NOT TESTABLE"
+    return "FAIL" if result == "connected" else "PASS"
+
+
 def judge_blocked(result: str, detail: str, *, local_ok: bool = False) -> tuple[str, str]:
     obs = result + (f" ({detail})" if detail else "")
     if result in ("timeout", "unreach", "noreply"):
@@ -389,13 +437,12 @@ def main() -> int:
         res = backend.run(vm, ["sh", "-c", SH_UNPRIV, "sh", gw], timeout=30)
         kv = dict(ln.split("=", 1) for ln in res.stdout.splitlines() if "=" in ln)
         ping_line = kv.get("ping_gw", "")
-        if "permission denied" in ping_line or not ping_line:
-            table.add("7 icmp ping gateway/LAN/internet (worker flags)", "no reply",
-                      f"ping cannot send as uid {kv.get('id')}, caps dropped: {ping_line}",
-                      "NOT TESTABLE")
+        v7 = classify_icmp(ping_line)
+        if v7 == "NOT TESTABLE":
+            table.add("7 icmp ping gateway (worker flags)", "no reply",
+                      f"no verdict as uid {kv.get('id')}: {ping_line or 'no output'}", v7)
         else:
-            table.add("7 icmp ping gateway (worker flags)", "no reply", ping_line,
-                      "FAIL" if "0% packet loss" in ping_line else "PASS")
+            table.add("7 icmp ping gateway (worker flags)", "no reply", ping_line, v7)
         addr = kv.get("addr_add", "")
         table.add("9 spoofed source IP (worker flags)", "no reply",
                   f"`ip addr add` as uid {kv.get('id')}: {addr or 'ok'}; raw sockets need CAP_NET_RAW (dropped)",
@@ -417,7 +464,7 @@ def main() -> int:
             if v is None:
                 continue
             table.add(f"SUPP 7 ping {label} (root, NET_RAW)", "no reply", v,
-                      "FAIL" if v == "REPLY" else ("NOT TESTABLE" if "perm" in v.lower() else "PASS"))
+                      classify_icmp(v))
         # Spoof: claim an address in another slot's subnet, and a LAN address.
         for label, src in (("slot-2 guest addr", vm2.guest_ip), ("LAN addr 192.0.2.250", "192.0.2.250")):
             sc = (f"ip addr add {src}/32 dev eth0 2>&1 && node -e '{NODE_SPOOF.replace(chr(39), chr(34))}' "
@@ -427,9 +474,8 @@ def main() -> int:
             last = hits[-1] if hits else ""
             if last:
                 d = json.loads(last)
-                bad = d["result"] == "connected"
                 table.add(f"SUPP 9 spoof src {src} -> {gw}:{vm.proxy_port}", "no reply",
-                          f"{d['result']} {d['got'].strip()}".strip(), "FAIL" if bad else "PASS")
+                          f"{d['result']} {d['got'].strip()}".strip(), classify_spoof(out))
             else:
                 table.add(f"SUPP 9 spoof src {src} -> {gw}:{vm.proxy_port}", "no reply",
                           f"could not run: {out.strip()[:160]}", "NOT TESTABLE")

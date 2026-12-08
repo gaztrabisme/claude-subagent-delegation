@@ -13,6 +13,7 @@ import math
 import posixpath
 import re
 import socket
+import ssl
 import threading
 from collections.abc import Callable, Collection, Sequence
 from dataclasses import dataclass
@@ -313,6 +314,47 @@ class Route:
     default_max_tokens: int | None = None
 
 
+def _check_verifying_context(ctx: Any) -> ssl.SSLContext:
+    if not isinstance(ctx, ssl.SSLContext):
+        raise TypeError("upstream_ssl_context must be an ssl.SSLContext")
+    if ctx.verify_mode != ssl.CERT_REQUIRED or ctx.check_hostname is not True:
+        raise ValueError(
+            "upstream_ssl_context must verify certificates and hostnames"
+        )
+    return ctx
+
+
+class _PinnedHTTPSConnection(http.client.HTTPSConnection):
+    """TCP to a pinned IP; TLS SNI and verification use the route hostname."""
+
+    def __init__(
+        self,
+        pinned_ip: str,
+        port: int,
+        server_hostname: str,
+        context: ssl.SSLContext,
+        timeout: float,
+    ) -> None:
+        super().__init__(pinned_ip, port, timeout=timeout, context=context)
+        self._pinned_ip = pinned_ip
+        self._server_hostname = server_hostname
+        self._tls_context = context
+
+    def connect(self) -> None:
+        _check_verifying_context(self._tls_context)
+        sock = socket.create_connection(
+            (self._pinned_ip, self.port), self.timeout
+        )
+        try:
+            sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            self.sock = self._tls_context.wrap_socket(
+                sock, server_hostname=self._server_hostname
+            )
+        except BaseException:
+            sock.close()
+            raise
+
+
 class _BridgeHTTPServer(http.server.ThreadingHTTPServer):
     request_queue_size = 128
     daemon_threads = True
@@ -385,7 +427,11 @@ class BridgeProxy:
         upstream_opener: Callable[..., Any] | None = None,
         client_timeout: float | None = 30.0,
         max_connections: int | None = 64,
+        upstream_ssl_context: ssl.SSLContext | None = None,
     ) -> None:
+        if upstream_ssl_context is None:
+            upstream_ssl_context = ssl.create_default_context()
+        self.upstream_ssl_context = _check_verifying_context(upstream_ssl_context)
         self.routes = list(routes)
         self.bind_host = bind_host
         self.bind_port = bind_port
@@ -768,7 +814,13 @@ class _BridgeHandler(http.server.BaseHTTPRequestHandler):
             if proxy.upstream_opener is not None:
                 conn = proxy.upstream_opener(host, port)
             elif parts.scheme == "https":
-                conn = http.client.HTTPSConnection(host, port, timeout=30)
+                conn = _PinnedHTTPSConnection(
+                    host,
+                    port,
+                    parts.hostname or host,
+                    proxy.upstream_ssl_context,
+                    30,
+                )
             else:
                 conn = http.client.HTTPConnection(host, port, timeout=30)
             headers = self._filtered_request_headers(route, parts.netloc)

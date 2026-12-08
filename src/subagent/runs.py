@@ -2116,13 +2116,17 @@ class Agent:
         vm = None
         proxy = None
         try:
+            harness = container_driver.harness_for(cfg)
+            worker_tag = harness.image(cfg, self.settings.vm)
             verify_tag = container_driver.verify_image_tag(cfg, self.settings.vm)
-            backend.check_image_tag(self.workspace, self.settings.vm.image_tag)
-            if verify_tag != self.settings.vm.image_tag:
+            backend.check_image_tag(self.workspace, worker_tag)
+            if verify_tag != worker_tag:
                 backend.check_image_tag(self.workspace, verify_tag)
             for slot in range(1, self.settings.vm.slots + 1):
                 try:
-                    vm = backend.create(slot, self.workspace, slot_token=token)
+                    vm = backend.create(
+                        slot, self.workspace, slot_token=token, image_tag=worker_tag
+                    )
                     break
                 except IsolationError as exc:
                     if exc.reason == "slot_in_use":
@@ -2140,24 +2144,25 @@ class Agent:
             backend.copy_in(vm)
             if self._closing:
                 return
-            route = container_driver.worker_route(cfg)
+            route = harness.route(cfg)
             proxy = backend.bridge_proxy(
                 vm, [route], **container_driver.PROXY_CAPS
             )
             proxy.start()
             if self._closing:
                 return
-            argv = container_driver.worker_argv(
+            argv = harness.argv(
                 cfg, self.settings, run.prompt, self.model,
                 resume=self.session_id,
                 max_steps=self._step_limit_for(run, cfg),
             )
-            env = container_driver.worker_env(cfg, self.settings)
+            env = harness.env(cfg, self.settings)
             result = backend.run(
-                vm, argv, env=env, timeout=self._remaining_seconds(run)
+                vm, argv, env=env, timeout=self._remaining_seconds(run),
+                env_role=harness.env_role,
             )
             meter = _Meter(0, _now())
-            for event in container_driver.parse_events(result):
+            for event in harness.parse_events(result):
                 meter.see(event, _now())
                 self._ingest(run, event)
             self._account(run, meter)

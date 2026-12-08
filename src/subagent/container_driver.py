@@ -9,6 +9,8 @@ runs in a separate ``--network none`` container on the same volume.
 from __future__ import annotations
 
 import json
+from collections.abc import Callable
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
 from .bridge_proxy import Route
@@ -54,6 +56,11 @@ def is_container_lane(cfg: ProviderConfig) -> bool:
 def verify_image_tag(cfg: ProviderConfig, vm_config: VmConfig) -> str:
     """The image the verification container runs: `verify_image` or the VM tag."""
     return cfg.extra.get("verify_image") or vm_config.image_tag
+
+
+def worker_image_tag(cfg: ProviderConfig, vm_config: VmConfig) -> str:
+    """The image the worker container runs: `worker_image` or the VM tag."""
+    return cfg.extra.get("worker_image") or vm_config.image_tag
 
 
 def worker_argv(
@@ -142,6 +149,45 @@ def parse_events(result: RunResult) -> list[dict[str, Any]]:
     elif result.exit_code not in (0, None) and not terminal:
         events.append(exit_event(result.exit_code, result.stderr, last_result))
     return events
+
+
+CONTAINER_DRIVERS = frozenset({"claude", "antigravity", "dsh"})
+
+
+@dataclass(frozen=True)
+class Harness:
+    """What one container driver runs: command, env, route, env role, parser, image."""
+
+    argv: Callable[..., list[str]]
+    env: Callable[..., dict[str, str]]
+    route: Callable[..., Route]
+    env_role: str
+    parse_events: Callable[..., list[dict[str, Any]]]
+    image: Callable[..., str]
+
+
+def _pending(driver: str, package: str) -> Callable[..., Any]:
+    def call(*args: Any, **kwargs: Any) -> Any:
+        raise NotImplementedError(f"container driver {driver!r} lands in {package}")
+
+    return call
+
+
+def harness_for(cfg: ProviderConfig) -> Harness:
+    """The harness for `cfg.driver`, built at call time so patches reach it."""
+    if cfg.driver == "claude":
+        return Harness(
+            worker_argv, worker_env, worker_route, "anthropic",
+            parse_events, worker_image_tag,
+        )
+    if cfg.driver in ("antigravity", "dsh"):
+        package = "P4c" if cfg.driver == "antigravity" else "P4d"
+        role = "gemini" if cfg.driver == "antigravity" else "deepseek"
+        pending = _pending(cfg.driver, package)
+        return Harness(
+            pending, pending, pending, role, pending, worker_image_tag
+        )
+    raise ValueError(f"no container harness for driver {cfg.driver!r}")
 
 
 class ContainerRun:

@@ -115,7 +115,8 @@ def test_claude_image_pins_claude_code_and_declares_only_pinned_args():
 
 def test_verify_image_pins_python_and_uv_and_declares_only_pinned_args():
     ins = instructions(FILES["verify-py"])
-    assert set(arg_names(FILES["verify-py"])) == {"BASE_IMAGE", "UV_VERSION", "PYTHON_VERSION"}
+    assert set(arg_names(FILES["verify-py"])) == {"BASE_IMAGE", "UV_VERSION", "PYTHON_VERSION",
+                                                  "PYTEST_VERSION"}
     runs = " ".join(r for w, r in ins if w == "RUN")
     assert re.search(r"\$\{?UV_VERSION\}?", runs) and re.search(r"\$\{?PYTHON_VERSION\}?", runs)
 

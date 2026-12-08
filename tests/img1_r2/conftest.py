@@ -20,7 +20,7 @@ CLAUDE_DIGEST = "sha256:" + "a" * 64
 VERIFY_DIGEST = "sha256:" + "b" * 64
 CLAUDE_BASE = "node:22-slim@" + CLAUDE_DIGEST
 VERIFY_BASE = "pybase:1@" + VERIFY_DIGEST
-GOOD_VERSIONS = {"claude": "2.1.332", "uv": "0.6.11", "python": "3.12.8"}
+GOOD_VERSIONS = {"claude": "2.1.332", "uv": "0.6.11", "python": "3.12.8", "pytest": "8.3.4"}
 
 
 def toml_value(value) -> str:
@@ -43,7 +43,8 @@ def pins_text(claude_base=CLAUDE_BASE, verify_base=VERIFY_BASE, **versions) -> s
         f"verify_py = {toml_value(verify_base)}\n\n"
         f"[claude]\nversion = {toml_value(v['claude'])}\n\n"
         f"[uv]\nversion = {toml_value(v['uv'])}\n\n"
-        f"[python]\nversion = {toml_value(v['python'])}\n"
+        f"[python]\nversion = {toml_value(v['python'])}\n\n"
+        f"[pytest]\nversion = {toml_value(v['pytest'])}\n"
     )
 
 

@@ -3,6 +3,7 @@ ARG BASE_IMAGE
 FROM ${BASE_IMAGE}
 ARG UV_VERSION
 ARG PYTHON_VERSION
+ARG PYTEST_VERSION
 USER root
 RUN apt-get update \
     && apt-get install -y --no-install-recommends python3 python3-venv python3-pip git \
@@ -16,7 +17,13 @@ RUN (userdel -r node || true) \
     && useradd -u 1000 -g 1000 -m -d /home/worker -s /bin/sh worker
 ENV HOME=/home/worker
 ENV UV_PYTHON_INSTALL_DIR=/opt/python
+ENV PATH="/opt/verify/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
 RUN uv python install "${PYTHON_VERSION}" \
     && chmod -R a+rX /opt/python
+RUN uv venv --python "${PYTHON_VERSION}" /opt/verify \
+    && uv pip install --no-cache --python /opt/verify/bin/python "pytest==${PYTEST_VERSION}" \
+    && chmod -R a+rX /opt/verify \
+    && ln -s /opt/verify/bin/python /usr/local/bin/python \
+    && ln -s /opt/verify/bin/python /usr/local/bin/python3
 WORKDIR /workspace
 USER 1000:1000

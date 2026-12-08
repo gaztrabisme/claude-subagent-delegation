@@ -399,6 +399,8 @@ class DestroyReport:
     removed: tuple[str, ...] = ()
     missing: tuple[str, ...] = ()
     failed: dict[str, str] = field(default_factory=dict)
+    # Containers deliberately left in place (name -> reason), in none of the lists above.
+    kept: dict[str, str] = field(default_factory=dict)
 
 
 @runtime_checkable
@@ -1130,6 +1132,7 @@ class AppleContainerBackend:
         removed: list[str] = []
         missing: list[str] = []
         failed: dict[str, str] = {}
+        kept: dict[str, str] = {}
         containers = (
             _run_name(vm.slot), _verify_name(vm.slot),
             _xfer_name(vm.slot), _canary_name(vm.slot),
@@ -1138,17 +1141,22 @@ class AppleContainerBackend:
         self._holders.discard(holder)
         for name in containers:
             self._destroy_one("container", name, removed, missing, failed)
-        if _conflict_recorded(vm):
-            # ensure_gateway refused this name as foreign: remove it only if inspect
-            # proves our label; otherwise leave it, reporting neither removed nor failed.
-            row = self._holder_probe(holder)[1]
-            if row is not None and self._row_owned_by_label(row, vm.slot):
-                self._destroy_one("container", holder, removed, missing, failed)
-        else:
+        # Ownership is decided by the holder's own label, on every path; the conflict
+        # record is only a second keep-guard and never causes a removal.
+        kind, row = self._holder_probe(holder)
+        if kind == "none":
+            missing.append(holder)
+        elif row is not None and self._row_owned_by_label(row, vm.slot):
             self._destroy_one("container", holder, removed, missing, failed)
+        else:
+            kept[holder] = (
+                "inspect did not prove the ownership label; left in place"
+                if row is None
+                else f"not labelled {_HOLDER_LABEL}={vm.slot}; left in place"
+            )
         self._destroy_one("volume", vm.volume, removed, missing, failed)
         self._destroy_one("network", vm.network, removed, missing, failed)
-        report = DestroyReport(tuple(removed), tuple(missing), failed)
+        report = DestroyReport(tuple(removed), tuple(missing), failed, kept)
         self._trace(
             "destroy", vm.slot, outcome="error" if failed else "ok",
             reason="destroy_failed" if failed else None,

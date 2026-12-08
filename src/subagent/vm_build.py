@@ -56,7 +56,8 @@ def _run(argv: list[str]) -> subprocess.CompletedProcess:
 _BASE_RE = re.compile(
     r"(?P<name>[A-Za-z0-9][A-Za-z0-9._/:-]*)@(?P<digest>sha256:[0-9a-f]{64})")
 _VERSION_RE = re.compile(r"[0-9A-Za-z][0-9A-Za-z._+-]*")
-_VERSION_KEYS = ("CLAUDE_VERSION", "UV_VERSION", "PYTHON_VERSION")
+_VERSION_KEYS = ("CLAUDE_VERSION", "UV_VERSION", "PYTHON_VERSION", "PYTEST_VERSION")
+_PYTEST_RE = re.compile(r"(?P<major>[0-9]+)\.[0-9]+\.[0-9]+")
 
 
 def _split_base(ref: object) -> tuple[str, str]:
@@ -69,9 +70,15 @@ def _split_base(ref: object) -> tuple[str, str]:
 def _check_values(values: dict) -> None:
     _split_base(values["BASE_IMAGE"])
     for key in _VERSION_KEYS:
+        if key == "PYTEST_VERSION" and key not in values:
+            continue  # only a Containerfile that declares the ARG needs the pin
         v = values.get(key)
         if not isinstance(v, str) or _VERSION_RE.fullmatch(v) is None:
             raise BuildError(f"{key} is not a valid version: {v!r}")
+        if key == "PYTEST_VERSION":
+            m = _PYTEST_RE.fullmatch(v)
+            if m is None or int(m.group("major")) < 8:
+                raise BuildError(f"{key} must be an exact X.Y.Z version, major 8 or later: {v!r}")
 
 
 def _logical_lines(text: str) -> list[str]:
@@ -128,14 +135,17 @@ def _digest_of(ref: str) -> str:
 
 def _pin_values(pins: dict, spec: ImageSpec) -> dict[str, str]:
     try:
-        return {
+        values = {
             "BASE_IMAGE": pins["base"][spec.base_key],
             "CLAUDE_VERSION": pins["claude"]["version"],
             "UV_VERSION": pins["uv"]["version"],
             "PYTHON_VERSION": pins["python"]["version"],
         }
+        if "pytest" in pins:
+            values["PYTEST_VERSION"] = pins["pytest"]["version"]
     except (KeyError, TypeError) as exc:
         raise BuildError(f"pins.toml is missing {exc}") from exc
+    return values
 
 
 def build_images(images_dir: Path, lock_path: Path, only: str | None = None) -> dict[str, str]:
@@ -171,6 +181,9 @@ def build_images(images_dir: Path, lock_path: Path, only: str | None = None) -> 
         unknown = [a for a in declared if a not in values]
         if unknown:
             raise BuildError(f"{spec.containerfile} declares unpinned ARG {unknown[0]}")
+        if spec.name == "verify-py" and "PYTEST_VERSION" not in values \
+                and "PYTEST_VERSION" in declared:
+            raise BuildError("pins.toml is missing the [pytest] pin")
         _check_values(values)
         plans.append((spec, {a: values[a] for a in declared}))
     for _, args in plans:  # refuse the whole run before any build starts

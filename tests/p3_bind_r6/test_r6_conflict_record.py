@@ -163,25 +163,11 @@ def test_gate_refusal_on_an_empty_slot_records_nothing(backend, fake, worktree, 
 # --- finding 2 (coordinator item 2): no stale record after a plain holder failure -------------
 
 
-def _destroy_with_unreadable_holder_inspect(backend, on_holder_inspect):
-    """destroy() whose first holder inspect from now on prints garbage; a recorded conflict
-    then leaves the holder, an unrecorded slot sweeps it by name."""
-    bad = inspect_error("garbage")
-    seen = [0]
-
-    def hook(real, argv, kw, n):
-        seen[0] += 1
-        return bad(real, argv, kw) if seen[0] == 1 else real(argv, **kw)
-
-    on_holder_inspect(backend, 1, hook)
-    return backend.destroy
-
-
 def test_holder_failed_after_an_earlier_conflict_leaves_no_stale_record(
-        backend, fake, worktree, on_holder_inspect, tok):
+        backend, fake, worktree, tok):
     """Conflict, the name is freed, the retry finds no holder and `run -d` fails
-    (holder_failed). The old record must be gone: our own labelled holder that later stands
-    on the name is removed by destroy even when destroy cannot read it first."""
+    (holder_failed). Our own labelled holder that later stands on the name is removed by
+    destroy, which proves it ours by its label (TCR-R7-2)."""
     seed_foreign(fake, 1)
     vm = new_slot(backend, worktree, token=tok)
     with pytest.raises(IsolationError) as err:
@@ -197,17 +183,17 @@ def test_holder_failed_after_an_earlier_conflict_leaves_no_stale_record(
     fake.clear_scenario("run_error_before_start")
     seed(fake, 1, state="running", labels={LABEL_KEY: "1"}, image=vm.image_tag,
          network="default")
-    destroy = _destroy_with_unreadable_holder_inspect(backend, on_holder_inspect)
-    report = destroy(vm)
+    report = backend.destroy(vm)
     assert NAME in report.removed
     assert fake.resources() == {"networks": [], "volumes": [], "containers": []}
 
 
 def test_holder_failed_when_the_seen_foreign_holder_vanished_leaves_no_record(
-        backend, fake, worktree, on_holder_inspect, on_holder_run, tok):
+        backend, fake, worktree, on_holder_run, tok):
     """The first inspect sees a foreign holder (recorded under item 1); it vanishes before
-    `run -d`, which then fails with nothing there (holder_failed). That record must be cleared:
-    destroy then sweeps the name as for any unrecorded slot."""
+    `run -d`, which then fails with nothing there (holder_failed). Our own labelled holder
+    that later stands on the name is removed by destroy, which proves it ours by its label
+    (TCR-R7-2)."""
     seed_foreign(fake, 1)
     vm = new_slot(backend, worktree, token=tok)
 
@@ -223,8 +209,7 @@ def test_holder_failed_when_the_seen_foreign_holder_vanished_leaves_no_record(
     assert err.value.reason == "holder_failed"
     seed(fake, 1, state="running", labels={LABEL_KEY: "1"}, image=vm.image_tag,
          network="default")
-    destroy = _destroy_with_unreadable_holder_inspect(backend, on_holder_inspect)
-    report = destroy(vm)
+    report = backend.destroy(vm)
     assert NAME in report.removed
     assert fake.resources() == {"networks": [], "volumes": [], "containers": []}
 

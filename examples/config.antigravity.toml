@@ -8,3 +8,18 @@ model = "gemini-3.8-flash-high"
 network_allow = ["generativelanguage.googleapis.com", "oauth2.googleapis.com"]
 effort = "high"
 experimental = true
+
+# EXPERIMENTAL: agy inside the container VM. This path is not fully matured.
+# It runs free-tier Flash display-name models only (the default pro model is refused
+# on the free tier, so `model` is required). Inside the VM agy runs without --sandbox
+# and with its skip-permissions flag, because the VM is the boundary. The key is read
+# from the named variable on the host and never enters the VM.
+# Build the image first: subagent vm build-images --only agy
+[providers.gemini-contained]
+driver = "antigravity"
+vendor = "gemini"
+model = "Gemini 3.6 Flash (Low)"
+base_url = "https://generativelanguage.googleapis.com"
+api_key_env = "GEMINI_API_KEY"
+isolation = "container"
+experimental = true

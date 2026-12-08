@@ -1190,7 +1190,7 @@ def _parser() -> argparse.ArgumentParser:
     )
     build_images_cmd.add_argument("--images-dir", type=Path, default=Path("images"))
     build_images_cmd.add_argument("--lock", type=Path, default=Path("vm_images.lock"))
-    build_images_cmd.add_argument("--only", choices=("claude", "verify-py"), default=None)
+    build_images_cmd.add_argument("--only", choices=("claude", "verify-py", "agy"), default=None)
 
     providers_command.register(sub)
     install_command.register(sub)

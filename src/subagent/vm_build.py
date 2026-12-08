@@ -33,11 +33,16 @@ class ImageSpec:
     containerfile: str
     base_key: str
     needs_canary: bool
+    default: bool = True  # built by a run with no --only
+    extra_files: tuple[str, ...] = ()  # more build-context files beside the Containerfile
 
 
 IMAGES = (
     ImageSpec("claude", "subagent-claude:v1", "Containerfile.claude", "claude", True),
     ImageSpec("verify-py", "subagent-verify-py:v1", "Containerfile.verify-py", "verify_py", False),
+    # EXPERIMENTAL (S276): opt-in with `--only agy`, never part of the default run.
+    ImageSpec("agy", "subagent-agy:v1", "Containerfile.agy", "claude", True,
+              default=False, extra_files=("subagent-agy",)),
 )
 
 
@@ -57,6 +62,10 @@ _BASE_RE = re.compile(
     r"(?P<name>[A-Za-z0-9][A-Za-z0-9._/:-]*)@(?P<digest>sha256:[0-9a-f]{64})")
 _VERSION_RE = re.compile(r"[0-9A-Za-z][0-9A-Za-z._+-]*")
 _VERSION_KEYS = ("CLAUDE_VERSION", "UV_VERSION", "PYTHON_VERSION", "PYTEST_VERSION")
+_AGY_VERSION_RE = re.compile(r"[0-9]+\.[0-9]+\.[0-9]+")
+_AGY_SHA512_RE = re.compile(r"[0-9a-f]{128}")
+_AGY_URL_PREFIX = "https://storage.googleapis.com/antigravity-public/antigravity-cli/"
+_AGY_URL_TAIL = r"-[0-9]+/linux-arm/cli_linux_arm64\.tar\.gz"
 _PYTEST_RE = re.compile(r"(?P<major>[0-9]+)\.[0-9]+\.[0-9]+")
 
 
@@ -69,6 +78,8 @@ def _split_base(ref: object) -> tuple[str, str]:
 
 def _check_values(values: dict) -> None:
     _split_base(values["BASE_IMAGE"])
+    if "AGY_VERSION" in values:
+        _check_agy(values)
     for key in _VERSION_KEYS:
         if key == "PYTEST_VERSION" and key not in values:
             continue  # only a Containerfile that declares the ARG needs the pin
@@ -79,6 +90,19 @@ def _check_values(values: dict) -> None:
             m = _PYTEST_RE.fullmatch(v)
             if m is None or int(m.group("major")) < 8:
                 raise BuildError(f"{key} must be an exact X.Y.Z version, major 8 or later: {v!r}")
+
+
+def _check_agy(values: dict) -> None:
+    version = values.get("AGY_VERSION")
+    if not isinstance(version, str) or _AGY_VERSION_RE.fullmatch(version) is None:
+        raise BuildError(f"AGY_VERSION must be an exact X.Y.Z version: {version!r}")
+    url = values.get("AGY_URL")
+    pattern = re.escape(_AGY_URL_PREFIX + version) + _AGY_URL_TAIL
+    if not isinstance(url, str) or re.fullmatch(pattern, url) is None:
+        raise BuildError(f"AGY_URL must be the pinned version's linux arm64 tarball: {url!r}")
+    digest = values.get("AGY_SHA512")
+    if not isinstance(digest, str) or _AGY_SHA512_RE.fullmatch(digest) is None:
+        raise BuildError("AGY_SHA512 must be 128 lower-case hex characters")
 
 
 def _logical_lines(text: str) -> list[str]:
@@ -143,6 +167,10 @@ def _pin_values(pins: dict, spec: ImageSpec) -> dict[str, str]:
         }
         if "pytest" in pins:
             values["PYTEST_VERSION"] = pins["pytest"]["version"]
+        if spec.name == "agy":
+            values["AGY_VERSION"] = pins["agy"]["version"]
+            values["AGY_URL"] = pins["agy"]["url"]
+            values["AGY_SHA512"] = pins["agy"]["sha512"]
     except (KeyError, TypeError) as exc:
         raise BuildError(f"pins.toml is missing {exc}") from exc
     return values
@@ -151,7 +179,7 @@ def _pin_values(pins: dict, spec: ImageSpec) -> dict[str, str]:
 def build_images(images_dir: Path, lock_path: Path, only: str | None = None) -> dict[str, str]:
     images_dir = Path(images_dir)
     lock_path = Path(lock_path)
-    specs = [s for s in IMAGES if only in (None, s.name)]
+    specs = [s for s in IMAGES if (s.default if only is None else s.name == only)]
     if not specs:
         raise BuildError(f"unknown image {only!r}")
     if shutil.which("container") is None:
@@ -161,8 +189,9 @@ def build_images(images_dir: Path, lock_path: Path, only: str | None = None) -> 
     except (OSError, ValueError) as exc:
         raise BuildError(f"cannot read pins.toml: {exc}") from exc
     for spec in specs:
-        if not (images_dir / spec.containerfile).is_file():
-            raise BuildError(f"missing {images_dir / spec.containerfile}")
+        for needed in (spec.containerfile, *spec.extra_files):
+            if not (images_dir / needed).is_file():
+                raise BuildError(f"missing {images_dir / needed}")
     if any(s.needs_canary for s in specs) and not (images_dir / CANARY).is_file():
         raise BuildError(f"missing {images_dir / CANARY}")
     existing: dict[str, str] = {}
@@ -195,6 +224,8 @@ def build_images(images_dir: Path, lock_path: Path, only: str | None = None) -> 
             shutil.copy2(images_dir / spec.containerfile, Path(ctx) / spec.containerfile)
             if spec.needs_canary:
                 shutil.copy2(images_dir / CANARY, Path(ctx) / CANARY)
+            for extra in spec.extra_files:
+                shutil.copy2(images_dir / extra, Path(ctx) / extra)
             argv = ["container", "build", "-f", str(Path(ctx) / spec.containerfile),
                     "-t", spec.tag]
             for key, value in args.items():

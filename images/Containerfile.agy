@@ -1,0 +1,31 @@
+# subagent-agy:v1 - EXPERIMENTAL worker image (S276): the agy container path is not fully matured.
+# Built only by `subagent vm build-images --only agy`. The tarball is fetched from the pinned URL
+# and checked against the pinned sha512 before it is unpacked; no installer script runs.
+ARG BASE_IMAGE
+ARG AGY_VERSION
+ARG AGY_URL
+ARG AGY_SHA512
+FROM ${BASE_IMAGE}
+ARG AGY_VERSION
+ARG AGY_URL
+ARG AGY_SHA512
+USER root
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends python3 ca-certificates curl \
+    && apt-get clean \
+    && find /var/lib/apt/lists -type f -delete
+RUN curl --fail --silent --show-error --location --output /tmp/agy.tar.gz "${AGY_URL}" \
+    && printf '%s  %s\n' "${AGY_SHA512}" /tmp/agy.tar.gz | sha512sum --check - \
+    && tar -xzf /tmp/agy.tar.gz -C /usr/local/bin antigravity \
+    && mv /usr/local/bin/antigravity /usr/local/bin/agy \
+    && chmod 0755 /usr/local/bin/agy \
+    && printf '%s\n' "${AGY_VERSION}" > /usr/local/share/agy-version \
+    && rm -f /tmp/agy.tar.gz
+RUN userdel -r node \
+    && groupadd -g 1000 worker \
+    && useradd -u 1000 -g 1000 -m -d /home/worker -s /bin/sh worker
+COPY subagent-agy /usr/local/bin/subagent-agy
+COPY subagent-canary /usr/local/bin/subagent-canary
+RUN chmod 0755 /usr/local/bin/subagent-agy /usr/local/bin/subagent-canary
+WORKDIR /workspace
+USER 1000:1000

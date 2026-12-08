@@ -2146,7 +2146,7 @@ class Agent:
                 return
             route = harness.route(cfg)
             proxy = backend.bridge_proxy(
-                vm, [route], **container_driver.PROXY_CAPS
+                vm, [route], **container_driver.proxy_kwargs(harness.env_role)
             )
             proxy.start()
             if self._closing:

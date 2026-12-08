@@ -442,6 +442,13 @@ def _provider(name: str, table: Mapping[str, Any], core: Mapping[str, Any],
             f"provider {name!r} isolation = 'container' requires driver "
             "'claude', 'antigravity' or 'dsh'"
         )
+    if isolation == "container" and driver == "antigravity":
+        model = table.get("model")
+        if not isinstance(model, str) or not model.strip():
+            raise ConfigError(
+                f"provider {name!r} needs a model: the default agy model is refused "
+                "on the free tier"
+            )
     worker_image = table.get("worker_image")
     if worker_image is not None:
         from .vm import _safe_image_ref

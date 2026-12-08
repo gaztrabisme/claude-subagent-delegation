@@ -58,7 +58,8 @@ def test_builds_both_images_from_the_pinned_local_bases(build):
                                   "CLAUDE_VERSION": data["claude"]["version"]}
     assert build_args(verify) == {"BASE_IMAGE": data["base"]["verify_py"],
                                   "UV_VERSION": data["uv"]["version"],
-                                  "PYTHON_VERSION": data["python"]["version"]}
+                                  "PYTHON_VERSION": data["python"]["version"],
+                                  "PYTEST_VERSION": data["pytest"]["version"]}
     for call in calls:
         assert set(build_args(call)) == declared_args(call), "args passed must match ARGs declared"
     assert "Containerfile.claude" in claude["containerfile"]

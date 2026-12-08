@@ -643,6 +643,12 @@ def _extract_host_tar(
                 continue
             if not parts:
                 continue  # the archive's "." / "./" root entry
+            if parts[0] == "lost+found":
+                # The volume-root lost+found is the file system's, never the
+                # worker's change. Drop it; report anything a worker put in it.
+                if len(parts) > 1 or not member.isdir():
+                    refused[normalised] = "volume-root lost+found is never copied out"
+                continue
             reason = _member_refusal(member, max_member_bytes)
             index = len(entries)
             entries.append((member, normalised, parts, reason))
@@ -1640,6 +1646,16 @@ class AppleContainerBackend:
             "run", "-d", "--name", name, "--network", "none",
             "--cpus", str(self.config.cpus), "-m", self.config.memory,
             "--read-only",
+            # The helper works on the volume as root: a fresh ext4 volume has a
+            # root-owned /workspace and lost+found that uid 1000 can neither wipe,
+            # extract into nor chown. It has no network, a read-only root file
+            # system and only the slot volume, and it drops every capability but
+            # three: CHOWN (final `chown -R user`), DAC_OVERRIDE (read, remove and
+            # write worker files whatever their mode or owner), FOWNER (chown and
+            # remove entries owned by the worker uid). No SETUID/SETGID/MKNOD/
+            # NET_*/SYS_*. The worker container's own user and flags are unchanged.
+            "-u", "0", "--cap-drop", "ALL",
+            "--cap-add", "CHOWN", "--cap-add", "DAC_OVERRIDE", "--cap-add", "FOWNER",
             "-v", f"{vm.volume}:/workspace", vm.image_tag,
             "sh", "-c", "sleep 3600",
         ]
@@ -1803,16 +1819,16 @@ class AppleContainerBackend:
             try:
                 self._start_helper(vm, helper)
                 self._checked(
-                    ["exec", helper, "find", "/workspace", "-mindepth", "1", "-delete"],
+                    ["exec", "-u", "0", helper, "find", "/workspace", "-mindepth", "1", "-delete"],
                     "copy_in_failed",
                 )
                 self._checked(
-                    ["exec", "-i", helper, "tar", "-xf", "-", "-C", "/workspace"],
+                    ["exec", "-i", "-u", "0", helper, "tar", "-xf", "-", "-C", "/workspace"],
                     "copy_in_failed",
                     data=_tar_dir(stage),
                 )
                 self._checked(
-                    ["exec", helper, "chown", "-R", self.config.user, "/workspace"],
+                    ["exec", "-u", "0", helper, "chown", "-R", self.config.user, "/workspace"],
                     "copy_in_failed",
                 )
             finally:
@@ -1891,7 +1907,7 @@ class AppleContainerBackend:
             try:
                 self._start_helper(vm, helper)
                 code, err = self._run_cli_to_file(
-                    ["exec", helper, "tar", "-cf", "-", "-C", "/workspace", "."],
+                    ["exec", "-u", "0", helper, "tar", "-cf", "-", "-C", "/workspace", "."],
                     archive,
                     cap=self.config.copy_out_max_bytes,
                 )
@@ -2020,7 +2036,7 @@ class AppleContainerBackend:
             try:
                 self._start_helper(vm, helper)
                 code, err = self._run_cli_to_file(
-                    ["exec", helper, "tar", "-cf", "-", "-C", "/workspace", "."],
+                    ["exec", "-u", "0", helper, "tar", "-cf", "-", "-C", "/workspace", "."],
                     archive,
                     cap=self.config.copy_out_max_bytes,
                 )
@@ -2034,17 +2050,17 @@ class AppleContainerBackend:
                 self._check_cancelled()
                 if removals:
                     self._checked(
-                        ["exec", helper, "rm", "-rf", "--", *removals],
+                        ["exec", "-u", "0", helper, "rm", "-rf", "--", *removals],
                         "copy_in_failed",
                     )
                 if any(stage.iterdir()):
                     self._checked(
-                        ["exec", "-i", helper, "tar", "-xf", "-", "-C", "/workspace"],
+                        ["exec", "-i", "-u", "0", helper, "tar", "-xf", "-", "-C", "/workspace"],
                         "copy_in_failed",
                         data=_tar_dir(stage),
                     )
                 self._checked(
-                    ["exec", helper, "chown", "-R", self.config.user, "/workspace"],
+                    ["exec", "-u", "0", helper, "chown", "-R", self.config.user, "/workspace"],
                     "copy_in_failed",
                 )
             finally:

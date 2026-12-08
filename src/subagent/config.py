@@ -736,8 +736,11 @@ class Settings:
         from .secrets import KeyNames
 
         declared = {n for cfg in self.providers.values() for n in cfg.api_key_envs}
-        literals = sorted({c.api_key_default for c in self.providers.values()
-                           if getattr(c, "api_key_default", None)})
+        # Short literals ("local" and similar) are placeholders, not secrets.
+        literals = sorted({
+            str(c.api_key_default) for c in self.providers.values()
+            if len(str(getattr(c, "api_key_default", None) or "").strip()) >= 12
+        })
         return KeyNames((*sorted(declared), *FIXED_LEAKED_KEYS), literals)
 
     @property

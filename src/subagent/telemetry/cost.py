@@ -16,7 +16,6 @@ from __future__ import annotations
 import argparse
 import datetime as dt
 import json
-import math
 import os
 import re
 import sys
@@ -255,11 +254,8 @@ def _offpeak_multiplier(raw: Any) -> float | None:
     never the unmultiplied price."""
     if isinstance(raw, bool) or not isinstance(raw, (int, float)):
         return None
-    try:
-        f = float(raw)
-    except OverflowError:
-        return None
-    if not math.isfinite(f) or f <= 0 or f > 1:
+    f = read_amount(raw)
+    if f is None or f <= 0 or f > 1:
         return None
     return f
 

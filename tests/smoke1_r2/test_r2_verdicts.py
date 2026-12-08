@@ -116,8 +116,8 @@ def test_icmp_ten_transmitted_is_not_zero():
 @pytest.mark.parametrize("raw", [
     "1 packets transmitted, 0 packets received, 100.0% packet loss",  # BSD/macOS
     "2 packets transmitted, 0 packets received, 100.0% packet loss",  # BSD/macOS
-    "100.0% packet loss",
-    "100% packet loss",
+    "1 packets transmitted, 0 received, 100.0% packet loss",
+    "1 packets transmitted, 0 received, 100% packet loss",
 ])
 def test_icmp_decimal_full_loss_passes(raw):
     assert fn("classify_icmp")(raw) == PASS

@@ -38,8 +38,8 @@ any PASS rule:
 Loss percentages may be integers or decimals (`100%`, `100.0%`, `66.6667%`, `33.333%`,
 `0.100%`), in iputils/busybox (`N received` / `N packets received`) and BSD/macOS
 (`N packets received, 100.0% packet loss`) formats, bare or wrapped in `noreply(...)` with
-`_` for spaces. A loss below 100 is `FAIL`; exactly 100 (`100`, `100.0`) with no reply
-evidence is `PASS`. A decimal is parsed as a whole number: `0.100%` is 0.1 (FAIL), never 100.
+`_` for spaces. A loss below 100 is `FAIL`; exactly 100 (`100`, `100.0`) with a transmitted count > 0
+and no reply evidence is `PASS` (see `tests/smoke1_r3/SPEC.md` rule 7). A decimal is parsed as a whole number: `0.100%` is 0.1 (FAIL), never 100.
 
 ## 3. `main()` SUPP 9 wiring
 

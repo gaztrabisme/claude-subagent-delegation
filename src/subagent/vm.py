@@ -1141,12 +1141,11 @@ class AppleContainerBackend:
         if _conflict_recorded(vm):
             # ensure_gateway refused this name as foreign: remove it only if inspect
             # proves our label; otherwise leave it, reporting neither removed nor failed.
-            kind, row = self._holder_probe(holder)
+            row = self._holder_probe(holder)[1]
             if row is not None and self._row_owned_by_label(row, vm.slot):
                 self._destroy_one("container", holder, removed, missing, failed)
         else:
             self._destroy_one("container", holder, removed, missing, failed)
-        _clear_conflict(vm)
         self._destroy_one("volume", vm.volume, removed, missing, failed)
         self._destroy_one("network", vm.network, removed, missing, failed)
         report = DestroyReport(tuple(removed), tuple(missing), failed)
@@ -1160,6 +1159,7 @@ class AppleContainerBackend:
         )
         if failed:
             raise DestroyFailed(report)
+        _clear_conflict(vm)
         return report
 
     def _destroy_one(
@@ -1695,15 +1695,22 @@ class AppleContainerBackend:
             except IsolationError as exc:
                 if exc.reason == "holder_conflict":
                     _record_conflict(vm)
+                elif exc.reason == "holder_failed":
+                    # Nothing foreign is at the name (or what is there is ours).
+                    _clear_conflict(vm)
                 raise
             _clear_conflict(vm)
 
     def _ensure_gateway_locked(self, vm: VmSlot, name: str) -> None:
-        row = self._holder_row(name)
+        kind, row = self._holder_probe(name)
         owned = row is not None and (
             name in self._holders or self._row_owned_by_label(row, vm.slot))
         if owned and self._row_running(row):
             return
+        if kind != "none" and not owned:
+            # Something at the name is not proven ours: protect it from destroy before
+            # any gate or cancel check can end the call.
+            _record_conflict(vm)
         self._holders.discard(name)
         # The holder is a spawn like any other: same slot, image and network gates.
         self._check_slot(vm.slot)

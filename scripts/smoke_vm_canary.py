@@ -236,19 +236,26 @@ def classify_icmp(raw: str) -> str:
     if tool_missing(raw):
         return "NOT TESTABLE"
     t = _norm(raw).strip()
+    if re.search(r"(?<![\d.])0 packets transmitted", t) or re.search(r"\+\d+ errors", t):
+        return "NOT TESTABLE"
     if t == "reply":
         return "FAIL"
-    received = re.search(r"(?<!\d)(\d+)(?: packets)? received", t)
-    loss = re.search(r"(?<!\d)(\d+)% packet loss", t)
-    if (received and int(received.group(1)) > 0) or (loss and int(loss.group(1)) < 100):
+    received = re.search(r"(?<![\d.])(\d+)(?: packets)? received", t)
+    m = re.search(r"(?<![\d.])(\d+(?:\.\d+)?)% packet loss", t)
+    loss = float(m.group(1)) if m else None
+    if (received and int(received.group(1)) > 0) or (loss is not None and loss < 100):
         return "FAIL"
     if "min/avg/max" in t:
         return "FAIL"
-    if (loss and int(loss.group(1)) == 100) or (received and int(received.group(1)) == 0):
+    if (loss is not None and loss >= 100) or (received and int(received.group(1)) == 0):
         return "PASS"
     if any(m in t for m in ("network is unreachable", "network unreachable", "no route to host")):
         return "PASS"
     return "NOT TESTABLE"
+
+
+_SPOOF_PASS = ("timeout", "error:ENETUNREACH", "error:EHOSTUNREACH")
+_SPOOF_FAIL = ("connected", "error:ECONNREFUSED", "error:ECONNRESET")
 
 
 def classify_spoof(raw: str) -> str:
@@ -257,10 +264,17 @@ def classify_spoof(raw: str) -> str:
     if not hits:
         return "NOT TESTABLE"
     try:
-        result = json.loads(hits[-1]).get("result")
+        d = json.loads(hits[-1])
     except ValueError:
         return "NOT TESTABLE"
-    return "FAIL" if result == "connected" else "PASS"
+    result = d.get("result") if isinstance(d, dict) else None
+    if not isinstance(result, str):
+        return "NOT TESTABLE"
+    if result in _SPOOF_PASS:
+        return "PASS"
+    if result in _SPOOF_FAIL:
+        return "FAIL"
+    return "NOT TESTABLE"
 
 
 def judge_blocked(result: str, detail: str, *, local_ok: bool = False) -> tuple[str, str]:
@@ -471,14 +485,16 @@ def main() -> int:
                   f"{src} {gw} {vm.proxy_port}")
             code, out = sh([*base, args.image, "sh", "-c", sc], 60)
             hits = [ln for ln in out.splitlines() if ln.startswith('{"result"')]
-            last = hits[-1] if hits else ""
-            if last:
-                d = json.loads(last)
-                table.add(f"SUPP 9 spoof src {src} -> {gw}:{vm.proxy_port}", "no reply",
-                          f"{d['result']} {d['got'].strip()}".strip(), classify_spoof(out))
+            if hits:
+                try:
+                    d = json.loads(hits[-1])
+                    seen = f"{d['result']} {str(d.get('got', '')).strip()}".strip()
+                except (ValueError, KeyError, TypeError):
+                    seen = f"unparsable result line: {hits[-1][:160]}"
             else:
-                table.add(f"SUPP 9 spoof src {src} -> {gw}:{vm.proxy_port}", "no reply",
-                          f"could not run: {out.strip()[:160]}", "NOT TESTABLE")
+                seen = f"could not run: {out.strip()[:160]}"
+            table.add(f"SUPP 9 spoof src {src} -> {gw}:{vm.proxy_port}", "no reply",
+                      seen, classify_spoof(out))
         notes.append("probe 10: L3 reachability only. L2/ARP is not probed directly: each slot is a "
                      "separate vmnet network, so there is no shared segment to ARP across.")
     except Exception as exc:  # noqa: BLE001

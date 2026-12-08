@@ -17,10 +17,11 @@ RUN (userdel -r node || true) \
     && useradd -u 1000 -g 1000 -m -d /home/worker -s /bin/sh worker
 ENV HOME=/home/worker
 ENV UV_PYTHON_INSTALL_DIR=/opt/python
+ENV PATH="/opt/verify/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
 RUN uv python install "${PYTHON_VERSION}" \
     && chmod -R a+rX /opt/python
 RUN uv venv --python "${PYTHON_VERSION}" /opt/verify \
-    && uv pip install --python /opt/verify/bin/python "pytest==${PYTEST_VERSION}" \
+    && uv pip install --no-cache --python /opt/verify/bin/python "pytest==${PYTEST_VERSION}" \
     && chmod -R a+rX /opt/verify \
     && ln -s /opt/verify/bin/python /usr/local/bin/python \
     && ln -s /opt/verify/bin/python /usr/local/bin/python3

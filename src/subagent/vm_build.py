@@ -178,12 +178,11 @@ def build_images(images_dir: Path, lock_path: Path, only: str | None = None) -> 
         declared = _check_containerfile(spec.containerfile, text)
         if "BASE_IMAGE" not in declared:
             raise BuildError(f"{spec.containerfile} does not declare ARG BASE_IMAGE")
+        if "PYTEST_VERSION" in declared and "PYTEST_VERSION" not in values:
+            raise BuildError("pins.toml is missing the [pytest] pin")
         unknown = [a for a in declared if a not in values]
         if unknown:
             raise BuildError(f"{spec.containerfile} declares unpinned ARG {unknown[0]}")
-        if spec.name == "verify-py" and "PYTEST_VERSION" not in values \
-                and "PYTEST_VERSION" in declared:
-            raise BuildError("pins.toml is missing the [pytest] pin")
         _check_values(values)
         plans.append((spec, {a: values[a] for a in declared}))
     for _, args in plans:  # refuse the whole run before any build starts

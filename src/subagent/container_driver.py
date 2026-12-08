@@ -1,9 +1,13 @@
-"""P3: the headless ``claude`` container driver.
+"""P3: the headless ``claude`` container driver (P4c adds the antigravity lane).
 
 A claude-provider lane with ``isolation = "container"`` runs the worker inside
 the P2 container. The host never needs the claude binary, the worker never sees
 the upstream key (it uses the per-slot bearer token), and the acceptance command
 runs in a separate ``--network none`` container on the same volume.
+
+The antigravity (agy) container path is EXPERIMENTAL and not mature: it runs only free-tier
+Flash display-name models, and inside the VM agy runs without ``--sandbox`` and with its
+skip-permissions flag because the VM is the boundary (decision S276).
 """
 
 from __future__ import annotations
@@ -166,6 +170,118 @@ class Harness:
     image: Callable[..., str]
 
 
+AGY_IMAGE = "subagent-agy:v1"
+AGY_API_KEY_HEADER = "x-goog-api-key"
+AGY_HOME = "/tmp/agy-home"
+# Extra BridgeProxy options per env role. Only the agy lane reads its slot token from a header.
+PROXY_OPTIONS = {"gemini": {"api_key_header": AGY_API_KEY_HEADER}}
+
+# The one Gemini generate path the agy lane needs: streaming only, `alt` query only.
+AGY_PATHS = (
+    ("POST", r"/v1beta/models/[A-Za-z0-9][A-Za-z0-9._-]*:streamGenerateContent", {"alt"}),
+)
+
+AGY_ENV = {
+    "PATH": "/usr/local/bin:/usr/bin:/bin",
+    "HOME": AGY_HOME,
+    "LANG": "C.UTF-8",
+    "TERM": "dumb",
+}
+
+
+def proxy_kwargs(role: str) -> dict[str, Any]:
+    """The BridgeProxy keyword arguments for a lane of this env role."""
+    return {**PROXY_CAPS, **PROXY_OPTIONS.get(role, {})}
+
+
+def agy_argv(
+    cfg: ProviderConfig,
+    settings: Settings,
+    prompt: str,
+    model: str | None,
+    *,
+    resume: str | None = None,
+    max_steps: int | None = None,
+) -> list[str]:
+    """The in-image agy command. The VM is the boundary: no --sandbox, skip permissions."""
+    chosen = model or cfg.model
+    if not chosen:
+        raise ValueError(f"provider {cfg.name!r} has no model (the default is refused)")
+    argv = [
+        "subagent-agy", "-p", prompt, "--output-format", "stream-json",
+        "--dangerously-skip-permissions", "--model", chosen,
+    ]
+    if resume:
+        argv.extend(["--conversation", resume])
+    return argv
+
+
+def agy_env(cfg: ProviderConfig, settings: Settings) -> dict[str, str]:
+    """No host value: agy's HOME is on the tmpfs, the root stays read-only."""
+    return dict(AGY_ENV)
+
+
+def agy_route(cfg: ProviderConfig) -> Route:
+    """The one Gemini route; the real key is injected host-side as x-goog-api-key."""
+    key = cfg.api_key()
+    if not cfg.base_url:
+        raise ValueError(f"provider {cfg.name!r} has no base URL")
+    if not key:
+        raise ValueError(f"provider {cfg.name!r} has no API key")
+    return Route(
+        name="gemini",
+        upstream_base=cfg.base_url,
+        allow=[(method, path, keys) for method, path, keys in AGY_PATHS],
+        inject_headers={AGY_API_KEY_HEADER: key},
+        local=cfg.local,
+        default_max_tokens=8192,
+    )
+
+
+def agy_image_tag(cfg: ProviderConfig, vm_config: VmConfig) -> str:
+    """`worker_image` or the agy image; never the VM default (it has no agy)."""
+    return cfg.extra.get("worker_image") or AGY_IMAGE
+
+
+def agy_parse_events(result: RunResult) -> list[dict[str, Any]]:
+    """Translate one container run's agy stream with the host translator, fresh per run."""
+    from .providers.antigravity import Translator
+    from .providers.base import Session
+
+    translator = Translator(Session(provider="antigravity"))
+    events: list[dict[str, Any]] = []
+    terminal = False
+    for line in result.stdout.splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            raw = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(raw, dict):
+            continue
+        for event in translator.feed(raw):
+            if event.get("type") == "result":
+                terminal = True
+            else:
+                events.append(event)
+        if translator.bypass is not None:
+            break
+    if translator.bypass is not None:
+        events.append(translator.bypass_result())
+    elif result.timed_out:
+        end = translator.failure(result.exit_code, result.stderr)
+        end["error"] = "container worker timed out\n" + end["error"]
+        end["error_kind"] = "cli_error"
+        events.append(end)
+    elif terminal:
+        events.append(translator.finish(result.exit_code, result.stderr))
+    else:
+        events.append(translator.failure(result.exit_code, result.stderr))
+    return events
+
+
 def _pending(driver: str, package: str) -> Callable[..., Any]:
     def call(*args: Any, **kwargs: Any) -> Any:
         raise NotImplementedError(f"container driver {driver!r} lands in {package}")
@@ -180,12 +296,14 @@ def harness_for(cfg: ProviderConfig) -> Harness:
             worker_argv, worker_env, worker_route, "anthropic",
             parse_events, worker_image_tag,
         )
-    if cfg.driver in ("antigravity", "dsh"):
-        package = "P4c" if cfg.driver == "antigravity" else "P4d"
-        role = "gemini" if cfg.driver == "antigravity" else "deepseek"
-        pending = _pending(cfg.driver, package)
+    if cfg.driver == "antigravity":
         return Harness(
-            pending, pending, pending, role, pending, worker_image_tag
+            agy_argv, agy_env, agy_route, "gemini", agy_parse_events, agy_image_tag
+        )
+    if cfg.driver == "dsh":
+        pending = _pending(cfg.driver, "P4d")
+        return Harness(
+            pending, pending, pending, "deepseek", pending, worker_image_tag
         )
     raise ValueError(f"no container harness for driver {cfg.driver!r}")
 

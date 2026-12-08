@@ -1,0 +1,13 @@
+#!/bin/sh
+# Entry script for the EXPERIMENTAL agy worker image: pick the API-key provider, then run agy.
+# The route and the key (a per-slot token) come from the backend's environment, not from here.
+set -eu
+umask 077
+home="${HOME:?HOME is not set}"
+dir="${home}/.gemini/antigravity-cli"
+mkdir -p "${dir}"
+tmp="${dir}/settings.json.$$"
+printf '{"modelProvider":"gemini"}\n' > "${tmp}"
+chmod 0600 "${tmp}"
+mv -f "${tmp}" "${dir}/settings.json"
+exec agy "$@"

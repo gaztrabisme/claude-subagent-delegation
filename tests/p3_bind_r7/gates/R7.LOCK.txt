@@ -1,0 +1,6 @@
+75575fa6b218dbc3001a72e4ce7221cf1aa6bbfb14d209b2036bef6e0938cdf3  p3_bind_r7/SPEC.md
+c19cd2a2c07b72701e2812e30d8f0e6141db8113b22c13cac070566d8983b563  p3_bind_r7/TCR.md
+e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855  p3_bind_r7/__init__.py
+9d887325c8e92fabc342ef3a1dba4929309455bb58341e118975bd226f096164  p3_bind_r7/conftest.py
+3a3bec1c72991a2f1453aeae08488b11274b41736c408e42d189089278d528a8  p3_bind_r7/test_r7_label_only_destroy.py
+# tests: 58 (collected by pytest tests/p3_bind_r7)

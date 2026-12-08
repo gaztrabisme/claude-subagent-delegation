@@ -1,0 +1,5 @@
+bf6c7aeb81e1ee26f5ed6e08cd10f696641235f4c905e71c50656253ed9f5845  p3_bind_r8/SPEC.md
+e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855  p3_bind_r8/__init__.py
+0257a099e584685ebb6a3fd4391b9a5b4f5a39e4070c5903a049cd4b7a5f8df2  p3_bind_r8/conftest.py
+d78ff0b97b5ac0c71e1771a8511bffa26f825e55579e33c58695ec9b349f51b2  p3_bind_r8/test_r8_inspect_identity.py
+# tests: 34 (collected by pytest tests/p3_bind_r8)

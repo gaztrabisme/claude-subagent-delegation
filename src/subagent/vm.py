@@ -399,6 +399,8 @@ class DestroyReport:
     removed: tuple[str, ...] = ()
     missing: tuple[str, ...] = ()
     failed: dict[str, str] = field(default_factory=dict)
+    # Containers deliberately left in place (name -> reason), in none of the lists above.
+    kept: dict[str, str] = field(default_factory=dict)
 
 
 @runtime_checkable
@@ -438,6 +440,40 @@ def _verify_name(slot: int) -> str:
 
 def _xfer_name(slot: int) -> str:
     return f"subagent-xfer-{slot}"
+
+
+_HOLDER_LABEL = "subagent.holder"
+_HOLDER_LOCKS: dict[str, threading.Lock] = {}
+_HOLDER_LOCKS_GUARD = threading.Lock()
+
+
+# Slot allocations (slot, slot_token) whose holder ensure_gateway refused as foreign;
+# destroy of such an allocation must not sweep the holder name by name.
+_HOLDER_CONFLICTS: set[tuple[int, str]] = set()
+
+
+def _record_conflict(vm: VmSlot) -> None:
+    with _HOLDER_LOCKS_GUARD:
+        _HOLDER_CONFLICTS.add((vm.slot, vm.slot_token))
+
+
+def _clear_conflict(vm: VmSlot) -> None:
+    with _HOLDER_LOCKS_GUARD:
+        _HOLDER_CONFLICTS.discard((vm.slot, vm.slot_token))
+
+
+def _conflict_recorded(vm: VmSlot) -> bool:
+    with _HOLDER_LOCKS_GUARD:
+        return (vm.slot, vm.slot_token) in _HOLDER_CONFLICTS
+
+
+def _holder_lock(name: str) -> threading.Lock:
+    with _HOLDER_LOCKS_GUARD:
+        return _HOLDER_LOCKS.setdefault(name, threading.Lock())
+
+
+def _holder_name(slot: int) -> str:
+    return f"subagent-hold-{slot}"
 
 
 def _canary_name(slot: int) -> str:
@@ -753,6 +789,8 @@ class AppleContainerBackend:
         # Set by cancel(): a container operation that has not spawned yet must
         # not start, and one already running is killed by _active_process.
         self._cancelled = threading.Event()
+        # Holders this object ran itself and verified (never adopted ones).
+        self._holders: set[str] = set()
 
     # --- process plumbing -------------------------------------------------
 
@@ -1094,15 +1132,31 @@ class AppleContainerBackend:
         removed: list[str] = []
         missing: list[str] = []
         failed: dict[str, str] = {}
+        kept: dict[str, str] = {}
         containers = (
             _run_name(vm.slot), _verify_name(vm.slot),
             _xfer_name(vm.slot), _canary_name(vm.slot),
         )
+        holder = _holder_name(vm.slot)
+        self._holders.discard(holder)
         for name in containers:
             self._destroy_one("container", name, removed, missing, failed)
+        # Ownership is decided by the holder's own label, on every path. The conflict
+        # record plays no part here: destroy never reads it.
+        kind, row = self._holder_probe(holder)
+        if kind == "none":
+            missing.append(holder)
+        elif row is not None and self._row_owned_by_label(row, vm.slot):
+            self._destroy_one("container", holder, removed, missing, failed)
+        else:
+            kept[holder] = (
+                "inspect did not prove the ownership label; left in place"
+                if row is None
+                else f"not labelled {_HOLDER_LABEL}={vm.slot}; left in place"
+            )
         self._destroy_one("volume", vm.volume, removed, missing, failed)
         self._destroy_one("network", vm.network, removed, missing, failed)
-        report = DestroyReport(tuple(removed), tuple(missing), failed)
+        report = DestroyReport(tuple(removed), tuple(missing), failed, kept)
         self._trace(
             "destroy", vm.slot, outcome="error" if failed else "ok",
             reason="destroy_failed" if failed else None,
@@ -1113,6 +1167,7 @@ class AppleContainerBackend:
         )
         if failed:
             raise DestroyFailed(report)
+        _clear_conflict(vm)
         return report
 
     def _destroy_one(
@@ -1590,6 +1645,141 @@ class AppleContainerBackend:
         ]
         self._checked(argv, "helper_failed")
 
+    def _holder_probe(self, name: str) -> tuple[str, dict[str, Any] | None]:
+        """("none", None): the CLI reports no such container (non-zero exit);
+        ("unknown", None): inspect raised or printed something that is not a list of
+        objects, so nothing is proven; ("row", row): the first inspected row."""
+        try:
+            code, out, _ = self._run_cli(["inspect", name])
+        except IsolationError:
+            return "unknown", None
+        if code != 0:
+            return "none", None
+        try:
+            data = json.loads(_decode(out))
+        except ValueError:
+            return "unknown", None
+        if not isinstance(data, list) or len(data) != 1 or not isinstance(data[0], dict):
+            return "unknown", None
+        row = data[0]
+        conf = row.get("configuration")
+        cid = conf.get("id") if isinstance(conf, dict) else None
+        if not isinstance(cid, str) or cid != name:
+            return "unknown", None
+        if "id" in row and row["id"] != name:
+            return "unknown", None
+        return "row", row
+
+    def _holder_row(self, name: str) -> dict[str, Any] | None:
+        """The inspected row of `name`, or None when there is none or it is unreadable."""
+        return self._holder_probe(name)[1]
+
+    @staticmethod
+    def _row_running(row: dict[str, Any] | None) -> bool:
+        if row is None:
+            return False
+        status = row.get("status")
+        if isinstance(status, dict):
+            status = status.get("state")
+        return isinstance(status, str) and status == "running"
+
+    @staticmethod
+    def _row_owned_by_label(row: dict[str, Any] | None, slot: int) -> bool:
+        if row is None:
+            return False
+        conf = row.get("configuration")
+        labels = conf.get("labels") if isinstance(conf, dict) else None
+        if not isinstance(labels, dict):
+            return False
+        value = labels.get(_HOLDER_LABEL)
+        return isinstance(value, str) and value == str(slot)
+
+    def _holder_running(self, name: str) -> bool:
+        return self._row_running(self._holder_row(name))
+
+    def ensure_gateway(self, vm: VmSlot) -> None:
+        """Keep one hardened sleeping container on the slot network so the gateway
+        address exists on the host before BridgeProxy binds it. Only a holder proven
+        to be ours (label, or this object's own record) is adopted or removed."""
+        self._check_cancelled()
+        name = _holder_name(vm.slot)
+        with _holder_lock(name):
+            self._check_cancelled()
+            try:
+                self._ensure_gateway_locked(vm, name)
+            except IsolationError as exc:
+                if exc.reason == "holder_conflict":
+                    _record_conflict(vm)
+                elif exc.reason == "holder_failed":
+                    # Nothing foreign is at the name (or what is there is ours).
+                    _clear_conflict(vm)
+                raise
+            _clear_conflict(vm)
+
+    def _ensure_gateway_locked(self, vm: VmSlot, name: str) -> None:
+        kind, row = self._holder_probe(name)
+        owned = row is not None and (
+            name in self._holders or self._row_owned_by_label(row, vm.slot))
+        if owned and self._row_running(row):
+            return
+        if kind != "none" and not owned:
+            # Something at the name is not proven ours: protect it from destroy before
+            # any gate or cancel check can end the call.
+            _record_conflict(vm)
+        self._holders.discard(name)
+        # The holder is a spawn like any other: same slot, image and network gates.
+        self._check_slot(vm.slot)
+        self._check_image_ref(vm.image_tag)
+        lock = self._image_lock(vm)
+        if vm.image_tag not in lock:
+            raise SpawnRefused(
+                "image_unlocked", f"tag {vm.image_tag!r} is not in the image lock"
+            )
+        self._image_gate(vm, lock[vm.image_tag])
+        self._network_gate(vm)
+        self._check_cancelled()
+        if owned:
+            # Ours but not running: replace it.
+            self._remove_container(name)
+        argv = [
+            "run", "-d", "--name", name, "--network", vm.network,
+            "--label", f"{_HOLDER_LABEL}={vm.slot}",
+            "--cpus", str(self.config.cpus), "-m", self.config.memory,
+            "-u", self.config.user, "--ulimit",
+            f"nproc={self.config.nproc}:{self.config.nproc}",
+            "--read-only", "--cap-drop", "ALL",
+            vm.image_tag, "sleep", "86400",
+        ]
+        try:
+            code, _, err = self._run_cli(argv)
+            detail = _decode(err).strip() or f"exit {code}"
+        except IsolationError as exc:
+            code, detail = None, exc.detail or str(exc)
+        if code != 0:
+            # Nothing is known to be created by this call: reconcile by inspecting.
+            kind, existing = self._holder_probe(name)
+            if kind == "none":
+                raise IsolationError("holder_failed", detail)
+            if existing is not None and self._row_owned_by_label(existing, vm.slot):
+                if self._row_running(existing):
+                    return  # adopted; not recorded, re-proven by label each call
+                self._remove_container(name)
+                raise IsolationError("holder_failed", detail)
+            raise IsolationError(
+                "holder_conflict",
+                f"{name} exists or is unreadable and is not a proven holder of slot "
+                f"{vm.slot}; left untouched",
+            )
+        try:
+            if not self._holder_running(name):
+                raise IsolationError("holder_failed", f"{name} is not running")
+            self._holders.add(name)
+        except IsolationError as exc:
+            self._remove_container(name)
+            if exc.reason == "holder_failed":
+                raise
+            raise IsolationError("holder_failed", exc.detail or str(exc)) from exc
+
     def _remove_container(self, name: str) -> None:
         try:
             code, _, _ = self._run_cli(["rm", "-f", name])
@@ -1961,6 +2151,7 @@ class AppleContainerBackend:
         max_tokens: int,
         **extra: Any,
     ) -> BridgeProxy:
+        self.ensure_gateway(vm)
         route_list = list(routes)
         options = dict(extra)
         options["bearer_auth"] = True

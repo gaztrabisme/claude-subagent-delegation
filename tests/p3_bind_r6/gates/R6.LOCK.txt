@@ -1,0 +1,5 @@
+211759b949c2a59146b916ecc8661c917e9f0c003183f3b21a7a816f25ec1d59  p3_bind_r6/SPEC.md
+e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855  p3_bind_r6/__init__.py
+9e6dc538511a6efd540e7c7a8650abad1d66539546463dbf8d39f985bbbeff99  p3_bind_r6/conftest.py
+0f19bd6f01926db8144d2d0612f5163b70871b05311260deefefbf057fde23d0  p3_bind_r6/test_r6_conflict_record.py
+# tests: 30 (collected by pytest tests/p3_bind_r6)

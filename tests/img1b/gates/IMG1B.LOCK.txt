@@ -1,0 +1,4 @@
+28eeb87a846de79756184123840b337e3549f3f64c2a05234a98510a332bf563  tests/img1b/SPEC.md
+e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855  tests/img1b/__init__.py
+5da9b28b56a02d92b48732349a425d7ae9911a6fc2c17f6f0c8edde534c9b7f0  tests/img1b/test_canary_answered.py
+# tests: 40

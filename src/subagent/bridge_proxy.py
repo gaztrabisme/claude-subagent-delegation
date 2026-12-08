@@ -206,12 +206,31 @@ def _extract_json_usage(raw_body: bytes) -> int | None:
         payload = json.loads(raw_body)
     except (ValueError, RecursionError):
         return None
+    if isinstance(payload, list):
+        last = None
+        for item in payload:
+            total = _meta_total(item)
+            if total is not None:
+                last = total
+        return last
     if not isinstance(payload, dict):
         return None
-    return _usage_tokens(payload.get("usage"))
+    usage = _usage_tokens(payload.get("usage"))
+    total = _meta_total(payload)
+    if usage is None:
+        return total
+    return usage if total is None else usage + total
 
 
 _API_KEY_HEADERS = ("x-goog-api-key", "x-api-key")
+
+
+def _meta_total(payload: Any) -> int | None:
+    meta = payload.get("usageMetadata") if isinstance(payload, dict) else None
+    total = meta.get("totalTokenCount") if isinstance(meta, dict) else None
+    if isinstance(total, int) and not isinstance(total, bool) and 0 <= total <= _MAX_USAGE_TOKENS:
+        return total
+    return None
 
 
 def _gemini_total(raw_line: bytes) -> int | None:
@@ -520,7 +539,12 @@ class _BridgeHandler(http.server.BaseHTTPRequestHandler):
         proxy = self.server.proxy
         proxy._bump("requests_total")
 
-        token = self.headers.get("X-Slot-Token")
+        tokens = self.headers.get_all("X-Slot-Token") or []
+        auths = self.headers.get_all("Authorization") or []
+        if len(tokens) > 1 or (proxy.bearer_auth and len(auths) > 1):
+            self._deny(proxy, 403)
+            return
+        token = tokens[0] if tokens else None
         if token is not None:
             if not hmac.compare_digest(
                 str(token).encode(), proxy.slot_token.encode()

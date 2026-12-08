@@ -1,0 +1,2 @@
+error: agent executor error: generating and executing: Error 429, Message: You exceeded your current quota, please check your plan and billing details. Quota exceeded for metric: generativelanguage.googleapis.com/generate_content_free_tier_requests, limit: 0, model: gemini-3.1-pro, Status: RESOURCE_EXHAUSTED, Details: []
+AGY_ERROR: {"short_error": "You exceeded your current quota", "status": "RESOURCE_EXHAUSTED", "error_code": 429, "code_kind": "http", "retryable": false}

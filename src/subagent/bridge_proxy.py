@@ -211,6 +211,25 @@ def _extract_json_usage(raw_body: bytes) -> int | None:
     return _usage_tokens(payload.get("usage"))
 
 
+_API_KEY_HEADERS = ("x-goog-api-key", "x-api-key")
+
+
+def _gemini_total(raw_line: bytes) -> int | None:
+    """Cumulative ``usageMetadata.totalTokenCount`` of one Gemini SSE data line."""
+    text = raw_line.decode("utf-8", "ignore").strip()
+    if not text.lower().startswith("data:"):
+        return None
+    try:
+        payload = json.loads(text[len("data:"):].strip())
+    except (ValueError, RecursionError):
+        return None
+    meta = payload.get("usageMetadata") if isinstance(payload, dict) else None
+    total = meta.get("totalTokenCount") if isinstance(meta, dict) else None
+    if isinstance(total, int) and not isinstance(total, bool) and 0 <= total <= _MAX_USAGE_TOKENS:
+        return total
+    return None
+
+
 def _extract_sse_line_usage(raw_line: bytes) -> int | None:
     text = raw_line.decode("utf-8", "ignore").strip()
     if not text.lower().startswith("data:"):
@@ -341,6 +360,7 @@ class BridgeProxy:
         max_requests: int,
         max_tokens: int,
         bearer_auth: bool = False,
+        api_key_header: str | None = None,
         default_route: str | None = None,
         resolver: Callable[[str], Sequence[str]] | None = None,
         upstream_opener: Callable[..., Any] | None = None,
@@ -357,6 +377,14 @@ class BridgeProxy:
         self.max_requests = max_requests
         self.max_tokens = max_tokens
         self.bearer_auth = bearer_auth
+        if api_key_header is not None:
+            if (
+                not isinstance(api_key_header, str)
+                or api_key_header.lower() not in _API_KEY_HEADERS
+            ):
+                raise ValueError(f"api_key_header must be one of {_API_KEY_HEADERS}")
+            api_key_header = api_key_header.lower()
+        self.api_key_header = api_key_header
         self.default_route = default_route
         self.resolver = resolver
         self.upstream_opener = upstream_opener
@@ -499,9 +527,18 @@ class _BridgeHandler(http.server.BaseHTTPRequestHandler):
             ):
                 self._deny(proxy, 403)
                 return
-        elif not proxy.bearer_auth or not _bearer_matches(
-            self.headers.get("Authorization"), proxy.slot_token
-        ):
+        elif self.headers.get("Authorization") is not None and proxy.bearer_auth:
+            if not _bearer_matches(self.headers.get("Authorization"), proxy.slot_token):
+                self._deny(proxy, 403)
+                return
+        elif proxy.api_key_header is not None:
+            values = self.headers.get_all(proxy.api_key_header) or []
+            if len(values) != 1 or not hmac.compare_digest(
+                str(values[0]).encode(), proxy.slot_token.encode()
+            ):
+                self._deny(proxy, 403)
+                return
+        else:
             self._deny(proxy, 403)
             return
 
@@ -647,6 +684,7 @@ class _BridgeHandler(http.server.BaseHTTPRequestHandler):
             "x-slot-token",
             "authorization",
             "x-api-key",
+            "x-goog-api-key",
             "cookie",
         }
         strip.update(key.lower() for key in inject)
@@ -831,6 +869,7 @@ class _BridgeHandler(http.server.BaseHTTPRequestHandler):
         buf = b""
         sent = 0
         sse_usage: int | None = None
+        gemini_last: int | None = None
         while True:
             remaining = proxy.max_response_bytes - sent + 1
             read_limit = min(_READ_CHUNK_BYTES, max(1, remaining))
@@ -840,6 +879,9 @@ class _BridgeHandler(http.server.BaseHTTPRequestHandler):
             line_tokens = _extract_sse_line_usage(line)
             if line_tokens is not None:
                 sse_usage = (sse_usage or 0) + line_tokens
+            g_total = _gemini_total(line)
+            if g_total is not None:
+                gemini_last = g_total
             is_event_end = line in (b"\n", b"\r\n") and (
                 not buf or buf.endswith(b"\n")
             )
@@ -882,6 +924,8 @@ class _BridgeHandler(http.server.BaseHTTPRequestHandler):
             sent += len(buf)
         # Stream completed; count whatever was forwarded.
         self._count_streamed_bytes(proxy, sent)
+        if gemini_last is not None:
+            return (sse_usage or 0) + gemini_last
         return sse_usage
 
     def _count_streamed_bytes(self, proxy: BridgeProxy, amount: int) -> None:

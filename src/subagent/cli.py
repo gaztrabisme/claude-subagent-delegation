@@ -516,6 +516,17 @@ def _print_table(rows: list[dict[str, Any]], args: argparse.Namespace) -> None:
 
 
 def cmd_vm(args: argparse.Namespace) -> int:
+    if args.vm_command == "build-images":
+        from .vm_build import BuildError, build_images
+
+        try:
+            built = build_images(args.images_dir, args.lock, args.only)
+        except BuildError as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            return 1
+        for tag, digest in built.items():
+            print(f"{tag} {digest}")
+        return 0
     if args.vm_command != "install-pf":
         print(f"error: unknown vm command {args.vm_command!r}", file=sys.stderr)
         return 2
@@ -1169,6 +1180,13 @@ def _parser() -> argparse.ArgumentParser:
                             help="slot count (default: VmConfig.slots)")
     install_pf.add_argument("--proxy-port", type=int, default=None,
                             help="proxy port (default: VmConfig.proxy_port)")
+    build_images_cmd = vm_sub.add_parser(
+        "build-images",
+        help="operator only: build the worker and verify images from local bases, write the lock",
+    )
+    build_images_cmd.add_argument("--images-dir", type=Path, default=Path("images"))
+    build_images_cmd.add_argument("--lock", type=Path, default=Path("vm_images.lock"))
+    build_images_cmd.add_argument("--only", choices=("claude", "verify-py"), default=None)
 
     providers_command.register(sub)
     install_command.register(sub)

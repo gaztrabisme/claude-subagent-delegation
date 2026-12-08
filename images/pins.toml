@@ -1,0 +1,14 @@
+# Version pins for the operator image build (`subagent vm build-images`).
+# Bases are digest-pinned; the build verifies the local store and never pulls.
+[base]
+claude = "node:22-slim@sha256:be979e5523c76fa4d5ca4ebd3099078f220aa47ec39c48ad5b5df9314debd6eb"
+verify_py = "node:22-slim@sha256:be979e5523c76fa4d5ca4ebd3099078f220aa47ec39c48ad5b5df9314debd6eb"
+
+[claude]
+version = "2.1.332"
+
+[uv]
+version = "0.6.11"
+
+[python]
+version = "3.12.8"

@@ -1,0 +1,206 @@
+"""Operator-only image build: `subagent vm build-images`.
+
+Builds the locked worker and verify images from local bases (never pulls) and writes the
+tag-to-digest lock `vm.load_image_lock` reads. Any failure leaves the lock untouched.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import shutil
+import subprocess
+import tempfile
+import tomllib
+from dataclasses import dataclass
+from pathlib import Path
+
+from .vm import load_image_lock
+
+CANARY = "subagent-canary"
+_ENV_KEEP = ("PATH", "HOME", "LANG", "LC_ALL", "TMPDIR", "USER", "LOGNAME", "XDG_RUNTIME_DIR")
+
+
+class BuildError(Exception):
+    pass
+
+
+@dataclass(frozen=True)
+class ImageSpec:
+    name: str
+    tag: str
+    containerfile: str
+    base_key: str
+    needs_canary: bool
+
+
+IMAGES = (
+    ImageSpec("claude", "subagent-claude:v1", "Containerfile.claude", "claude", True),
+    ImageSpec("verify-py", "subagent-verify-py:v1", "Containerfile.verify-py", "verify_py", False),
+)
+
+
+def _child_env() -> dict[str, str]:
+    """No host credentials reach the container CLI: only a short allowlist."""
+    return {k: os.environ[k] for k in _ENV_KEEP if k in os.environ}
+
+
+def _run(argv: list[str]) -> subprocess.CompletedProcess:
+    try:
+        return subprocess.run(argv, capture_output=True, text=True, env=_child_env(), check=False)
+    except OSError as exc:
+        raise BuildError(f"cannot run {argv[0]}: {exc}") from exc
+
+
+_BASE_RE = re.compile(
+    r"(?P<name>[A-Za-z0-9][A-Za-z0-9._/:-]*)@(?P<digest>sha256:[0-9a-f]{64})")
+_VERSION_RE = re.compile(r"[0-9A-Za-z][0-9A-Za-z._+-]*")
+_VERSION_KEYS = ("CLAUDE_VERSION", "UV_VERSION", "PYTHON_VERSION")
+
+
+def _split_base(ref: object) -> tuple[str, str]:
+    """A base is NAME[:TAG]@sha256:<64 hex>; anything else is refused."""
+    if not isinstance(ref, str) or (m := _BASE_RE.fullmatch(ref)) is None:
+        raise BuildError(f"base image must be NAME[:TAG]@sha256:<64 hex>, got {ref!r}")
+    return m.group("name"), m.group("digest")
+
+
+def _check_values(values: dict) -> None:
+    _split_base(values["BASE_IMAGE"])
+    for key in _VERSION_KEYS:
+        v = values.get(key)
+        if not isinstance(v, str) or _VERSION_RE.fullmatch(v) is None:
+            raise BuildError(f"{key} is not a valid version: {v!r}")
+
+
+def _logical_lines(text: str) -> list[str]:
+    out, cur = [], ""
+    for raw in text.splitlines():
+        line = raw.rstrip()
+        if not cur and line.lstrip().startswith("#"):
+            continue
+        if line.endswith("\\"):
+            cur += line[:-1] + " "
+            continue
+        out.append((cur + line).strip())
+        cur = ""
+    if cur.strip():
+        out.append(cur.strip())
+    return [x for x in out if x]
+
+
+def _check_containerfile(name: str, text: str) -> list[str]:
+    """Return the declared ARG names; refuse a FROM or COPY --from outside the pinned base."""
+    aliases: set[str] = set()
+    declared: list[str] = []
+    for line in _logical_lines(text):
+        parts = line.split()
+        kw = parts[0].upper()
+        if kw == "ARG" and len(parts) > 1:
+            declared.append(re.split(r"[=\s]", parts[1], maxsplit=1)[0])
+        elif kw == "FROM":
+            rest = [p for p in parts[1:] if not p.startswith("--")]
+            if not rest or rest[0] not in ("${BASE_IMAGE}", "$BASE_IMAGE") \
+                    and rest[0].lower() not in aliases:
+                raise BuildError(f"{name}: FROM must name ${{BASE_IMAGE}} or an earlier stage")
+            if len(rest) >= 3 and rest[1].upper() == "AS":
+                aliases.add(rest[2].lower())
+        elif kw == "COPY":
+            for p in parts[1:]:
+                if p.lower().startswith("--from=") and p[7:].lower() not in aliases:
+                    raise BuildError(f"{name}: COPY --from must name an earlier stage")
+    return declared
+
+
+def _digest_of(ref: str) -> str:
+    proc = _run(["container", "image", "inspect", "--", ref])
+    if proc.returncode != 0:
+        raise BuildError(f"image {ref} is not available locally: {proc.stderr.strip()}")
+    try:
+        digest = json.loads(proc.stdout)[0]["configuration"]["descriptor"]["digest"]
+    except (ValueError, LookupError, TypeError) as exc:
+        raise BuildError(f"cannot read the digest of {ref}") from exc
+    if not isinstance(digest, str) or re.fullmatch(r"sha256:[0-9a-f]{64}", digest) is None:
+        raise BuildError(f"malformed digest for {ref}: {digest!r}")
+    return digest
+
+
+def _pin_values(pins: dict, spec: ImageSpec) -> dict[str, str]:
+    try:
+        return {
+            "BASE_IMAGE": pins["base"][spec.base_key],
+            "CLAUDE_VERSION": pins["claude"]["version"],
+            "UV_VERSION": pins["uv"]["version"],
+            "PYTHON_VERSION": pins["python"]["version"],
+        }
+    except (KeyError, TypeError) as exc:
+        raise BuildError(f"pins.toml is missing {exc}") from exc
+
+
+def build_images(images_dir: Path, lock_path: Path, only: str | None = None) -> dict[str, str]:
+    images_dir = Path(images_dir)
+    lock_path = Path(lock_path)
+    specs = [s for s in IMAGES if only in (None, s.name)]
+    if not specs:
+        raise BuildError(f"unknown image {only!r}")
+    if shutil.which("container") is None:
+        raise BuildError("the container CLI is not on PATH")
+    try:
+        pins = tomllib.loads((images_dir / "pins.toml").read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise BuildError(f"cannot read pins.toml: {exc}") from exc
+    for spec in specs:
+        if not (images_dir / spec.containerfile).is_file():
+            raise BuildError(f"missing {images_dir / spec.containerfile}")
+    if any(s.needs_canary for s in specs) and not (images_dir / CANARY).is_file():
+        raise BuildError(f"missing {images_dir / CANARY}")
+    existing: dict[str, str] = {}
+    if lock_path.exists():
+        try:
+            existing = load_image_lock(lock_path)
+        except Exception as exc:
+            raise BuildError(f"existing lock is invalid: {exc}") from exc
+    plans = []
+    for spec in specs:
+        values = _pin_values(pins, spec)
+        text = (images_dir / spec.containerfile).read_text(encoding="utf-8")
+        declared = _check_containerfile(spec.containerfile, text)
+        if "BASE_IMAGE" not in declared:
+            raise BuildError(f"{spec.containerfile} does not declare ARG BASE_IMAGE")
+        unknown = [a for a in declared if a not in values]
+        if unknown:
+            raise BuildError(f"{spec.containerfile} declares unpinned ARG {unknown[0]}")
+        _check_values(values)
+        plans.append((spec, {a: values[a] for a in declared}))
+    for _, args in plans:  # refuse the whole run before any build starts
+        name, pinned = _split_base(args["BASE_IMAGE"])
+        local = _digest_of(args["BASE_IMAGE"])
+        if local != pinned:
+            raise BuildError(f"local {name} is {local}, the pin is {pinned}")
+    for spec, args in plans:
+        with tempfile.TemporaryDirectory(prefix="subagent-build-") as ctx:
+            shutil.copy2(images_dir / spec.containerfile, Path(ctx) / spec.containerfile)
+            if spec.needs_canary:
+                shutil.copy2(images_dir / CANARY, Path(ctx) / CANARY)
+            argv = ["container", "build", "-f", str(Path(ctx) / spec.containerfile),
+                    "-t", spec.tag]
+            for key, value in args.items():
+                argv += ["--build-arg", f"{key}={value}"]
+            argv += ["--", ctx]
+            proc = _run(argv)
+        if proc.returncode != 0:
+            raise BuildError(f"build of {spec.tag} failed: {proc.stderr.strip()}")
+    built = {spec.tag: _digest_of(spec.tag) for spec, _ in plans}
+    merged = {**existing, **built}
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(prefix=".vm_images.", dir=lock_path.parent)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            json.dump(merged, handle, indent=2, sort_keys=True)
+            handle.write("\n")
+        os.replace(tmp, lock_path)
+    except BaseException:
+        Path(tmp).unlink(missing_ok=True)
+        raise
+    return built

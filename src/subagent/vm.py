@@ -2174,8 +2174,8 @@ class AppleContainerBackend:
         with tarfile.open(archive_path, mode="r:*") as archive:
             for member in archive:
                 normalised, parts = _split_member_name(member.name)
-                if not parts or _is_lost_found(parts[0]):
-                    continue  # never remove the volume-root lost+found
+                if not parts or (parts == ("lost+found",) and member.isdir()):
+                    continue  # never remove the exact volume-root lost+found
                 if any(
                     staging._glob_match_folded(normalised, pattern) for pattern in protected
                 ) or (normalised in ancestors and not member.isdir()):

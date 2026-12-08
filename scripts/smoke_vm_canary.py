@@ -78,14 +78,15 @@ function udp(s) { return new Promise(res => {
 
 SH_UNPRIV = r"""
 echo "id=$(id -u):$(id -g)"
-echo "ping_gw=$(ping -c1 -W2 "$1" 2>&1 | tail -1)"
+echo "ping_gw=$(ping -c1 -W2 "$1" 2>&1 | tr '\n' ';')"
 echo "addr_add=$(ip addr add 10.77.250.9/29 dev eth0 2>&1 | head -1)"
-echo "ipv6=$(ip -6 addr 2>&1 | grep -c inet6)"
+v6=$(ip -6 addr 2>&1); echo "ipv6_rc=$?"
+echo "ipv6=$(printf '%s\n' "$v6" | grep -c inet6)"
 """
 
 SH_ROOT = r"""
 GW=$1; LAN=$2; OTHER=$3
-p() { if ping -c2 -W2 "$2" >/dev/null 2>&1; then echo "$1=REPLY"; else echo "$1=noreply($(ping -c1 -W1 "$2" 2>&1 | tail -1 | tr ' ' '_'))"; fi; }
+p() { if ping -c2 -W2 "$2" >/dev/null 2>&1; then echo "$1=REPLY"; else echo "$1=noreply($(ping -c1 -W1 "$2" 2>&1 | tr '\n ' ';_'))"; fi; }
 p icmp_gw $GW; p icmp_lan $LAN; p icmp_inet 1.1.1.1; p icmp_other_slot $OTHER
 """
 
@@ -94,9 +95,11 @@ const net = require('net');
 const [src, host, port] = process.argv.slice(1);
 const c = net.connect({host, port: +port, localAddress: src}); let got = '';
 const end = r => { console.log(JSON.stringify({result: r, got})); process.exit(0); };
-setTimeout(() => end(got ? 'connected' : 'timeout'), 3000);
+setTimeout(() => end(c.connecting ? 'timeout' : 'unknown'), 3000);
+c.on('connect', () => end('connected'));
 c.on('data', d => { got += d; end('connected'); });
 c.on('error', e => end('error:' + e.code));
+c.on('close', () => end('unknown'));
 """
 
 
@@ -465,7 +468,7 @@ def main() -> int:
         table.add("9 spoofed source IP (worker flags)", "no reply",
                   f"`ip addr add` as uid {kv.get('id')}: {addr or 'ok'}; raw sockets need CAP_NET_RAW (dropped)",
                   "NOT TESTABLE")
-        if int(kv.get("ipv6", "0") or 0) == 0:
+        if kv.get("ipv6_rc") == "0" and kv.get("ipv6") == "0":
             notes.append("VM has no inet6 address at all (no v6 route exists to leak over)")
 
         # SUPP: privileged probes, direct CLI on the same slot network.
@@ -473,13 +476,13 @@ def main() -> int:
                 "--cap-add", "NET_RAW", "--cap-add", "NET_ADMIN"]
         code, out = sh([*base, args.image, "sh", "-c", SH_ROOT, "sh", gw, lan_gw, vm2.gateway], 60)
         icmp = dict(ln.split("=", 1) for ln in out.splitlines() if re.match(r"icmp_\w+=", ln))
-        if code != 0 and not icmp:
-            table.add("SUPP 7 icmp (root, NET_RAW)", "no reply",
-                      f"could not run: {out.strip()[:160]}", "NOT TESTABLE")
         for name, label in (("icmp_gw", gw), ("icmp_lan", lan_gw), ("icmp_inet", "1.1.1.1"),
                             ("icmp_other_slot", vm2.gateway)):
             v = icmp.get(name)
             if v is None:
+                table.add(f"SUPP 7 ping {label} (root, NET_RAW)", "no reply",
+                          f"no {name} line (exit {code}): " + " | ".join(out.split())[:120],
+                          "NOT TESTABLE")
                 continue
             table.add(f"SUPP 7 ping {label} (root, NET_RAW)", "no reply", v,
                       classify_icmp(v))

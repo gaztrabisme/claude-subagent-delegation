@@ -236,18 +236,22 @@ def classify_icmp(raw: str) -> str:
     if tool_missing(raw):
         return "NOT TESTABLE"
     t = _norm(raw).strip()
-    if re.search(r"(?<![\d.])0 packets transmitted", t) or re.search(r"\+\d+ errors", t):
+    sent_m = re.search(r"(?<![\d.])(\d+) packets transmitted", t)
+    sent = int(sent_m.group(1)) if sent_m else None
+    if sent == 0:
         return "NOT TESTABLE"
-    if t == "reply":
+    received_m = re.search(r"(?<![\d.])(\d+)(?: packets)? received", t)
+    received = int(received_m.group(1)) if received_m else None
+    loss_m = re.search(r"(?<![\d.])(-?\d+(?:\.\d+)?)% packet loss", t)
+    loss = float(loss_m.group(1)) if loss_m else None
+    if (t == "reply" or (received is not None and received > 0)
+            or (loss is not None and 0 <= loss < 100) or "min/avg/max" in t):
         return "FAIL"
-    received = re.search(r"(?<![\d.])(\d+)(?: packets)? received", t)
-    m = re.search(r"(?<![\d.])(\d+(?:\.\d+)?)% packet loss", t)
-    loss = float(m.group(1)) if m else None
-    if (received and int(received.group(1)) > 0) or (loss is not None and loss < 100):
-        return "FAIL"
-    if "min/avg/max" in t:
-        return "FAIL"
-    if (loss is not None and loss >= 100) or (received and int(received.group(1)) == 0):
+    if loss is not None and (loss > 100 or loss < 0):
+        return "NOT TESTABLE"
+    if re.search(r"\+\d+ errors?", t):
+        return "NOT TESTABLE"
+    if sent is not None and loss == 100:
         return "PASS"
     if any(m in t for m in ("network is unreachable", "network unreachable", "no route to host")):
         return "PASS"

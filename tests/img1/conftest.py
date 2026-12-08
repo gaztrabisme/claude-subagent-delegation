@@ -81,6 +81,6 @@ def build(tmp_path, monkeypatch) -> Build:
     env = Build(state, images_dir, tmp_path / "locks" / "vm_images.lock")
     env.lock.parent.mkdir()
     pins = load_pins()
-    env.add_image(pins["base"]["claude"], "sha256:" + "1" * 64)
-    env.add_image(pins["base"]["verify_py"], "sha256:" + "2" * 64)
+    env.add_image(pins["base"]["claude"], pins["base"]["claude"].rpartition("@")[2])
+    env.add_image(pins["base"]["verify_py"], pins["base"]["verify_py"].rpartition("@")[2])
     return env

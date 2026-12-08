@@ -52,8 +52,10 @@ def test_pins_toml_pins_base_by_local_tag_and_exact_versions():
     data = pins()
     for key in ("claude", "verify_py"):
         ref = data["base"][key]
-        assert _safe_image_ref(ref), ref
-        assert not ref.endswith(":latest") and "@" not in ref
+        name, at, digest = ref.partition("@")
+        assert at and re.fullmatch(r"sha256:[0-9a-f]{64}", digest), ref
+        assert _safe_image_ref(name), ref
+        assert not name.endswith(":latest")
     assert re.fullmatch(r"\d+\.\d+\.\d+", data["claude"]["version"])
     assert re.fullmatch(r"\d+\.\d+\.\d+", data["uv"]["version"])
     python = data["python"]["version"]

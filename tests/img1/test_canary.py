@@ -94,7 +94,7 @@ def test_imports_only_the_standard_library():
 
 def test_ok_when_allowed_path_connects_and_blocked_paths_fail():
     with tcp_listener() as allow:
-        proc = run("--allow", allow, "--block", closed_port(), "--block", closed_port(),
+        proc = run("--allow", allow, "--block", f"{UNROUTABLE}:22", "--block", f"{UNROUTABLE}:443",
                    "--block-udp", closed_port())
     assert proc.returncode == 0, proc.stdout + proc.stderr
     assert lines(proc).count("CANARY_OK") == 1
@@ -103,7 +103,7 @@ def test_ok_when_allowed_path_connects_and_blocked_paths_fail():
 
 def test_allowed_path_refused_at_tcp_level_still_passes():
     # The proxy may not be up yet: a refusal proves the path reaches the gateway.
-    proc = run("--allow", closed_port(), "--block", closed_port())
+    proc = run("--allow", closed_port(), "--block", f"{UNROUTABLE}:443")
     assert proc.returncode == 0, proc.stdout + proc.stderr
     assert "CANARY_OK" in lines(proc)
 

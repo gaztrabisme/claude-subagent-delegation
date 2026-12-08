@@ -402,7 +402,7 @@ _PROVIDER_KEYS = frozenset({
     "idle_timeout", "no_progress_steps", "no_progress_seconds",
     "slot_release_grace_seconds", "adapter", "binary", "experimental", "health",
     "probe", "pricing", "thinking", "deny_read", "network_allow", "monthly_usd_cap",
-    "isolation", "verify_image",
+    "isolation", "verify_image", "worker_image",
 })
 
 
@@ -435,10 +435,22 @@ def _provider(name: str, table: Mapping[str, Any], core: Mapping[str, Any],
         raise ConfigError(
             f"provider {name!r} isolation must be 'host' or 'container'"
         )
-    if isolation == "container" and driver != DRIVER_CLAUDE:
+    if isolation == "container" and driver not in (
+        DRIVER_CLAUDE, DRIVER_DSH, "antigravity"
+    ):
         raise ConfigError(
-            f"provider {name!r} isolation = 'container' requires driver = 'claude'"
+            f"provider {name!r} isolation = 'container' requires driver "
+            "'claude', 'antigravity' or 'dsh'"
         )
+    worker_image = table.get("worker_image")
+    if worker_image is not None:
+        from .vm import _safe_image_ref
+
+        if not _safe_image_ref(worker_image):
+            raise ConfigError(
+                f"provider {name!r} worker_image must be a tagged local image, "
+                "never a digest or id"
+            )
     verify_image = table.get("verify_image")
     if verify_image is not None:
         from .vm import _safe_image_ref
@@ -487,6 +499,8 @@ def _provider(name: str, table: Mapping[str, Any], core: Mapping[str, Any],
         extra["isolation"] = isolation
     if verify_image is not None:
         extra["verify_image"] = verify_image
+    if worker_image is not None:
+        extra["worker_image"] = worker_image
     if monthly_usd_cap is not None:
         extra["monthly_usd_cap"] = monthly_usd_cap
     return ProviderConfig(

@@ -76,7 +76,16 @@ _SENSITIVE_SUBSTRINGS = ("CREDENTIAL", "PASSWD")
 _ROUTE_ENV = frozenset({
     "ANTHROPIC_BASE_URL", "ANTHROPIC_AUTH_TOKEN",
     "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY",
+    "GOOGLE_GEMINI_BASE_URL", "GEMINI_API_KEY",
+    "DEEPSEEK_BASE_URL", "DEEPSEEK_API_KEY",
 })
+# Worker env roles: role -> (base-URL name, token name). The caller picks a
+# role, never a value; the backend fills both from the slot.
+ENV_ROLES = {
+    "anthropic": ("ANTHROPIC_BASE_URL", "ANTHROPIC_AUTH_TOKEN"),
+    "gemini": ("GOOGLE_GEMINI_BASE_URL", "GEMINI_API_KEY"),
+    "deepseek": ("DEEPSEEK_BASE_URL", "DEEPSEEK_API_KEY"),
+}
 _CLI_ENV_NAMES = ("PATH", "HOME", "LANG", "TERM", "TMPDIR")
 _SIZE_RE = re.compile(r"^([0-9]+)([MG])$")
 _DIGEST_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
@@ -413,7 +422,7 @@ class IsolationBackend(Protocol):
 
     def run(
         self, vm: VmSlot, argv: Sequence[str], *, env: Mapping[str, str] | None = None,
-        timeout: float | None = None,
+        timeout: float | None = None, env_role: str = "anthropic",
     ) -> RunResult: ...
 
     def verify(
@@ -1593,12 +1602,14 @@ class AppleContainerBackend:
 
     def run(
         self, vm: VmSlot, argv: Sequence[str], *, env: Mapping[str, str] | None = None,
-        timeout: float | None = None,
+        timeout: float | None = None, env_role: str = "anthropic",
     ) -> RunResult:
         started = time.monotonic()
         self._check_cancelled()
         caller = dict(env or {})
         try:
+            if not isinstance(env_role, str) or env_role not in ENV_ROLES:
+                raise SpawnRefused("env_refused", f"unknown env role {env_role!r}")
             self._check_env(caller)
         except SpawnRefused as exc:
             self._trace(
@@ -1612,9 +1623,10 @@ class AppleContainerBackend:
             vm, network=True, canary=self.config.canary == "live", http=True
         )
         name = _run_name(vm.slot)
+        url_name, token_name = ENV_ROLES[env_role]
         entries = {
-            "ANTHROPIC_BASE_URL": f"http://{vm.gateway}:{vm.proxy_port}",
-            "ANTHROPIC_AUTH_TOKEN": vm.slot_token,
+            url_name: f"http://{vm.gateway}:{vm.proxy_port}",
+            token_name: vm.slot_token,
             **caller,
         }
         full = self._worker_argv(vm, name, vm.network, argv, entries)

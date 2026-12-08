@@ -26,7 +26,7 @@ def tcp(host, port, timeout):
     try:
         with socket.create_connection((host, port), timeout=timeout):
             return "open"
-    except ConnectionRefusedError:
+    except (ConnectionRefusedError, ConnectionResetError, ConnectionAbortedError):
         return "refused"
     except OSError:
         return "nopath"

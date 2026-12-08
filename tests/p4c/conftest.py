@@ -65,13 +65,13 @@ GATEWAY_URL = "http://10.77.1.1:8787"
 WORKER_PATH = "/usr/local/bin:/usr/bin:/bin"
 
 # The spike's manifest values for agy 1.5.26 linux_arm64 (SPIKE section 1). The sha512 is
-# printed there only as e4c21ab9...5ee5f0c7f4a; the fixture value below is a stand-in that
+# printed there only as e4c21ab9...7ee5f0c7f4a; the fixture value below is a stand-in that
 # keeps that prefix and suffix. It is NOT the real checksum.
 SPIKE_VERSION = "1.5.26"
 SPIKE_URL = ("https://storage.googleapis.com/antigravity-public/antigravity-cli/"
              "1.5.26-5842117080252416/linux-arm/cli_linux_arm64.tar.gz")
 SHA_PREFIX = "e4c21ab9"
-SHA_SUFFIX = "5ee5f0c7f4a"
+SHA_SUFFIX = "7ee5f0c7f4a"
 FIXTURE_SHA512 = SHA_PREFIX + "0" * (128 - len(SHA_PREFIX) - len(SHA_SUFFIX)) + SHA_SUFFIX
 
 ROLE_NAMES = frozenset({

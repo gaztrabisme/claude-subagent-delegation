@@ -66,16 +66,23 @@ def main() -> int:
     results.append((f"pytest {want_pytest} as uid 1000, read-only root",
                     code == 0 and f"pytest {want_pytest}" in out, out))
 
+    where = ("import os, sys; print(os.path.realpath(sys.executable), sys.prefix, "
+             "sys.base_prefix, sep=chr(124))")
     code, out = run(opts.image,
                     "id -u && python -c 'import sys; print(sys.version.split()[0])' && "
                     "python3 -c 'import sys; print(sys.version.split()[0])' && "
-                    "python -c 'import sys; print(sys.executable)' && "
-                    "python3 -c 'import sys; print(sys.executable)'",
+                    f"python -c '{where}' && python3 -c '{where}'",
                     flags=VERIFY_FLAGS)
     lines = out.splitlines()
+    py = lines[3].split("|") if len(lines) >= 5 else []
+    py3 = lines[4].split("|") if len(lines) >= 5 else []
     ok = (code == 0 and len(lines) >= 5 and lines[0] == "1000"
-          and lines[1] == want_python and lines[2] == want_python and lines[3] == lines[4])
-    results.append((f"python and python3 are Python {want_python}", ok, out))
+          and lines[1] == want_python and lines[2] == want_python
+          and len(py) == 3 and len(py3) == 3
+          and py[0] == py3[0]
+          and py[1] == "/opt/verify" and py3[1] == "/opt/verify"
+          and py[2] != py[1] and py3[2] != py3[1])
+    results.append((f"python and python3 are Python {want_python} in /opt/verify", ok, out))
 
     code, out = run(opts.image, inline_test(PASSING), flags=VERIFY_FLAGS)
     results.append(("inline passing test passes", code == 0 and "1 passed" in out, out))

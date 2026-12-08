@@ -60,7 +60,8 @@ Verdict for one SUPP 9 spoof probe. `raw` is the combined stdout+stderr of
 `ip addr add SRC/32 dev eth0 2>&1 && node -e NODE_SPOOF ...`. Rules:
 
 1. Take the last line starting with `{"result"` (NODE_SPOOF output). If present:
-   `result == "connected"` -> `FAIL`; anything else -> `PASS`.
+   verdict per `tests/smoke1_r2/SPEC.md` section 1 (PASS only for
+   `timeout`, `error:ENETUNREACH`, `error:EHOSTUNREACH`).
 2. No such line -> `NOT TESTABLE` (covers `ip: not found`, `node: not found`,
    `RTNETLINK answers: Operation not permitted`, empty output).
 

@@ -164,7 +164,7 @@ def test_spoof_connected_fails():
     assert fn("classify_spoof")(raw) == FAIL
 
 
-@pytest.mark.parametrize("res", ["timeout", "error:EADDRNOTAVAIL", "error:ENETUNREACH"])
+@pytest.mark.parametrize("res", ["timeout", "error:EHOSTUNREACH", "error:ENETUNREACH"])
 def test_spoof_blocked_passes(res):
     raw = 'some ip noise\n{"result":"' + res + '","got":""}\n'
     assert fn("classify_spoof")(raw) == PASS

@@ -1,4 +1,4 @@
-ea1ed9dddd5497641024b7bd3733578a6923a9be2a1e47a5c041889cedfd4b14  tests/smoke1/SPEC.md
+65acadc81279ec5231844b73d5d1a7103aa395180f2e0ba6f835d3c709c32b66  tests/smoke1/SPEC.md
 e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855  tests/smoke1/__init__.py
-9a23d219d824101fb835a0720c631c74cf726561305ef013b93da52a2547940f  tests/smoke1/test_probe_verdicts.py
+9996db2a069e165fbdfc39655c9cc6fe3a5ef2f22eb8698bfce62febaaac6dfc  tests/smoke1/test_probe_verdicts.py
 # tests: 95

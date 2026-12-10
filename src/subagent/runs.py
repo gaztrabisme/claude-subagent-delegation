@@ -3152,9 +3152,21 @@ class Agent:
         # Set even when there is no trace or the write failed: this run had its
         # one chance at a record, and a later finish must not retry or duplicate.
         run.trace_written = True
+        self._write_done_file(run)
         run.done.set()
         run.await_ready.set()
         return True
+
+    def _write_done_file(self, run: Run) -> None:
+        """Write the run's public view once, atomically, to its completion file."""
+        path = done_file_path(self.settings.session_root, run.run_id)
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = path.parent / f".{run.run_id}.{uuid.uuid4().hex[:8]}.tmp"
+            tmp.write_text(json.dumps(run.detail(), default=str), encoding="utf-8")
+            os.replace(tmp, path)
+        except Exception:  # noqa: BLE001 - the completion file must never fail a run
+            log.warning("done file write failed for %s", run.run_id, exc_info=True)
 
     def _price(self, run: Run) -> dict[str, Any] | None:
         """The run's cost at run end (telemetry.cost.price_run), priced once per agent."""
@@ -3165,6 +3177,11 @@ class Agent:
         return price_run(
             run.usage, run.usage.credits, self.cfg, pricing, run.finished_at or _now()
         )
+
+
+def done_file_path(session_root: Path, run_id: str) -> Path:
+    """Where a run's completion file lives: <session_root>/done/<run_id>.json."""
+    return Path(session_root).resolve() / "done" / f"{run_id}.json"
 
 
 class _ReapStuck(dict[str, threading.Thread]):

@@ -662,6 +662,40 @@ def cmd_doctor(args: argparse.Namespace) -> int:
     return 1 if hard else 0
 
 
+def cmd_wait_run(args: argparse.Namespace) -> int:
+    """Poll for a run's completion file; 0 completed, 1 other final state, 124 timeout."""
+    from .runs import done_file_path
+
+    root = Path(getattr(args, "root", None) or ".").expanduser().resolve()
+    project_root = root if getattr(args, "root", None) else _project_config_root(root)
+    try:
+        settings = config.load(project_root=project_root)
+    except ConfigError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
+    path = done_file_path(settings.session_root, args.run_id)
+    deadline = None if args.timeout is None else time.monotonic() + args.timeout
+    while True:
+        try:
+            view = json.loads(path.read_text(encoding="utf-8"))
+            break
+        except (FileNotFoundError, ValueError):
+            pass
+        if deadline is not None and time.monotonic() >= deadline:
+            print(f"error: timed out waiting for {path}", file=sys.stderr)
+            return 124
+        time.sleep(0.5)
+    if args.json:
+        print(json.dumps(view))
+    else:
+        print(f"{args.run_id}: {view.get('state')} ({view.get('finish_reason')})")
+        if view.get("result"):
+            print(view["result"])
+        if view.get("error"):
+            print(f"error: {view['error']}")
+    return 0 if view.get("state") == "completed" else 1
+
+
 def cmd_lanes(args: argparse.Namespace) -> int:
     """Print persisted lane state, optionally refreshing stale idle lanes."""
     if args.probe:
@@ -1123,6 +1157,12 @@ def _parser() -> argparse.ArgumentParser:
     lanes.add_argument("--json", action="store_true", help="print JSON instead of a table")
     lanes.add_argument("--probe", action="store_true", help="refresh stale idle lanes first")
 
+    wait_run = sub.add_parser("wait-run", help="wait for a delegated run's completion file")
+    wait_run.add_argument("run_id", help="the run id from delegate or continue")
+    wait_run.add_argument("--timeout", type=float, default=None, metavar="SECONDS",
+                          help="give up after this long (exit 124)")
+    wait_run.add_argument("--json", action="store_true", help="print the JSON view alone")
+
     envelope_command = sub.add_parser("envelope", help="inspect lane usage envelopes")
     envelope_sub = envelope_command.add_subparsers(dest="envelope_command", required=True)
     envelope_check = envelope_sub.add_parser("check", help="check one lane before dispatch")
@@ -1306,6 +1346,8 @@ def main(argv: list[str] | None = None) -> int:
         return cmd_doctor(args)
     if args.command == "lanes":
         return cmd_lanes(args)
+    if args.command == "wait-run":
+        return cmd_wait_run(args)
     if args.command == "harness":
         return cmd_harness(args)
     if args.command == "envelope":

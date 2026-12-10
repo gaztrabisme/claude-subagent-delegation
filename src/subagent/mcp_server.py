@@ -24,7 +24,7 @@ from .guard.supervisor import Supervisor
 from .lane_status import probe_stale_lanes
 from .promote import served, served_status
 from .router import FALLBACK_MODES
-from .runs import TERMINAL_STATES, Agent, Registry, RegistryError, Run
+from .runs import TERMINAL_STATES, Agent, Registry, RegistryError, Run, done_file_path
 from .secrets import redact_secrets
 
 SERVER_INSTRUCTIONS = """\
@@ -37,14 +37,15 @@ task with a clear definition of done.
 Typical loop: delegate -> await -> (continue to iterate) ->
 cancel when finished. Runs are asynchronous; await polls.
 
-ALWAYS call await immediately after delegate, with wait_seconds well
-above your client's blocking threshold (1800 or more). A run lives inside this
-server, not as a process on the machine, so nothing shows up in the caller's
-task list and nothing notifies anyone when it ends. An await that exceeds the
-threshold is moved to the background by the client and becomes the visible,
-notifying handle for that run. Skip it and the run is invisible: the human sees
-no activity, and the caller only learns the outcome by remembering to poll.
-Promising to park it later is how it gets forgotten.
+A run lives inside this server, not as a process on the machine, so nothing
+notifies the caller when it ends. Every delegate, continue and await response
+carries `done_file`: when the run reaches a final state the server writes its
+result there. Where the client supports background shell jobs, start
+`subagent wait-run <run_id>` (or a shell wait on `done_file`) in the background
+right after delegate: it exits 0 when the run completed, 1 for any other final
+state and 124 on --timeout, and the client notifies you when it exits. Otherwise
+call await with a short wait_seconds and poll; never block a whole turn on one
+long await.
 
 Every delegation needs a `verification` command -- the command that proves the
 work is done, which this server runs itself after the child finishes. A run is
@@ -269,6 +270,7 @@ async def _report(ctx: Context, run: Run, total: float, elapsed: float) -> None:
 
 def _result(run: Run) -> dict[str, Any]:
     out = run.detail()
+    out["done_file"] = str(done_file_path(settings.session_root, run.run_id))
     if run.state not in TERMINAL_STATES and run.needs_human:
         out["hint"] = "Waiting for a human. Follow human_action outside MCP, then call await again."
     elif run.state not in TERMINAL_STATES:

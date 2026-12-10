@@ -1453,14 +1453,7 @@ class Agent:
                 self._cancel_complete.set()
         for run in self.runs():
             if run.state == WORKING:
-                run.state = FAILED if kind in KILL_IS_FAILURE else CANCELLED
-                run.error = reason
-                run.phase = PHASE_DONE
-                run.finished_at = _now()
-                self._write_done_file(run)
-                run.done.set()
-                run.await_ready.set()
-                self._record_lane_status(run)
+                self._finish_for_close(run, reason)
         self._thread.join(timeout=8)
         self._closed = True
         if self._closed:
@@ -1480,6 +1473,21 @@ class Agent:
                 self._run_pre_verify(run)
                 if not run.done.is_set():
                     self._finish(run)
+
+    def _finish_for_close(self, run: Run, reason: str) -> None:
+        """Finish a run `close` cancels, through the same locked finisher as the worker.
+
+        One finisher per run: whichever thread holds the dispatch lock first gives the run its
+        outcome, trace record and done file; the other finds `trace_written` and does nothing.
+        """
+        wrote = False
+        with self._dispatch_lock:
+            if run.trace_written or run.done.is_set():
+                return
+            run.error = reason
+            wrote = self._finish_locked(run)
+        if wrote:
+            self._record_lane_status(run)
 
     # How long end_run waits for a service-job worker to finish after the kill
     # before it finishes the run itself.

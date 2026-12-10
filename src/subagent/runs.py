@@ -862,6 +862,9 @@ class Run:
     # write). A later finish pass must not write a second one.
     trace_written: bool = False
     done_file_written: bool = False
+    # Set under the dispatch lock when a finisher gives the run its outcome. From then on no
+    # worker write reaches the run (see __setattr__ and the guarded mutators).
+    finalized: bool = False
     # A no-progress stop: {"reads": [...], "steps": n}, visible in detail().
     no_progress: dict[str, Any] | None = None
     # Agent ids the registry released to make room for this run (S65).
@@ -914,6 +917,12 @@ class Run:
 
     def __post_init__(self) -> None:
         self.done = _DoneEvent(self.status_ready)
+
+    def __setattr__(self, name: str, value: Any) -> None:
+        # The fence: once finalized, a worker still unwinding cannot change the run.
+        if name != "finalized" and self.__dict__.get("finalized"):
+            return
+        object.__setattr__(self, name, value)
 
     def observe_native_wait(self, outcome: dict[str, Any], observed_at: float) -> None:
         """Charge active work only; repeated human-wait snapshots add no time."""
@@ -1016,6 +1025,8 @@ class Run:
         return bool((self.native_outcome or {}).get("needs_human"))
 
     def note(self, line: str) -> None:
+        if self.finalized:
+            return
         self.event_count += 1
         self.transcript.append(redact_secrets(line, self.redact_keys))
 
@@ -1445,15 +1456,17 @@ class Agent:
             self._wake.notify_all()
         with self._dispatch_lock:
             try:
+                for pending in self.runs():
+                    # The caller's reason is the outcome's error, whoever finishes the run.
+                    if not pending.finalized and not pending.error:
+                        pending.error = reason
                 current = self._current
                 self._cancel_provider(reason, kind)
                 if current is not None:
                     current.kill()
             finally:
                 self._cancel_complete.set()
-        for run in self.runs():
-            if run.state == WORKING:
-                self._finish_for_close(run, reason)
+        # The worker is the only finisher: let it unwind and finish its own run.
         self._thread.join(timeout=8)
         self._closed = True
         if self._closed:
@@ -1469,10 +1482,11 @@ class Agent:
         # Finish any run the serial worker left unresolved; its pre-verify
         # still belongs here (the loop's test-guard release).
         for run in self.runs():
+            if run.finalized:
+                continue
             if run.pre_verify_result is None:
                 self._run_pre_verify(run)
-                if not run.done.is_set():
-                    self._finish(run)
+            self._finish_for_close(run, reason)
 
     def _finish_for_close(self, run: Run, reason: str) -> None:
         """Finish a run `close` cancels, through the same locked finisher as the worker.
@@ -1484,7 +1498,8 @@ class Agent:
         with self._dispatch_lock:
             if run.trace_written or run.done.is_set():
                 return
-            run.error = reason
+            if not run.error:
+                run.error = reason
             wrote = self._finish_locked(run)
         if wrote:
             self._record_lane_status(run)
@@ -2675,6 +2690,7 @@ class Agent:
                 self.last_activity = _now()
                 self._current = proc
             collected: list[dict[str, Any]] = []
+            killed = False
             run.tools_inflight.clear()
             watch = _Watch(
                 run,
@@ -2720,12 +2736,18 @@ class Agent:
                     if trip is not None and run.trip is None:
                         run.trip = trip
                     if run.trip or self._closing:
+                        if killed:
+                            continue
                         kind, reason = run.trip or (
                             self._kill_kind or KILL_CANCEL, "agent closing"
                         )
                         self._cancel_provider(reason, kind, run)
                         proc.kill()
-                        break
+                        killed = True
+                        if run.trip:
+                            break
+                        # A close drains what the killed child still emits (its final
+                        # usage) until the stream ends; the join timeout bounds a stuck one.
             except Exception:  # noqa: BLE001 - a broken reader must not orphan a native client
                 if capabilities(self.driver).native_outcome or capabilities(self.driver).cancel:
                     self._cancel_provider("provider event reader failed", "error", run)
@@ -2832,6 +2854,8 @@ class Agent:
 
     def _account(self, run: Run, meter: _Meter) -> None:
         """Add an attempt's tokens to the run and write its turn records."""
+        if run.finalized:
+            return
         if capabilities(self.driver).native_usage:
             run.native_usage = True
             return
@@ -2908,6 +2932,8 @@ class Agent:
         )
 
     def _ingest(self, run: Run, event: dict[str, Any]) -> None:
+        if run.finalized:
+            return
         kind = event.get("type")
         if kind == "stream_event":
             return
@@ -3164,6 +3190,7 @@ class Agent:
         # one chance at a record, and a later finish must not retry or duplicate.
         run.trace_written = True
         self._write_done_file(run)
+        run.finalized = True
         run.done.set()
         run.await_ready.set()
         return True

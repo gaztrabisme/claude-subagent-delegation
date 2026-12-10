@@ -16,6 +16,7 @@ import itertools
 import json
 import math
 import os
+import re
 import secrets
 import stat
 import sys
@@ -860,6 +861,7 @@ class Run:
     # The run record has been written (or could not be: no trace, or a failed
     # write). A later finish pass must not write a second one.
     trace_written: bool = False
+    done_file_written: bool = False
     # A no-progress stop: {"reads": [...], "steps": n}, visible in detail().
     no_progress: dict[str, Any] | None = None
     # Agent ids the registry released to make room for this run (S65).
@@ -1455,6 +1457,7 @@ class Agent:
                 run.error = reason
                 run.phase = PHASE_DONE
                 run.finished_at = _now()
+                self._write_done_file(run)
                 run.done.set()
                 run.await_ready.set()
                 self._record_lane_status(run)
@@ -3159,14 +3162,26 @@ class Agent:
 
     def _write_done_file(self, run: Run) -> None:
         """Write the run's public view once, atomically, to its completion file."""
-        path = done_file_path(self.settings.session_root, run.run_id)
+        if run.done_file_written:
+            return
+        run.done_file_written = True
+        tmp: Path | None = None
         try:
-            path.parent.mkdir(parents=True, exist_ok=True)
+            path = done_file_path(self.settings.session_root, run.run_id)
+            path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+            os.chmod(path.parent, 0o700)
             tmp = path.parent / f".{run.run_id}.{uuid.uuid4().hex[:8]}.tmp"
-            tmp.write_text(json.dumps(run.detail(), default=str), encoding="utf-8")
+            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                handle.write(json.dumps(run.detail(), default=str))
             os.replace(tmp, path)
+            tmp = None
         except Exception:  # noqa: BLE001 - the completion file must never fail a run
             log.warning("done file write failed for %s", run.run_id, exc_info=True)
+        finally:
+            if tmp is not None:
+                with contextlib.suppress(OSError):
+                    tmp.unlink()
 
     def _price(self, run: Run) -> dict[str, Any] | None:
         """The run's cost at run end (telemetry.cost.price_run), priced once per agent."""
@@ -3179,9 +3194,14 @@ class Agent:
         )
 
 
+_PLAIN_RUN_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
+
+
 def done_file_path(session_root: Path, run_id: str) -> Path:
     """Where a run's completion file lives: <session_root>/done/<run_id>.json."""
-    return Path(session_root).resolve() / "done" / f"{run_id}.json"
+    if not _PLAIN_RUN_ID.fullmatch(run_id or "") or run_id in (".", ".."):
+        raise ValueError(f"not a plain run id: {run_id!r}")
+    return Path(os.path.abspath(session_root)) / "done" / f"{run_id}.json"
 
 
 class _ReapStuck(dict[str, threading.Thread]):

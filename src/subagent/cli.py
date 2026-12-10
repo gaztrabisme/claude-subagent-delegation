@@ -22,6 +22,7 @@ from __future__ import annotations
 import argparse
 import dataclasses
 import json
+import math
 import os
 import re
 import shutil
@@ -673,14 +674,25 @@ def cmd_wait_run(args: argparse.Namespace) -> int:
     except ConfigError as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 1
-    path = done_file_path(settings.session_root, args.run_id)
+    try:
+        path = done_file_path(settings.session_root, args.run_id)
+    except ValueError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
     deadline = None if args.timeout is None else time.monotonic() + args.timeout
     while True:
         try:
             view = json.loads(path.read_text(encoding="utf-8"))
-            break
         except (FileNotFoundError, ValueError):
-            pass
+            view = _MISSING
+        except OSError as exc:
+            print(f"error: cannot read {path}: {exc}", file=sys.stderr)
+            return 1
+        if view is not _MISSING:
+            if not isinstance(view, dict):
+                print(f"error: {path} does not hold a run view", file=sys.stderr)
+                return 1
+            break
         if deadline is not None and time.monotonic() >= deadline:
             print(f"error: timed out waiting for {path}", file=sys.stderr)
             return 124
@@ -1132,6 +1144,19 @@ def _loop_parsers(subparsers: argparse._SubParsersAction) -> None:
     watch.add_argument("--hold", action="store_true", help="wait for Enter before closing")
 
 
+_MISSING: Any = object()
+
+
+def _timeout_seconds(text: str) -> float:
+    try:
+        value = float(text)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"not a number: {text!r}") from None
+    if not math.isfinite(value) or value < 0:
+        raise argparse.ArgumentTypeError("must be a finite number of seconds, 0 or more")
+    return value
+
+
 def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="subagent",
@@ -1159,7 +1184,7 @@ def _parser() -> argparse.ArgumentParser:
 
     wait_run = sub.add_parser("wait-run", help="wait for a delegated run's completion file")
     wait_run.add_argument("run_id", help="the run id from delegate or continue")
-    wait_run.add_argument("--timeout", type=float, default=None, metavar="SECONDS",
+    wait_run.add_argument("--timeout", type=_timeout_seconds, default=None, metavar="SECONDS",
                           help="give up after this long (exit 124)")
     wait_run.add_argument("--json", action="store_true", help="print the JSON view alone")
 

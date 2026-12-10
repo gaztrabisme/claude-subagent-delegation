@@ -61,7 +61,7 @@ ignore = ["BLE001"]
 "tests/df_d3/*" = ["E501", "F401"]
 "tests/cost_offpeak_r2/test_cost_offpeak_r2.py" = ["F401"]
 # Locked await-done tests (S297) import the pytest fixture `harness` by name; changing them needs a TCR.
-"tests/await_done/*" = ["F401", "F811"]
+"tests/await_done/*" = ["F401", "F811", "UP035"]
 # Locked P3-BIND tests (S270): pytest fixtures imported then named as parameters (F811), one unused import.
 "tests/p3_bind/conftest.py" = ["F811"]
 "tests/p3_bind/test_runs_order.py" = ["F401", "I001"]

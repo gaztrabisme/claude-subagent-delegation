@@ -1446,6 +1446,9 @@ class Agent:
             self._wake.notify_all()
             return True
 
+    # How long close() waits for a cooperating worker to finish its own run before fencing it.
+    CLOSE_GRACE = 2.0
+
     def close(self, reason: str = "cancelled by caller", kind: str = KILL_CANCEL) -> None:
         with self._wake:
             if self._closed:
@@ -1466,8 +1469,17 @@ class Agent:
                     current.kill()
             finally:
                 self._cancel_complete.set()
-        # The worker is the only finisher: let it unwind and finish its own run.
-        self._thread.join(timeout=8)
+        # The worker is the only finisher: give it a short grace to unwind and finish its own
+        # run. A run still unfinalized after that is finished and fenced here, so `done`
+        # does not wait on a stuck worker; the rest of the join is cleanup only.
+        self._thread.join(timeout=self.CLOSE_GRACE)
+        for run in self.runs():
+            if run.finalized:
+                continue
+            if run.pre_verify_result is None:
+                self._run_pre_verify(run)
+            self._finish_for_close(run, reason)
+        self._thread.join(timeout=max(0.0, 8 - self.CLOSE_GRACE))
         self._closed = True
         if self._closed:
             self._stop_egress_proxy()

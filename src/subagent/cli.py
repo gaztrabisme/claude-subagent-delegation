@@ -708,6 +708,23 @@ def cmd_wait_run(args: argparse.Namespace) -> int:
     return 0 if view.get("state") == "completed" else 1
 
 
+def _money_text(money: Any) -> str:
+    """The one-column text form of a lane's money object (S4)."""
+    if not isinstance(money, dict):
+        return "-"
+    kind = money.get("kind")
+    if kind == "quota":
+        weekly = round(float(money["weekly_remaining"]) * 100)
+        five = round(float(money["five_hour_remaining"]) * 100)
+        return f"quota w={weekly}% 5h={five}%"
+    if kind == "balance":
+        left = float(money["remaining_usd"])
+        return f"{'-' if left < 0 else ''}${abs(left):.2f} left"
+    if kind == "local":
+        return "local"
+    return "-"
+
+
 def cmd_lanes(args: argparse.Namespace) -> int:
     """Print persisted lane state, optionally refreshing stale idle lanes."""
     if args.probe:
@@ -733,7 +750,7 @@ def cmd_lanes(args: argparse.Namespace) -> int:
     if args.json:
         print(json.dumps(snapshot, indent=2))
     else:
-        print("lane  state    source  stale  live/limit  spend USD")
+        print("lane  state    source  stale  live/limit  spend USD  money")
         for name, view in snapshot.items():
             spend = view["spend"]["month_usd"]
             spend_text = "unknown" if spend is None else f"{spend:.4f}"
@@ -741,7 +758,7 @@ def cmd_lanes(args: argparse.Namespace) -> int:
             print(
                 f"{name}  {view['state']:<8} {view['source'] or '-':<6} "
                 f"{str(view['stale']).lower():<5}  {slots['live']}/{slots['limit']}"
-                f"        {spend_text}"
+                f"        {spend_text}  {_money_text(view.get('money'))}"
             )
     return 0
 

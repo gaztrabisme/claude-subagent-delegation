@@ -15,6 +15,7 @@ import hashlib
 import inspect
 import json
 import os
+import re
 import stat
 import subprocess
 import threading
@@ -656,6 +657,7 @@ GEMINI_USAGE_ARGV = ["agy", "--sandbox", "-p", "/usage", "--output-format", "jso
 GEMINI_USAGE_TIMEOUT_SECONDS = 30.0
 GEMINI_USAGE_CACHE_SECONDS = 300.0
 GEMINI_STOP_THRESHOLDS = {"weekly": 0.25, "5h": 0.15}
+GEMINI_GROUP = "Gemini Models"
 # The lane_state.json code a spent-quota closure carries (runs.py writes the
 # refusal's own code, e.g. codex_usage_limit).
 GEMINI_STOP_CODE = "gemini_quota"
@@ -666,6 +668,8 @@ _GEMINI_USAGE_KEYS = {
     "5h": ("five_hour_remaining", "five_hour_resets_at"),
 }
 _gemini_usage_cache: tuple[float, dict[str, Any]] | None = None
+# The groups of the same reading (SV-92), set and dropped together with the cache above.
+_agy_groups_cache: list[dict[str, Any]] = []
 _gemini_usage_lock = threading.Lock()
 # The child allowlist (Settings.base_child_env in config.py): agy needs PATH to be
 # found and HOME to read its own login, and nothing else from the server's
@@ -726,27 +730,9 @@ def _gemini_fraction(value: Any) -> float | None:
     return fraction
 
 
-def parse_gemini_usage(obj: Any) -> dict[str, Any] | None:
-    """Reduce an agy usage report to the Gemini quota, or None for any defect.
-
-    The "Gemini Models" group is found by name, not position; the "Claude and
-    GPT models" group is ignored. Never raises.
-    """
-    if not isinstance(obj, Mapping) or obj.get("status") != "SUCCESS":
-        return None
-    command = obj.get("command")
-    data = command.get("data") if isinstance(command, Mapping) else None
-    groups = data.get("groups") if isinstance(data, Mapping) else None
-    if not isinstance(groups, list):
-        return None
-    gemini = next(
-        (group for group in groups
-         if isinstance(group, Mapping) and group.get("name") == "Gemini Models"),
-        None,
-    )
-    if gemini is None:
-        return None
-    buckets = gemini.get("buckets")
+def _group_usage(group: Mapping[str, Any]) -> dict[str, Any] | None:
+    """The weekly and 5h reading of one agy usage group, or None for any defect."""
+    buckets = group.get("buckets")
     if not isinstance(buckets, list):
         return None
     usage: dict[str, Any] = {"kind": "fraction"}
@@ -766,6 +752,85 @@ def parse_gemini_usage(obj: Any) -> dict[str, Any] | None:
         usage[remaining_key] = fraction
         usage[resets_key] = resets_at
     return usage
+
+
+def _usage_groups(obj: Any) -> list[Any] | None:
+    """The groups list of a successful agy usage report, or None."""
+    if not isinstance(obj, Mapping) or obj.get("status") != "SUCCESS":
+        return None
+    command = obj.get("command")
+    data = command.get("data") if isinstance(command, Mapping) else None
+    groups = data.get("groups") if isinstance(data, Mapping) else None
+    return groups if isinstance(groups, list) else None
+
+
+def parse_gemini_usage(obj: Any) -> dict[str, Any] | None:
+    """Reduce an agy usage report to the Gemini quota, or None for any defect.
+
+    The "Gemini Models" group is found by name, not position; the "Claude and
+    GPT models" group is ignored. Never raises.
+    """
+    groups = _usage_groups(obj)
+    if groups is None:
+        return None
+    gemini = next(
+        (group for group in groups
+         if isinstance(group, Mapping) and group.get("name") == GEMINI_GROUP),
+        None,
+    )
+    if gemini is None:
+        return None
+    return _group_usage(gemini)
+
+
+def _words(text: str) -> str:
+    """Lower-case alphanumeric words joined by one space: 'Claude Opus 5.5' and
+    'claude-opus-5-5' both give 'claude opus 5 5'."""
+    return " ".join(re.findall(r"[a-z0-9]+", text.lower()))
+
+
+def parse_agy_groups(obj: Any) -> list[dict[str, Any]]:
+    """Every readable group of an agy usage report: name, normalised model
+    names (from the description) and its weekly/5h reading. Never raises;
+    a defective group is left out, a defective report gives []."""
+    result: list[dict[str, Any]] = []
+    for group in _usage_groups(obj) or []:
+        if not isinstance(group, Mapping) or not isinstance(group.get("name"), str):
+            continue
+        usage = _group_usage(group)
+        if usage is None:
+            continue
+        description = group.get("description")
+        text = description if isinstance(description, str) else ""
+        listed = text.split(":", 1)[1] if ":" in text else text
+        models = [_words(part) for part in listed.split(",")]
+        result.append({
+            "name": group["name"], "models": [m for m in models if m], "usage": usage,
+        })
+    return result
+
+
+def lane_group(model: Any, groups: list[dict[str, Any]]) -> dict[str, Any] | None:
+    """The group whose model list names `model` (words, not position), else the
+    Gemini group, else None (S1)."""
+    wanted = _words(model) if isinstance(model, str) else ""
+    if wanted:
+        for group in groups:
+            if wanted in group["models"]:
+                return group
+    return next((group for group in groups if group["name"] == GEMINI_GROUP), None)
+
+
+def quota_money(group: Mapping[str, Any]) -> dict[str, Any]:
+    """The S3 money object of an antigravity lane from its group."""
+    usage = group["usage"]
+    return {
+        "kind": "quota", "group": group["name"],
+        "weekly_remaining": usage["weekly_remaining"],
+        "weekly_resets_at": usage["weekly_resets_at"],
+        "five_hour_remaining": usage["five_hour_remaining"],
+        "five_hour_resets_at": usage["five_hour_resets_at"],
+    }
 
 
 def _gemini_below(usage: Mapping[str, Any], window: str) -> bool:
@@ -849,6 +914,7 @@ def gemini_usage(
         return None
     with _gemini_usage_lock:
         _gemini_usage_cache = (tick(), usage)
+        _agy_groups_cache[:] = parse_agy_groups(payload)
     return copy.deepcopy(usage)
 
 
@@ -857,6 +923,7 @@ def reset_gemini_usage_cache() -> None:
     global _gemini_usage_cache
     with _gemini_usage_lock:
         _gemini_usage_cache = None
+        _agy_groups_cache.clear()
 
 
 def _antigravity_lanes(settings: Any) -> list[str]:

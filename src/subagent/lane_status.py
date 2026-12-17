@@ -504,6 +504,12 @@ class LaneStatusStore:
         lane_state = LaneState(settings.session_root)
         closures, verified_versions = lane_state.status_entries(now=current)
         spend = _month_spend(settings, current)
+        anchors = {}
+        for lane_name, lane_cfg in settings.providers.items():
+            anchor = _balance_anchor(lane_cfg)
+            if anchor is not None and getattr(lane_cfg, "driver", "") != "antigravity":
+                anchors[lane_name] = anchor[2].timestamp()
+        spent_since = _spend_since(settings, anchors)
         runs = _run_counts(settings, current) if count_runs else None
         result: dict[str, dict[str, Any]] = {}
         for name, cfg in settings.providers.items():
@@ -579,6 +585,7 @@ class LaneStatusStore:
                 "driver": getattr(cfg, "driver", None),
                 "harness_version": harness_version,
                 "harness_state": harness_state,
+                "money": _lane_money(cfg, entry, spent_since, name),
             }
         return result
 
@@ -1257,33 +1264,108 @@ _SPEND_CACHE_LOCK = threading.Lock()
 _SPEND_CACHE: dict[str, dict[str, Any]] = {}
 
 
-def _spend_record(line: bytes, providers: Mapping[str, Any], now: datetime,
-                  totals: dict[str, float]) -> None:
+def _spend_event(line: bytes, providers: Mapping[str, Any]) -> tuple[str, float, float] | None:
+    """(lane, epoch seconds, USD) of one trace line that carries provider spend, else None."""
     if b'"kind"' not in line or (b'"run"' not in line and b'"probe"' not in line):
-        return
+        return None
     try:
         record = json.loads(line)
     except (TypeError, ValueError):
-        return
+        return None
     if not isinstance(record, dict) or record.get("kind") not in ("run", "probe"):
-        return
+        return None
     if record.get("kind") == "probe" and record.get("mode") != "prompt":
-        return
+        return None
     lane = record.get("lane")
     if lane not in providers:
-        return
+        return None
     try:
-        event_at = datetime.fromtimestamp(float(record.get("ts")), now.tzinfo)
-    except (TypeError, ValueError, OSError, OverflowError):
-        return
-    if (event_at.year, event_at.month) != (now.year, now.month):
-        return
+        stamp = float(record.get("ts"))
+    except (TypeError, ValueError):
+        return None
     cost = record.get("cost")
     amount = cost.get("provider_usd") if isinstance(cost, dict) else None
     if amount is None and record.get("native_usage") is True:
         amount = record.get("cash_usd")
     if isinstance(amount, (int, float)) and not isinstance(amount, bool):
-        totals[lane] = totals.get(lane, 0.0) + float(amount)
+        return lane, stamp, float(amount)
+    return None
+
+
+def _spend_record(line: bytes, providers: Mapping[str, Any], now: datetime,
+                  totals: dict[str, float]) -> None:
+    event = _spend_event(line, providers)
+    if event is None:
+        return
+    lane, stamp, amount = event
+    try:
+        event_at = datetime.fromtimestamp(stamp, now.tzinfo)
+    except (ValueError, OSError, OverflowError):
+        return
+    if (event_at.year, event_at.month) != (now.year, now.month):
+        return
+    totals[lane] = totals.get(lane, 0.0) + amount
+
+
+def _trace_path(settings: Any) -> Path | None:
+    """The trace file of the settings, or None when tracing is off."""
+    raw_path = settings.trace
+    if raw_path is None:
+        return Path(settings.session_root) / "trace.jsonl"
+    if str(raw_path).strip().lower() in ("off", "0", "false", ""):
+        return None
+    return Path(raw_path).expanduser()
+
+
+def _spend_since(settings: Any, anchors: Mapping[str, float]) -> dict[str, float]:
+    """USD spent per lane since its anchor (epoch seconds); one pass over the trace."""
+    path = _trace_path(settings)
+    totals = dict.fromkeys(anchors, 0.0)
+    if path is None or not anchors:
+        return totals
+    try:
+        with path.open("rb") as handle:
+            for line in handle:
+                event = _spend_event(line, anchors)
+                if event is not None and event[1] >= anchors[event[0]]:
+                    totals[event[0]] += event[2]
+    except OSError:
+        pass
+    return totals
+
+
+def _balance_anchor(cfg: Any) -> tuple[float, str, datetime] | None:
+    """(anchor_usd, anchor_at as configured, parsed time) of a valid [balance] table, else None."""
+    table = getattr(cfg, "extra", {}).get("balance")
+    if not isinstance(table, Mapping):
+        return None
+    usd = table.get("anchor_usd")
+    at = table.get("anchor_at")
+    when = _parse_time(at)
+    if isinstance(usd, bool) or not isinstance(usd, (int, float)) or when is None:
+        return None
+    return float(usd), str(at), when
+
+
+def _lane_money(
+    cfg: Any, entry: Mapping[str, Any], spent: Mapping[str, float], name: str,
+) -> dict[str, Any]:
+    """The S3 money object of one lane; never raises, never invents a value."""
+    if getattr(cfg, "driver", "") == "antigravity":
+        stored = entry.get("money")
+        if isinstance(stored, dict) and stored.get("kind") == "quota":
+            return dict(stored)
+        return {"kind": "unknown"}
+    anchor = _balance_anchor(cfg)
+    if anchor is not None:
+        since = spent.get(name, 0.0)
+        return {
+            "kind": "balance", "anchor_usd": anchor[0], "anchor_at": anchor[1],
+            "spent_since_usd": since, "remaining_usd": anchor[0] - since,
+        }
+    if getattr(cfg, "local", False):
+        return {"kind": "local", "remaining_usd": None}
+    return {"kind": "unknown"}
 
 
 _RUN_CACHE_LOCK = threading.Lock()
@@ -1443,13 +1525,7 @@ def _month_spend(settings: Any, now: datetime) -> dict[str, float | None]:
     """Read current-month lane costs, tailing only bytes added since last snapshot."""
     providers = settings.providers
     priced: dict[str, bool] = {name: _has_price(cfg) for name, cfg in providers.items()}
-    raw_path = settings.trace
-    if raw_path is None:
-        path = Path(settings.session_root) / "trace.jsonl"
-    elif str(raw_path).strip().lower() in ("off", "0", "false", ""):
-        path = None
-    else:
-        path = Path(raw_path).expanduser()
+    path = _trace_path(settings)
     totals: dict[str, float] = {}
     if path is not None:
         key = str(path.resolve())

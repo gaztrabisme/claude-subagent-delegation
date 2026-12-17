@@ -460,6 +460,10 @@ class LaneStatusStore:
             "lane": lane, "kind": "probe", "ok": ok, "detail": detail, "at": observed,
         }])
 
+    def record_money(self, lane: str, money: Mapping[str, Any]) -> None:
+        """Keep the lane's quota money object from the last good agy reading."""
+        self._update(lane, lambda entry: entry.__setitem__("money", dict(money)))
+
     def record_usage(
         self,
         lane: str,
@@ -941,16 +945,25 @@ def _antigravity_lanes(settings: Any) -> list[str]:
     ]
 
 
-def _close_gemini_quota_lanes(settings: Any) -> None:
-    """Close the antigravity lanes while the Gemini quota is under a stop limit.
+def agy_groups() -> list[dict[str, Any]]:
+    """A copy of the groups of the last good agy reading ([] when none)."""
+    with _gemini_usage_lock:
+        return copy.deepcopy(_agy_groups_cache)
 
-    The reader carries its own 300 s cache, so two antigravity lanes in one
-    pass, or two passes inside the window, run agy once. A missing reading (agy
-    absent, timeout, unparsable output) or no stop changes nothing: no closure
-    is written and a healthy reading never reopens a lane. The closure is
-    written with close_if_later, so a stop reading only extends: a stale or
-    shorter reading cannot reopen a live closure, shorten a longer one, or
-    erase a harness_unverified hold. Called from the lane refresh only.
+
+def _close_gemini_quota_lanes(settings: Any, store: LaneStatusStore) -> None:
+    """Close each antigravity lane whose own quota group is under a stop limit.
+
+    A lane's group is found from its configured model (lane_group); a lane
+    whose group cannot be found is judged by the Gemini group. The reader
+    carries its own 300 s cache, so two antigravity lanes in one pass, or two
+    passes inside the window, run agy once. A missing reading (agy absent,
+    timeout, unparsable output) or no stop changes nothing: no closure is
+    written and a healthy reading never reopens a lane. The closure is written
+    with close_if_later, so a stop reading only extends: a stale or shorter
+    reading cannot reopen a live closure, shorten a longer one, or erase a
+    harness_unverified hold. Each lane's quota money object is stored on the
+    reading. Called from the lane refresh only.
     """
     lanes = _antigravity_lanes(settings)
     if not lanes:
@@ -958,16 +971,22 @@ def _close_gemini_quota_lanes(settings: Any) -> None:
     usage = gemini_usage()
     if usage is None:
         return
-    stop = gemini_stop(usage)
-    if not isinstance(stop, Mapping):
-        return
-    until = _parse_time(stop.get("closed_until"))
-    if until is None:
-        return
-    reason = stop.get("reason")
-    message = reason if isinstance(reason, str) and reason.strip() else "gemini quota is spent"
+    groups = agy_groups()
     state = LaneState(settings.session_root)
     for name in lanes:
+        group = lane_group(getattr(settings.providers[name], "model", None), groups)
+        lane_usage = usage
+        if group is not None:
+            lane_usage = group["usage"]
+            store.record_money(name, quota_money(group))
+        stop = gemini_stop(lane_usage)
+        if not isinstance(stop, Mapping):
+            continue
+        until = _parse_time(stop.get("closed_until"))
+        if until is None:
+            continue
+        reason = stop.get("reason")
+        message = reason if isinstance(reason, str) and reason.strip() else "gemini quota is spent"
         state.close_if_later(name, until, GEMINI_STOP_CODE, message)
 
 
@@ -1026,7 +1045,7 @@ def probe_stale_lanes(
     # not, so an antigravity lane is already a closure by the time
     # lanes_to_probe decides what to prompt. It must never stop the refresh.
     try:
-        _close_gemini_quota_lanes(settings)
+        _close_gemini_quota_lanes(settings, store)
     except Exception:  # noqa: BLE001 - an unreadable quota is not a failed refresh
         log.warning("gemini quota closure step skipped", exc_info=True)
     # The probe's own child runs with trace off; its record belongs to the

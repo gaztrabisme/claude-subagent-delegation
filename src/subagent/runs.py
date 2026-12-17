@@ -154,6 +154,7 @@ class RegistryError(RuntimeError):
     """A caller-visible problem: unknown id, capacity, or a closed agent."""
 
 
+# Contract: ADLC-Kit reads this path; change subagent_handoff.py too (tests/test_adlc_contract.py).
 def _approval_key_file(settings: Settings, agent_id: str) -> Path:
     """The private file carrying one agent's approval socket key."""
     return settings.session_root / "agents" / agent_id / "approval.key"

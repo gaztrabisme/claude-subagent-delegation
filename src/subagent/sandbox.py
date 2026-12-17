@@ -276,6 +276,11 @@ def build_profile(
         rules.append(f"(deny mach-lookup {services})")
         programs = " ".join(_filter(path, "literal") for path in IPC_ESCAPE_EXECUTABLES)
         rules.append(f"(deny process-exec {programs})")
+    # SV-96: mounting over a user-owned folder must never be possible, so the
+    # deny is unconditional (no path filter) and sits last, where no later
+    # allow rule can override it.
+    rules.append("(deny file-mount)")
+    rules.append("(deny file-unmount)")
     return "\n".join(rules)
 
 

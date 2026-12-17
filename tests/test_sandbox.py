@@ -28,6 +28,7 @@ def test_profile_denies_reads_and_writes_for_each_realpath(tmp_path: Path, monke
             f'(deny file-write* (literal "{parent}"))'
             for parent in target.resolve().parents if parent != Path("/")
         )
+        + "\n(deny file-mount)\n(deny file-unmount)"
     )
 
 
@@ -58,6 +59,8 @@ def test_profile_write_allow_precedes_deny_read_and_resolves_paths(tmp_path: Pat
         f'(deny file-write* (subpath "{denied.resolve()}"))',
         *(f'(deny file-write* (literal "{parent}"))'
           for parent in denied.resolve().parents if parent != Path("/")),
+        '(deny file-mount)',
+        '(deny file-unmount)',
     ]
 
 
@@ -111,6 +114,7 @@ def test_profile_write_denies_lock_ancestors_without_blocking_runtime_files(tmp_
 def test_profile_empty_write_allow_denies_all_writes():
     assert sandbox.build_profile([], write_allow=[]) == (
         '(version 1)\n(allow default)\n(deny file-write* (subpath "/"))'
+        '\n(deny file-mount)\n(deny file-unmount)'
     )
 
 

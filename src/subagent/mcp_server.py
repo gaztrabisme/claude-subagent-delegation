@@ -404,6 +404,17 @@ async def delegate(
             'or "true" if there is genuinely nothing to check.'
         )
 
+    from .guard.classify import ALLOW, classify_verification, provider_guard_context
+
+    verdict = classify_verification(
+        verification, resolved, context=provider_guard_context(settings)
+    )
+    if verdict.action != ALLOW:
+        raise RegistryError(
+            f"verification refused ({verdict.action}): {verdict.reason}. "
+            "No run was started. Use a command inside the workspace, e.g. `test -s FILE`."
+        )
+
     goal_review = None
     if parsed_goal is not None and any(row.kind == "prose" for row in parsed_goal.rows):
         from .loop.loop import goal_reviewer

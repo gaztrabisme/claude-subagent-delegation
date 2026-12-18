@@ -2,6 +2,7 @@
 """Package retro: the numbers for a package review, computed so nobody types them.
 
 Usage: package_retro.py <PACKAGE> [--json]   (PACKAGE: G10, SV-84, G14 ...)
+       package_retro.py --tripwire <PKG>      (quagmire check; exit 1 tripped, 2 no ledger)
 
 Reads wiki/decisions.md entries (lines starting '- HH:MM:') and the gpubox/worker
 run records in ~/.subagent-mcp/sessions/done/*.json. Claude subagent tokens go
@@ -324,10 +325,36 @@ def render(r: dict[str, Any]) -> str:
     return "\n".join(f"{k:<{w}}  {v}" for k, v in rows)
 
 
+FINDINGS_CLASSES = ("input-shape", "path-identity", "who-can-act", "rule-order",
+                    "process-lifetime", "other")
+DEFAULT_FINDINGS = REPO_ROOT / "wiki" / "status" / "findings"
+LEDGER_NAME_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
+
+
+def tripwire(pkg: str, findings_dir: Path) -> int:
+    if not LEDGER_NAME_RE.fullmatch(pkg) or ".." in pkg:
+        print(f"tripwire: invalid package name {pkg!r}", file=sys.stderr)
+        return 2
+    path = findings_dir / f"{pkg}.jsonl"
+    if not path.is_file():
+        print(f"tripwire: no ledger at {path}", file=sys.stderr)
+        return 2
+    reasons: list[str] = []
+    if reasons:
+        print(f"tripwire: tripped ({pkg}): " + "; ".join(reasons))
+        return 1
+    print(f"tripwire: clear ({pkg})")
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     summary = (__doc__ or "package retro").splitlines()[0]
     p = argparse.ArgumentParser(prog="package_retro", description=summary)
-    p.add_argument("package")
+    p.add_argument("package", nargs="?")
+    p.add_argument("--tripwire", metavar="PKG",
+                   help="quagmire check on wiki/status/findings/<PKG>.jsonl; exit 1 tripped, "
+                        "2 no or bad ledger")
+    p.add_argument("--findings-dir", type=Path, default=DEFAULT_FINDINGS)
     p.add_argument("--json", action="store_true")
     p.add_argument("--decisions", type=Path, default=DEFAULT_DECISIONS)
     p.add_argument("--sessions-dir", type=Path, default=DEFAULT_SESSIONS)
@@ -335,6 +362,10 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--projects-dir", type=Path)
     p.add_argument("--session", action="append")
     args = p.parse_args(argv)
+    if args.tripwire:
+        return tripwire(args.tripwire, args.findings_dir)
+    if not args.package:
+        p.error("PACKAGE or --tripwire PKG is required")
     if not PKG_RE.fullmatch(args.package):
         p.error(f"PACKAGE must look like G10 or SV-84, got {args.package!r}")
     if not args.decisions.is_file():

@@ -50,6 +50,8 @@ class VerificationResult:
     duration_seconds: float = 0.0
     # True only when the macOS Seatbelt profile was actually applied.
     sandboxed: bool = False
+    # True when the command was refused before it ran (not a failed check).
+    blocked: bool = False
 
     @property
     def output_tail(self) -> str:
@@ -101,12 +103,13 @@ def run_verification(
             command,
             False,
             f"blocked before execution: guard context unavailable ({type(exc).__name__})",
+            blocked=True,
         )
     verdict = classify_verification(command, workspace, context=guard_context)
     if verdict.action != ALLOW:
         log.warning("verification blocked (%s): %s", verdict.action, verdict.reason)
         return VerificationResult(
-            command, False, f"blocked before execution: {verdict.reason}"
+            command, False, f"blocked before execution: {verdict.reason}", blocked=True
         )
 
     started = time.time()

@@ -1007,6 +1007,9 @@ class Run:
             out["truncated"] = True
         if self.verification_result is not None:
             out["verification"] = self.verification_result.as_dict()
+            if self.verification_result.blocked:
+                out["verification_blocked"] = True
+                out["verification_blocked_reason"] = self.verification_result.reason
         if self.verification_note:
             out["verification_note"] = self.verification_note
         if self.goal is not None:

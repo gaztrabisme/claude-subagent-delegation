@@ -44,7 +44,6 @@ PENDING_EXCEPTIONS: dict[str, str] = {
     "runs.py": "M-R's open security branches change it",
     "providers/": "M-R's open security branches change it",
     "lane_status.py": "M-R's open security branches change it",
-    "graph/": "M-D's track",
 }
 
 AMOUNT_WORDS = re.compile(
@@ -212,8 +211,8 @@ def test_allowlist_never_names_an_amount_read():
         assert not re.search(r"cost|credit|price|pricing|usd|token|amount|cash", leaf), qual
 
 
-def test_pending_exceptions_are_exactly_the_four():
-    assert set(PENDING_EXCEPTIONS) == {"runs.py", "providers/", "lane_status.py", "graph/"}
+def test_pending_exceptions_are_exactly_the_three():
+    assert set(PENDING_EXCEPTIONS) == {"runs.py", "providers/", "lane_status.py"}
     for name in PENDING_EXCEPTIONS:
         assert (ROOT / "src/subagent" / name.rstrip("/")).exists(), name
     scanned = {Path(rel).name for rel in SCOPE}

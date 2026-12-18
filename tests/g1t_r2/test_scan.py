@@ -34,8 +34,6 @@ PENDING_EXCEPTIONS: dict[str, str] = {
     "runs.py": "M-R's open security branches change it",
     "providers/": "M-R's open security branches change it",
     "lane_status.py": "M-R's open security branches change it",
-    "graph/": "M-D's track",
-    "scripts/graph_scale_gate/": "M-D's track, with graph/",
 }
 
 
@@ -121,9 +119,9 @@ def test_a_waiver_covers_one_line_not_the_function():
 # ---- pending list -----------------------------------------------------------------
 
 
-def test_pending_exceptions_are_exactly_the_four_plus_the_graph_scale_gate():
+def test_pending_exceptions_are_exactly_the_three():
     assert set(PENDING_EXCEPTIONS) == {
-        "runs.py", "providers/", "lane_status.py", "graph/", "scripts/graph_scale_gate/",
+        "runs.py", "providers/", "lane_status.py",
     }
     for name, reason in PENDING_EXCEPTIONS.items():
         assert reason.strip()

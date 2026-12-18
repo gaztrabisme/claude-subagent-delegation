@@ -102,6 +102,7 @@ def run_smoke(tmp_path: Path, monkeypatch, provider: str, base_url: str, binary:
     config.write_text(
         f"[providers.{provider}]\n"
         'driver = "claude"\n'
+        'isolation = "host"\n'
         f'base_url = "{base_url}"\n'
         f'model = "{MODEL}"\n'
         f'vendor = "{vendor}"\n'

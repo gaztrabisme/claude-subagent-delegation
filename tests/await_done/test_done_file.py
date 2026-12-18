@@ -40,7 +40,7 @@ def _failed_run(h, tmp_path):
 
 SCENARIOS = {
     "completed": (lambda h, p: h.delegate(p), lambda out: out["state"] == "completed"),
-    "completed_unverified": (lambda h, p: h.delegate(p, verification="false"),
+    "completed_unverified": (lambda h, p: h.delegate(p, verification="test -s no-such-file"),
                              lambda out: out["state"] == "completed_unverified"),
     "failed": (_failed_run, lambda out: out["state"] == "failed"),
     "timeout": (_timeout_run,

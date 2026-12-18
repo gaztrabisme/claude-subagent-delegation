@@ -32,6 +32,8 @@ ALLOWED_LITERALS = {
     ("providers/antigravity.py", "gemini"),
     ("guard/classify.py", "gemini"),          # antigravity vendor home
     ("sandbox.py", "gemini"),                 # ~/.gemini/antigravity-cli
+    ("container_driver.py", "gemini"),        # antigravity vendor label (P4c)
+    ("vm.py", "gemini"),                      # antigravity vendor env names (P4b)
 }
 
 

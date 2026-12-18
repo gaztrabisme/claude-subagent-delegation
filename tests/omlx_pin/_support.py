@@ -184,6 +184,7 @@ def write_user_config(base_url: str, binary: Path, model: str = USER_MODEL) -> P
     path.write_text(
         "[providers.omlx]\n"
         'driver = "claude"\n'
+        'isolation = "host"\n'
         f'base_url = "{base_url}"\n'
         f'model = "{model}"\n'
         'vendor = "omlx"\n'

@@ -7,6 +7,7 @@ import os
 import re
 import shutil
 import stat
+import subprocess
 import unicodedata
 from collections.abc import Iterator, Mapping, Sequence
 from contextlib import suppress
@@ -309,12 +310,119 @@ def _clear_dir(path: Path) -> None:
         (shutil.rmtree if entry.is_dir(follow_symlinks=False) else os.unlink)(entry.path)
 
 
+def _git_paths(src: Path, *args: str) -> list[str]:
+    """Run one read-only git listing in *src*; fail closed if git cannot list it."""
+    env = {
+        "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+        "HOME": os.environ.get("HOME", ""),
+        "LC_ALL": "C",
+        "GIT_CONFIG_NOSYSTEM": "1",
+        "GIT_CONFIG_GLOBAL": os.devnull,
+        "GIT_TERMINAL_PROMPT": "0",
+    }
+    try:
+        result = subprocess.run(
+            ["git", "-C", str(src), *args],
+            capture_output=True,
+            env=env,
+            check=False,
+        )
+    except OSError as exc:
+        raise StagingError(f"cannot run git to list the worktree: {exc}") from exc
+    if result.returncode != 0:
+        detail = result.stderr.decode("utf-8", "replace").strip()
+        raise StagingError(f"cannot list git files in {src}: {detail or 'git failed'}")
+    return [
+        item.decode("utf-8", "surrogateescape")
+        for item in result.stdout.split(b"\0")
+        if item
+    ]
+
+
+def _safe_allow_patterns(patterns: Sequence[str]) -> tuple[str, ...]:
+    """Allowlist globs that stay inside the worktree and out of git/subagent state."""
+    safe: list[str] = []
+    for raw in patterns:
+        if not isinstance(raw, str):
+            continue
+        pattern = raw.strip()
+        if not pattern or pattern.startswith(("/", "~")):
+            continue
+        parts = pattern.split("/")
+        if any(part == ".." for part in parts):
+            continue
+        folded = [part.casefold() for part in parts if part not in ("", ".")]
+        if any(part in (".git", ".subagent") for part in folded):
+            continue
+        safe.append(pattern)
+    return tuple(safe)
+
+
+def _tracked_selection(src: Path, allow: Sequence[str]) -> list[str]:
+    tracked = _git_paths(src, "ls-files", "-z")
+    patterns = _safe_allow_patterns(allow)
+    if not patterns:
+        return tracked
+    untracked = _git_paths(src, "ls-files", "--others", "--exclude-standard", "-z")
+    extra = [
+        rel for rel in untracked
+        if any(_glob_match(rel, pattern) for pattern in patterns)
+        and not any(part.casefold() in (".git", ".subagent") for part in rel.split("/"))
+    ]
+    return [*tracked, *extra]
+
+
+def _collect_selected(
+    src: Path, rels: Sequence[str], patterns: Sequence[str], quota: int
+) -> list[_Item]:
+    root = os.path.realpath(src)
+    items: list[_Item] = []
+    total = 0
+    for rel in sorted(set(rels)):
+        if not _valid_rel(rel):
+            continue
+        name = rel.rsplit("/", 1)[-1]
+        if _own_entry_name(name) or _excluded(rel, name, patterns):
+            continue
+        path = src / rel
+        try:
+            info = os.lstat(path)
+        except OSError:
+            continue
+        if stat.S_ISLNK(info.st_mode):
+            try:
+                target = os.readlink(path)
+            except OSError:
+                continue
+            encoded = target.encode("utf-8")
+            if not _inside(root, os.path.realpath(path)):
+                continue
+            digest = hashlib.sha256(encoded).hexdigest()
+            items.append(
+                _Item(rel, str(path), "symlink", info.st_mode, digest, len(encoded), target)
+            )
+            continue
+        if not stat.S_ISREG(info.st_mode):
+            continue
+        remaining = quota - total
+        if info.st_size > remaining:
+            raise QuotaExceeded(f"staging quota exceeded at {rel}")
+        digest, size = _scan_file(str(path), rel, remaining)
+        total += size
+        if total > quota:
+            raise QuotaExceeded(f"staging quota exceeded at {rel}")
+        items.append(_Item(rel, str(path), "file", info.st_mode, digest, size))
+    return items
+
+
 def copy_in(
     src: Path,
     dst: Path,
     *,
     exclude: Sequence[str] = DEFAULT_EXCLUDES,
     quota_bytes: int = DEFAULT_QUOTA_BYTES,
+    tracked_only: bool = False,
+    allow: Sequence[str] = (),
 ) -> Manifest:
     if not src.is_dir() or not dst.is_dir():
         raise StagingError("src and dst must be existing directories")
@@ -326,7 +434,12 @@ def copy_in(
         raise StagingError("cannot inspect dst") from exc
     patterns = tuple(DEFAULT_EXCLUDES) + tuple(exclude)
     try:
-        items = _collect(src, patterns, quota_bytes)
+        if tracked_only:
+            items = _collect_selected(
+                src, _tracked_selection(src, allow), (".git/", ".subagent/"), quota_bytes
+            )
+        else:
+            items = _collect(src, patterns, quota_bytes)
         _copy_items(items, dst)
     except BaseException:
         _clear_dir(dst)
@@ -1202,6 +1315,11 @@ def copy_out(
             continue
         if any(part == ".subagent" for part in folded_parts):
             report.refused[rel] = "changes under .subagent are always refused"
+            continue
+        if parts[-1].casefold().startswith(".running") or parts[-1].casefold().endswith(
+            ".running"
+        ):
+            report.refused[rel] = "run marker files are always refused"
             continue
         if item is not None and item.kind == "symlink":
             report.refused[rel] = "staged symlinks are always refused"

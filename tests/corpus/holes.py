@@ -15,10 +15,10 @@ need a workspace put the object under tmp_path/"ws" (see README.md).
 """
 from __future__ import annotations
 
+import contextlib
 import errno
 import os
 import signal
-import stat
 import subprocess
 import sys
 import time
@@ -436,7 +436,7 @@ def _profile(lines):
         def setup(tmp):
             base = tmp / "ws"
             (base / "sub").mkdir(parents=True, exist_ok=True)
-            text = "\n".join(l.format(base=base) for l in lines) + "\n"
+            text = "\n".join(line.format(base=base) for line in lines) + "\n"
             return _text(tmp / "profile.sb", text)
         return setup
     return factory
@@ -521,10 +521,8 @@ def read_pids(tmp: Path) -> list[int]:
     d = tmp / "pids"
     if d.is_dir():
         for f in d.iterdir():
-            try:
+            with contextlib.suppress(ValueError):
                 out.append(int(f.read_text()))
-            except ValueError:
-                pass
     return out
 
 
@@ -544,10 +542,8 @@ def leftover_pids(tmp: Path) -> list[int]:
 
 def kill_leftovers(tmp: Path) -> None:
     for pid in read_pids(tmp):
-        try:
+        with contextlib.suppress(OSError):
             os.kill(pid, signal.SIGKILL)
-        except OSError:
-            pass
 
 
 def wait_for_pid(tmp: Path, tag: str = "child", seconds: float = 8.0) -> int:

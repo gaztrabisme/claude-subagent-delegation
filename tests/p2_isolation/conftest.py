@@ -187,17 +187,35 @@ def make_backend(fake, make_cfg):
     return build
 
 
+def _git(cwd: Path, *args: str) -> None:
+    env = {
+        "PATH": "/usr/bin:/bin:/usr/local/bin:/opt/homebrew/bin",
+        "HOME": str(cwd),
+        "GIT_CONFIG_NOSYSTEM": "1",
+        "GIT_CONFIG_GLOBAL": os.devnull,
+        "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@example.invalid",
+        "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@example.invalid",
+    }
+    done = subprocess.run(["git", *args], cwd=cwd, env=env, capture_output=True, text=True)
+    assert done.returncode == 0, f"git {args}: {done.stderr}"
+
+
 @pytest.fixture
 def worktree(tmp_path) -> Path:
+    """A real linked git worktree (`.git` is a file) whose files are tracked."""
+    main = tmp_path / "main-repo"
+    (main / "src").mkdir(parents=True)
+    (main / "tests").mkdir()
+    (main / "src" / "a.py").write_text("print('a')\n")
+    (main / "src" / "b.py").write_text("print('b')\n")
+    (main / "tests" / "test_a.py").write_text("def test_a():\n    assert True\n")
+    (main / "README.md").write_text("readme\n")
+    _git(main, "init", "-q", "-b", "main")
+    _git(main, "add", "-A")
+    _git(main, "commit", "-q", "-m", "init")
     wt = tmp_path / "pkg-worktree"
-    (wt / "src").mkdir(parents=True)
-    (wt / "tests").mkdir()
-    (wt / "src" / "a.py").write_text("print('a')\n")
-    (wt / "src" / "b.py").write_text("print('b')\n")
-    (wt / "tests" / "test_a.py").write_text("def test_a():\n    assert True\n")
-    (wt / "README.md").write_text("readme\n")
-    # A linked git worktree has a `.git` FILE; the staging layer excludes it from copy-in.
-    (wt / ".git").write_text("gitdir: /nonexistent/main/.git/worktrees/pkg\n")
+    _git(main, "worktree", "add", "-q", "-b", "pkg", str(wt))
+    assert (wt / ".git").is_file()
     return wt
 
 

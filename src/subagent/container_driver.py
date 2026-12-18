@@ -53,8 +53,8 @@ WORKER_ENV = {
 
 
 def is_container_lane(cfg: ProviderConfig) -> bool:
-    """Whether this provider opts into the P2 container."""
-    return cfg.extra.get("isolation") == "container"
+    """Whether this provider runs in the P2 container: the default unless it opts out."""
+    return cfg.extra.get("isolation") != "host"
 
 
 def verify_image_tag(cfg: ProviderConfig, vm_config: VmConfig) -> str:

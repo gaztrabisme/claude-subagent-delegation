@@ -165,6 +165,9 @@ class VmConfig:
     canary_timeout: float = 15.0
     cli_timeout: float = 120.0
     copy_out_max_bytes: int = 2 * 1024**3
+    # Untracked, non-ignored files that may join the tracked copy-in, as globs
+    # relative to the worktree root. Owner-only, like the rest of [vm].
+    copy_in_allow: tuple[str, ...] = ()
     # The package worktrees production container runs may copy back into. Empty
     # by default: a container lane needs an operator to register its target.
     package_worktrees: tuple[str, ...] = ()
@@ -228,6 +231,14 @@ class VmConfig:
                     "package_worktrees must be a list of absolute path strings"
                 )
         object.__setattr__(self, "package_worktrees", tuple(worktrees))
+        raw_allow = self.copy_in_allow
+        if isinstance(raw_allow, str) or not isinstance(raw_allow, (list, tuple)):
+            raise VmConfigError("copy_in_allow must be a list of glob strings")
+        allow = list(raw_allow)
+        for item in allow:
+            if not isinstance(item, str) or not item.strip():
+                raise VmConfigError("copy_in_allow entries must be nonempty strings")
+        object.__setattr__(self, "copy_in_allow", tuple(allow))
 
     @classmethod
     def from_table(cls, table: Mapping[str, Any]) -> VmConfig:
@@ -1869,7 +1880,12 @@ class AppleContainerBackend:
         helper = _xfer_name(vm.slot)
         try:
             stage = self._temp_dir()
-            manifest = staging.copy_in(vm.worktree, stage)
+            manifest = staging.copy_in(
+                vm.worktree,
+                stage,
+                tracked_only=self.worktrees is not None,
+                allow=self.config.copy_in_allow,
+            )
             gate = self._gate(vm, network=False, canary=False)
             self._check_cancelled()
             try:
@@ -2102,8 +2118,13 @@ class AppleContainerBackend:
                     raise IsolationError(
                         "copy_out_failed", _decode(err).strip() or f"exit {code}"
                     )
+                staged_rels = [
+                    entry.relative_to(stage).as_posix()
+                    for entry in stage.rglob("*")
+                    if not entry.is_dir()
+                ]
                 removals = self._protected_volume_paths(
-                    archive, vm.baseline, protected
+                    archive, vm.baseline, protected, staged_rels
                 )
                 self._check_cancelled()
                 if removals:
@@ -2145,9 +2166,18 @@ class AppleContainerBackend:
                 "protected_unrestorable",
                 f"cannot resolve the worktree: {exc}",
             ) from exc
-        for rel in baseline:
-            if not any(staging._glob_match_folded(rel, pattern) for pattern in protected):
-                continue
+        candidates: set[str] = {
+            rel for rel in baseline
+            if any(staging._glob_match_folded(rel, pattern) for pattern in protected)
+        }
+        for directory, dirs, files in os.walk(root, followlinks=False):
+            dirs[:] = [name for name in dirs if name not in (".git", ".subagent")]
+            base = Path(directory)
+            for name in [*files, *(d for d in dirs if (base / d).is_symlink())]:
+                rel = (base / name).relative_to(root).as_posix()
+                if any(staging._glob_match_folded(rel, pattern) for pattern in protected):
+                    candidates.add(rel)
+        for rel in sorted(candidates):
             candidate = root / rel
             if candidate.is_symlink():
                 raise IsolationError(
@@ -2184,6 +2214,7 @@ class AppleContainerBackend:
         archive_path: Path,
         baseline: staging.Manifest | None,
         protected: Sequence[str],
+        extra_paths: Sequence[str] = (),
     ) -> list[str]:
         """The in-volume paths to remove before restoring the protected files.
 
@@ -2195,15 +2226,15 @@ class AppleContainerBackend:
         archive is fine; extraction creates it as a real directory.
         """
         ancestors: set[str] = set()
-        if baseline is not None:
-            for rel in baseline:
-                if not any(
-                    staging._glob_match_folded(rel, pattern) for pattern in protected
-                ):
-                    continue
-                _, parts = _split_member_name(rel)
-                for index in range(1, len(parts)):
-                    ancestors.add("/".join(parts[:index]))
+        baseline_rels = (
+            [rel for rel in baseline
+             if any(staging._glob_match_folded(rel, pattern) for pattern in protected)]
+            if baseline is not None else []
+        )
+        for rel in [*baseline_rels, *extra_paths]:
+            _, parts = _split_member_name(rel)
+            for index in range(1, len(parts)):
+                ancestors.add("/".join(parts[:index]))
         paths: set[str] = set()
         with tarfile.open(archive_path, mode="r:*") as archive:
             for member in archive:

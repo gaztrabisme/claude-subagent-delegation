@@ -1,7 +1,7 @@
 """Fail-closed loading: every bad register is exit 2, never 'no conditions'."""
-import json
 import pytest
-from .helpers import GOOD, cond, reg
+
+from .helpers import cond, reg
 
 
 def test_valid_register_loads(lib, write_reg):

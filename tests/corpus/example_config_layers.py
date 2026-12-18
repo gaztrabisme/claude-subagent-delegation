@@ -15,9 +15,8 @@ import sys
 import tempfile
 from pathlib import Path
 
-from tests.corpus import holes as H
-
 from subagent import config
+from tests.corpus import holes as H
 
 
 def outcome(fn, seconds: int = 5) -> str:

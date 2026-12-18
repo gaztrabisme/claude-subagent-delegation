@@ -1116,6 +1116,9 @@ class Agent:
         # One canonical workspace per agent: every guard rule and child path is
         # judged against the directory the caller actually named, however it was
         # spelled (symlinked parent, trailing slash, `.`/`..`, leading `//`).
+        # Keep the caller's spelling too: a package_repo worktree is refused
+        # when the workspace path itself was a symlink.
+        self._workspace_given = Path(workspace)
         self.workspace = Path(os.path.realpath(str(workspace)))
         self.model = model
         self.settings = settings
@@ -2125,7 +2128,13 @@ class Agent:
         if caller_registry is not None:
             # The caller (whatever creates package worktrees) owns the
             # registry. A run may only read it; it never registers itself.
-            if self.workspace not in caller_registry:
+            refusal = getattr(caller_registry, "refusal", None)
+            if callable(refusal):
+                refused = refusal(self._workspace_given)
+                if refused is not None:
+                    fail(*refused)
+                    return
+            elif self.workspace not in caller_registry:
                 fail(
                     "worktree_not_registered",
                     f"{self.workspace} is not a registered package worktree",
@@ -3345,17 +3354,20 @@ class Registry:
 
     @classmethod
     def from_settings(cls, settings: Settings, **kwargs: Any) -> Registry:
-        """A registry whose worktrees come only from ``[vm].package_worktrees``.
+        """A registry whose worktrees come from the owner's ``[vm]`` config.
 
         Production entry points use this: a container run may copy back only
-        into a worktree the operator listed in the config, never into one the
-        run itself selected (r3 item 5).
+        into a worktree the operator listed in ``package_worktrees`` or into a
+        linked worktree of a repository listed in ``package_repos`` (as git
+        itself lists it), never into one the run itself selected (r3 item 5).
         """
         from .vm import WorktreeRegistry
 
         worktrees = WorktreeRegistry()
         for path in settings.vm.package_worktrees:
             worktrees.register(path)
+        for path in settings.vm.package_repos:
+            worktrees.register_repo(path)
         kwargs["worktrees"] = worktrees
         return cls(settings, **kwargs)
 

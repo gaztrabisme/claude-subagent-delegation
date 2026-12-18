@@ -145,6 +145,118 @@ def _subnet_base_ok(value: object) -> bool:
     return match is not None and int(match.group(1)) <= 255
 
 
+def _git_env() -> dict[str, str]:
+    """A minimal environment for read-only git listings, as staging._git_paths."""
+    return {
+        "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+        "HOME": os.environ.get("HOME", ""),
+        "LC_ALL": "C",
+        "GIT_CONFIG_NOSYSTEM": "1",
+        "GIT_CONFIG_GLOBAL": os.devnull,
+        "GIT_TERMINAL_PROMPT": "0",
+    }
+
+
+def _run_git(cwd: str | Path, *args: str) -> subprocess.CompletedProcess[bytes]:
+    """Run one read-only git listing with fsmonitor and hooks disabled."""
+    return subprocess.run(
+        [
+            "git",
+            "-c", "core.fsmonitor=false",
+            "-c", "core.hooksPath=/dev/null",
+            "-C", str(cwd),
+            *args,
+        ],
+        capture_output=True,
+        env=_git_env(),
+        check=False,
+    )
+
+
+def _git_worktree_paths(repo: Path) -> set[Path]:
+    """The worktree paths git itself lists for *repo*; empty on any failure."""
+    try:
+        result = _run_git(repo, "worktree", "list", "--porcelain")
+    except OSError:
+        return set()
+    if result.returncode != 0:
+        return set()
+    paths: set[Path] = set()
+    for line in result.stdout.decode("utf-8", "surrogateescape").splitlines():
+        if not line.startswith("worktree "):
+            continue
+        raw = line[len("worktree "):]
+        if not raw:
+            continue
+        try:
+            paths.add(Path(raw).resolve())
+        except (OSError, RuntimeError):
+            continue
+    return paths
+
+
+def _git_common_dir(workspace: Path) -> Path | None:
+    """The common git dir git reports for *workspace*, resolved; None on failure."""
+    try:
+        result = _run_git(workspace, "rev-parse", "--git-common-dir")
+    except OSError:
+        return None
+    if result.returncode != 0:
+        return None
+    lines = result.stdout.decode("utf-8", "surrogateescape").splitlines()
+    if not lines:
+        return None
+    raw = lines[0].strip()
+    if not raw:
+        return None
+    path = Path(raw)
+    if not path.is_absolute():
+        path = workspace / path
+    try:
+        return path.resolve()
+    except (OSError, RuntimeError):
+        return None
+
+
+def _valid_package_repo(entry: str) -> str:
+    """Resolve one owner-listed repository and refuse anything but its top level."""
+    if not isinstance(entry, str) or not entry or not Path(entry).is_absolute():
+        raise VmConfigError("package_repos must be a list of absolute path strings")
+    try:
+        resolved = Path(entry).resolve(strict=True)
+    except (OSError, RuntimeError) as exc:
+        raise VmConfigError(
+            f"package_repos entry {entry!r} must be an existing git repository top level"
+        ) from exc
+    if not resolved.is_dir():
+        raise VmConfigError(
+            f"package_repos entry {entry!r} must be the top level of a git repository"
+        )
+    if not (resolved / ".git").is_dir():
+        raise VmConfigError(
+            f"package_repos entry {entry!r} must be the top level of a git repository "
+            "(not a linked worktree or a subdirectory)"
+        )
+    try:
+        result = _run_git(resolved, "rev-parse", "--show-toplevel")
+    except OSError as exc:
+        raise VmConfigError(
+            f"package_repos entry {entry!r} could not be checked as a git repository: {exc}"
+        ) from exc
+    if result.returncode != 0:
+        raise VmConfigError(
+            f"package_repos entry {entry!r} is not a git repository top level"
+        )
+    lines = result.stdout.decode("utf-8", "surrogateescape").splitlines()
+    toplevel = Path(lines[0]).resolve() if lines and lines[0].strip() else None
+    if toplevel != resolved:
+        raise VmConfigError(
+            f"package_repos entry {entry!r} must be the top level of a git repository, "
+            "not a subdirectory"
+        )
+    return str(resolved)
+
+
 @dataclass(frozen=True)
 class VmConfig:
     """The `[vm]` table, with safe defaults."""
@@ -171,6 +283,10 @@ class VmConfig:
     # The package worktrees production container runs may copy back into. Empty
     # by default: a container lane needs an operator to register its target.
     package_worktrees: tuple[str, ...] = ()
+    # Git repositories whose linked worktrees a container run may use. Entries
+    # are resolved, existing repository top levels (never linked worktrees or
+    # subdirectories); owner-only, like the rest of [vm].
+    package_repos: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
         if type(self.slots) is not int or not 1 <= self.slots <= 32:
@@ -231,6 +347,13 @@ class VmConfig:
                     "package_worktrees must be a list of absolute path strings"
                 )
         object.__setattr__(self, "package_worktrees", tuple(worktrees))
+        raw_repos = self.package_repos
+        if isinstance(raw_repos, str) or not isinstance(raw_repos, (list, tuple)):
+            raise VmConfigError(
+                "package_repos must be a list of absolute path strings"
+            )
+        repos = [_valid_package_repo(item) for item in raw_repos]
+        object.__setattr__(self, "package_repos", tuple(repos))
         raw_allow = self.copy_in_allow
         if isinstance(raw_allow, str) or not isinstance(raw_allow, (list, tuple)):
             raise VmConfigError("copy_in_allow must be a list of glob strings")
@@ -309,11 +432,14 @@ class WorktreeRegistry:
     """The package worktrees a container copy_out may write into.
 
     Membership compares resolved paths, so a symlink alias of a registered
-    worktree is that worktree.
+    worktree is that worktree. In addition, a linked worktree of a listed
+    package repository is accepted when git itself lists it for that
+    repository and the workspace path is not itself a symlink.
     """
 
     def __init__(self) -> None:
         self._paths: set[Path] = set()
+        self._repos: set[Path] = set()
         self._lock = threading.Lock()
 
     @staticmethod
@@ -328,15 +454,53 @@ class WorktreeRegistry:
         with self._lock:
             self._paths.discard(self._key(path))
 
-    def __contains__(self, path: object) -> bool:
+    def register_repo(self, path: str | Path) -> None:
+        with self._lock:
+            self._repos.add(self._key(path))
+
+    def unregister_repo(self, path: str | Path) -> None:
+        with self._lock:
+            self._repos.discard(self._key(path))
+
+    def refusal(self, path: object) -> tuple[str, str] | None:
+        """Why *path* is not accepted, or None when it is."""
         if not isinstance(path, (str, os.PathLike)):
-            return False
+            return ("worktree_not_registered", "workspace is not a path")
         try:
             key = self._key(path)
-        except OSError:
-            return False
+        except (OSError, RuntimeError):
+            return ("worktree_not_registered", f"{path} cannot be resolved")
         with self._lock:
-            return key in self._paths
+            if key in self._paths:
+                return None
+            repos = tuple(self._repos)
+        workspace = Path(path)
+        if (workspace / ".git").is_dir():
+            return ("worktree_is_main_checkout",
+                    f"{workspace} is a main checkout, not a dedicated worktree")
+        if not (workspace / ".git").is_file():
+            return ("worktree_not_registered",
+                    f"{workspace} is not a linked git worktree")
+        given = os.path.abspath(os.fspath(workspace))
+        try:
+            real = os.path.realpath(os.fspath(workspace))
+        except OSError:
+            real = ""
+        if not real or given != real:
+            return ("worktree_not_registered",
+                    f"{workspace} is a symlink, not a linked worktree path")
+        for repo in repos:
+            listed = _git_worktree_paths(repo)
+            if key not in listed:
+                continue
+            common = _git_common_dir(workspace)
+            if common is not None and common == (repo / ".git").resolve():
+                return None
+        return ("worktree_not_registered",
+                f"{workspace} is not a listed linked worktree of a package repository")
+
+    def __contains__(self, path: object) -> bool:
+        return self.refusal(path) is None
 
     def __len__(self) -> int:
         with self._lock:

@@ -30,14 +30,9 @@ def test_no_production_module_builds_a_bare_registry():
     assert offenders == []
 
 
-@pytest.mark.parametrize("module", ["mcp_server.py", "core.py", "graph/worker.py"])
+@pytest.mark.parametrize("module", ["mcp_server.py", "core.py"])
 def test_each_entry_point_uses_from_settings(module):
     assert "Registry.from_settings(" in (SRC / module).read_text()
-
-
-def test_the_graph_worker_keeps_its_entry_name():
-    text = (SRC / "graph" / "worker.py").read_text()
-    assert re.search(r"Registry\.from_settings\([^)]*entry=\"graph\"", text)
 
 
 def copy_out_with(make_cfg, fake, worktree, files, protected):

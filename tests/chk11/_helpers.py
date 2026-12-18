@@ -6,19 +6,19 @@ Every key value here is built at runtime from obviously fake parts; none looks l
 from __future__ import annotations
 
 import json
+import threading
 from collections import deque
 from pathlib import Path
 from typing import Any
 
 from subagent import providers
+from subagent.providers import base
 from subagent.runs import Registry
 
 from ..conftest import default_providers, make_settings
-from ..h11_prod._helpers import request, run_task
-from ..h11_prod_r3._helpers import NativeProvider, all_surfaces, leaks, native_outcome
 
-__all__ = ["ChkRig", "all_surfaces", "leaks", "native_outcome", "fake_value", "UNSET_ENV",
-           "PLACEHOLDERS", "LONG_LITERAL_LENGTHS"]
+__all__ = ["ChkRig", "native_outcome", "fake_value", "UNSET_ENV", "PLACEHOLDERS",
+           "LONG_LITERAL_LENGTHS"]
 
 UNSET_ENV = "CHK11_UNSET_KEY_ENV"  # named by the provider, never set: the literal is the only key
 
@@ -36,6 +36,70 @@ def fake_value(length: int, tag: str = "chk11") -> str:
     value = (base + filler)[:length]
     assert len(value) == length
     return value
+
+
+def native_outcome(state: str = "completed", **extra: Any) -> dict[str, Any]:
+    return {"state": state, "phase": "done", "finish_reason": "service_finished",
+            "result": "service result",
+            "verification": {"command": "native check", "passed": True, "reason": "passed",
+                             "duration_seconds": 0.5, "exit_code": 0, "output_tail": "ok",
+                             "service_check_id": "check-7"},
+            "uat": [], **extra}
+
+
+class _Proc:
+    def __init__(self, events):
+        self._events = events
+        self.argv, self.env = [], {}
+
+    def events(self):
+        yield from self._events
+
+    def kill(self):
+        pass
+
+
+class NativeProvider:
+    """A service-style driver whose result events carry a native `outcome` snapshot."""
+
+    name = "fake-native"
+    needs_api_key = False
+    prompt_on_stdin = False
+
+    def __init__(self):
+        self.capabilities = base.ProviderCapabilities(
+            run_context=True, native_outcome=True, native_verification=True, native_usage=True,
+            cancel=True, poll=True)
+        self.results: deque = deque()
+        self.poll_results: deque = deque()
+        self.spawned = threading.Event()
+        self.polled = threading.Event()
+        self.processes: list[_Proc] = []
+
+    def guard(self, settings, cfg):
+        return "native"
+
+    def boot(self, settings, agent_id, cfg):
+        return None, base.Session(provider=cfg.name)
+
+    def spawn(self, cfg, settings, agent_id, prompt, cwd, session, model, *, context):
+        result = self.results.popleft()
+        session.session_id = "service-agent"
+        session.data["run_id"] = "service-run"
+        self.processes.append(_Proc([{"type": "result", "session_id": "service-agent",
+                                      "outcome": result}]))
+        self.spawned.set()
+        return self.processes[-1]
+
+    def refusal(self, cfg, events):
+        return None
+
+    def cancel(self, session, *, reason, kind):
+        pass
+
+    def poll(self, session):
+        self.polled.set()
+        return self.poll_results.popleft() if self.poll_results else None
 
 
 class ChkRig:
@@ -73,15 +137,6 @@ class ChkRig:
         assert self.driver.spawned.wait(5), "the native provider was never spawned"
         _wait(run)
         return run
-
-    def dispatch(self, snapshot: dict[str, Any]):
-        """Through the production dispatcher; returns (TaskOutcome, Run)."""
-        from subagent.graph.registry_dispatcher import RegistryDispatcher
-
-        self.driver.results = deque([snapshot])
-        outcome = run_task(RegistryDispatcher(self.registry, self.settings),
-                           request(self.workspace, "glm"))
-        return outcome, (self.registry.find_run(outcome.run_id) if outcome.run_id else None)
 
     def close(self):
         self.registry.shutdown()

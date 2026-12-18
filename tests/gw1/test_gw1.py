@@ -7,16 +7,12 @@ import contextlib
 import os
 import sys
 import tempfile
-import threading
 from pathlib import Path
-from types import SimpleNamespace
 
 import pytest
 
 from subagent import mcp_server
 from subagent.core import InProcessServer
-from subagent.graph.dispatch import TaskRequest
-from subagent.graph.registry_dispatcher import RegistryDispatcher
 from subagent.guard.classify import ALLOW, DENY, ESCALATE, classify
 from subagent.runs import Registry
 from tests.conftest import make_settings
@@ -24,7 +20,7 @@ from tests.test_lane_status import _fake_claude_provider
 
 RANK = {ALLOW: 0, ESCALATE: 1, DENY: 2}
 SPELLINGS = ["symlink_parent", "trailing_slash", "dot_components", "double_slash", "tmp_symlink"]
-AGENT_KINDS = ["bare", "graph_activity", "graph_dispatcher", "mcp_delegate", "inprocess"]
+AGENT_KINDS = ["bare", "mcp_delegate", "inprocess"]
 STATE_FILE = ".subagent/x.json"
 PROTECTED = "tests/t.py"
 
@@ -106,27 +102,10 @@ class Rig:
         self.monkeypatch.setattr("subagent.runs.Agent.wait_ready",
                                  lambda self, timeout=None: ready_error)
 
-    def request(self) -> TaskRequest:
-        return TaskRequest(
-            request_id="rq", attempt=1, attempt_id="rq#a1", root_run_id="root", run_path="n",
-            node_id="n", role=None, provider="glm", model=None, prompt="p", instructions=None,
-            workspace=self.space.given, verification="true", max_steps=None, timeout_s=30.0,
-        )
-
     def make(self, kind: str):
-        self.stub_runs(ready_error="stop" if kind.startswith("graph") else None)
+        self.stub_runs()
         if kind == "bare":
             self.registry.create_agent("bare", Path(self.space.given), provider="glm")
-        elif kind == "graph_dispatcher":
-            RegistryDispatcher(self.registry, self.settings).run(
-                self.request(), heartbeat=lambda d: None, cancelled=threading.Event())
-        elif kind == "graph_activity":
-            pytest.importorskip("temporalio")  # the graph extra; the activity module imports it
-            from subagent.graph.activities import _dispatch_blocking
-
-            ctx = SimpleNamespace(settings=self.settings,
-                                  dispatcher=RegistryDispatcher(self.registry, self.settings))
-            _dispatch_blocking(ctx, self.request(), threading.Event(), {})
         elif kind == "mcp_delegate":
             self.monkeypatch.setattr(mcp_server, "settings", self.settings)
             self.monkeypatch.setattr(mcp_server, "registry", self.registry)

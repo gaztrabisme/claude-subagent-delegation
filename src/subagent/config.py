@@ -280,7 +280,9 @@ def kernel_path(path: str | Path) -> Path:
         except OSError as exc:
             if exc.errno not in (errno.ENOENT, errno.ENOTDIR):
                 # Unreadable (EACCES, ...): climbing would keep this spelling's case.
-                raise ValueError(f"{path}: cannot be resolved ({exc}); fix its permissions") from exc
+                raise ValueError(
+                    f"{path}: cannot be resolved ({exc}); fix its permissions"
+                ) from exc
             if p.parent == p:
                 return Path(path).expanduser().resolve()
             rest.append(p.name)
@@ -421,7 +423,9 @@ def check_owner_layer(path: Path) -> bool:
             return False
         except OSError as exc:
             raise ConfigError(f"{path}: refused: {cur} cannot be inspected: {exc}") from exc
-        if linked and not (str(cur) in _FIRMLINKS and os.path.realpath(cur) == "/private" + str(cur)):
+        if linked and not (
+            str(cur) in _FIRMLINKS and os.path.realpath(cur) == "/private" + str(cur)
+        ):
             raise ConfigError(f"{path}: refused: {cur} is a symlink")
     parent = os.stat(p.parent)
     if parent.st_uid != os.getuid() or parent.st_mode & 0o022:

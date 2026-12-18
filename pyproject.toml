@@ -23,11 +23,6 @@ subagent-mcp = "subagent.mcp_server:main"
 [project.urls]
 Homepage = "https://github.com/gaztrabisme/claude-subagent-delegation"
 
-[project.optional-dependencies]
-graph = [
-    "temporalio>=1.37.0",
-]
-
 [dependency-groups]
 dev = ["pytest>=8.0", "ruff>=0.6"]
 report = ["pandas>=2.2", "pyarrow>=15"]
@@ -55,6 +50,10 @@ ignore = ["BLE001"]
 
 [tool.ruff.lint.per-file-ignores]
 "tests/*" = ["E501"]
+# Locked SV-95 corpus tests and the fixture-import pattern (tests are not edited by builders).
+"tests/corpus/*" = ["E741", "SIM105"]
+"tests/test_corpus_selfcheck.py" = ["E741", "SIM115"]
+"tests/test_verification_refuse_blocked.py" = ["F811"]
 # Locked defect-wave tests (S218) carry unused imports; changing them needs a TCR.
 "tests/df_d2/*" = ["E501", "F401"]
 "tests/df_d2b/*" = ["E501", "F401"]

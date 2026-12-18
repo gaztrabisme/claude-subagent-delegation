@@ -30,7 +30,6 @@ provider comes from the user's config file.
 | `src/subagent/harness.py` | Provider CLI version checks, conformance verification and operator-triggered updates |
 | `src/subagent/sandbox.py`, `egress.py`, `secrets.py` | The macOS Seatbelt profile a worker inherits, the per-agent CONNECT proxy that enforces a provider's network allowlist, credential redaction for logs and records |
 | `src/subagent/envelope.py`, `promote.py` | The pre-dispatch usage-envelope check; promoting one exact commit to a pinned, non-editable install |
-| `src/subagent/graph/` | The durable workflow graph on Temporal: schema, interpreter, store, budget ledger, admission, exceptions queue, `graph_*` MCP tools and the `subagent graph` command |
 | `src/subagent/guard/` | The PreToolUse guard: a deterministic classifier that allows or denies every worker tool call, plus an optional supervisor for the undecided ones |
 | `src/subagent/loop/` | The delegation loop: plan, test outline, worker rounds, test lock, checkpoints, review |
 | `src/subagent/telemetry/` | JSONL trace (schema 3), host/GPU sampler, pricing |

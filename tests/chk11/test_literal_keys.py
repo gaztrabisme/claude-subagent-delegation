@@ -21,20 +21,13 @@ from ._helpers import (
     LONG_LITERAL_LENGTHS,
     PLACEHOLDERS,
     ChkRig,
-    all_surfaces,
     fake_value,
-    leaks,
     native_outcome,
 )
 
 
 def _literals(settings) -> tuple[str, ...]:
     return tuple(getattr(settings.leaked_keys, "literals", ()))
-
-
-def _assert_clean(surfaces: dict[str, str], key: str) -> None:
-    bad = {n: leaks(b, key) for n, b in surfaces.items() if leaks(b, key)}
-    assert not bad, f"the key reached: {bad}"
 
 
 # ---- a. placeholders -------------------------------------------------------------------------------------
@@ -124,33 +117,6 @@ def test_long_literal_is_in_the_redaction_set(tmp_path, monkeypatch, length):
         rig.close()
 
 
-def _failed_snapshot(key: str) -> dict:
-    return native_outcome(
-        "failed", finish_reason="service_error", error=f"service rejected key {key}",
-        error_detail=f"trace: Authorization {key} refused", human_action=f"re-enter {key}",
-        plan_id="plan-9", extra={"note": f"token {key}", "n": 3},
-        result=f"partial output {key}")
-
-
-@pytest.mark.parametrize("length", LONG_LITERAL_LENGTHS)
-def test_long_literal_is_redacted_on_every_surface(tmp_path, monkeypatch, length):
-    literal = fake_value(length, "chk11lit")
-    rig = ChkRig(tmp_path, monkeypatch, literal=literal)
-    try:
-        snapshot = _failed_snapshot(literal)
-        assert literal in snapshot["error"] and literal in snapshot["extra"]["note"]
-        outcome, run = rig.dispatch(snapshot)
-        assert rig.driver.spawned.is_set() and run is not None, "the native provider did not run"
-        assert run.state == "failed" and run.error, "no native error was recorded"
-        assert "service rejected key" in run.error and "[REDACTED]" in run.error
-        assert outcome.error and "service rejected key" in outcome.error
-        assert "[REDACTED]" in json.dumps(run.summary(), default=str)
-        assert "[REDACTED]" in json.dumps(run.detail(), default=str)
-        _assert_clean(all_surfaces(run, outcome), literal)
-    finally:
-        rig.close()
-
-
 # ---- c. environment keys: unchanged ----------------------------------------------------------------------
 
 
@@ -167,21 +133,5 @@ def test_env_key_is_in_the_redaction_set_at_any_length_from_the_minimum(tmp_path
         assert "GLM_API_KEY" in tuple(rig.settings.leaked_keys)
         redacted = redact_secrets(f"key=<{key}>", rig.settings.leaked_keys)
         assert key not in redacted and "[REDACTED]" in redacted
-    finally:
-        rig.close()
-
-
-@pytest.mark.parametrize("length", _env_lengths())
-def test_env_key_is_redacted_on_every_surface(tmp_path, monkeypatch, length):
-    key = fake_value(length, "Qz") if length >= 8 else "Qz7#Wv9%"[:length]
-    rig = ChkRig(tmp_path, monkeypatch, env_key=key)
-    try:
-        snapshot = _failed_snapshot(key)
-        outcome, run = rig.dispatch(snapshot)
-        assert rig.driver.spawned.is_set() and run is not None, "the native provider did not run"
-        assert run.state == "failed" and run.error, "no native error was recorded"
-        assert "service rejected key" in run.error and "[REDACTED]" in run.error
-        assert outcome.error and "[REDACTED]" in outcome.error
-        _assert_clean(all_surfaces(run, outcome), key)
     finally:
         rig.close()

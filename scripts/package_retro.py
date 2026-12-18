@@ -364,6 +364,36 @@ def read_ledger(path: Path) -> list[dict[str, Any]]:
     return recs
 
 
+def tripwire_reasons(recs: list[dict[str, Any]]) -> list[str]:
+    """The quagmire tripwire: rule (a) and rule (b) of systems-thinking step 4."""
+    reasons: list[str] = []
+    finds = [r for r in recs if "finding" in r]
+    rounds = sorted({r["round"] for r in finds})
+    seen: set[str] = set()
+    new_in: dict[int, list[str]] = {}
+    for rnd in rounds:
+        mine = [r["finding"] for r in finds if r["round"] == rnd]
+        keys = {" ".join(t.casefold().split()) for t in mine}
+        new_in[rnd] = sorted(keys - seen)
+        seen |= keys
+    if len(rounds) >= 2 and rounds[-1] == rounds[-2] + 1 and new_in[rounds[-1]] \
+            and new_in[rounds[-2]]:
+        reasons.append(f"(a) rounds {rounds[-2]} and {rounds[-1]} each found something new "
+                       f"({new_in[rounds[-2]][0]!r}; {new_in[rounds[-1]][0]!r})")
+    fixed: dict[str, int] = {}
+    for r in recs:
+        if "fixed_class" in r:
+            c = r["fixed_class"]
+            fixed[c] = min(fixed.get(c, r["round"]), r["round"])
+    for r in sorted(finds, key=lambda x: x["round"]):
+        c = r["class"]
+        if c in fixed and r["round"] > fixed[c]:
+            reasons.append(f"(b) class {c} recurs in round {r['round']} after a fix "
+                           f"recorded in round {fixed[c]}")
+            break
+    return reasons
+
+
 def tripwire(pkg: str, findings_dir: Path) -> int:
     if not LEDGER_NAME_RE.fullmatch(pkg) or ".." in pkg:
         print(f"tripwire: invalid package name {pkg!r}", file=sys.stderr)
@@ -377,7 +407,7 @@ def tripwire(pkg: str, findings_dir: Path) -> int:
     except LedgerError as e:
         print(f"tripwire: malformed ledger {path}: {e}", file=sys.stderr)
         return 2
-    reasons: list[str] = []
+    reasons = tripwire_reasons(recs)
     if reasons:
         print(f"tripwire: tripped ({pkg}): " + "; ".join(reasons))
         return 1

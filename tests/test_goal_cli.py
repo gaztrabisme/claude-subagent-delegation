@@ -22,8 +22,8 @@ PROSE_GOAL = (
 
 def _project_config(root: Path, monkeypatch, fake_codex) -> Path:
     binary = os.environ["SUBAGENT_TEST_CODEX_BIN"]
-    (root / ".subagent").mkdir(parents=True, exist_ok=True)
-    path = write_config(root / ".subagent" / "config.toml", {
+    # SV-95: owner-only keys live in an owner layer, not in the project config.
+    path = write_config(root.parent / f"{root.name}-owner.toml", {
         "core": {"workspace": str(root), "default_provider": "codex"},
         "providers": {"codex": {"driver": "codex", "binary": binary}},
     })

@@ -252,7 +252,7 @@ def build_profile(
     # Later SBPL rules win: these go after every write allow, so no allow list
     # can re-open a protected path or rename it away.
     final_paths: dict[str, None] = {}
-    for raw in write_deny_last:
+    for raw in (*write_deny, *write_deny_last):
         resolved = normalize_paths([raw])[0]
         spelling = os.path.abspath(Path(raw).expanduser())
         final_paths.update(dict.fromkeys((spelling, resolved)))
@@ -265,6 +265,12 @@ def build_profile(
     )
     for ancestor in final_ancestors:
         rules.append(f'(deny file-write* {_filter(ancestor, "literal")})')
+    if write_allow_exact or write_allow_subpaths:
+        # The earlier subtree write denials sit before these allows; repeat them.
+        for path in denied:
+            rules.append(f'(deny file-write* {_filter(path, "subpath")})')
+        for path in read_denied:
+            rules.append(f'(deny file-write* {_filter(path, "literal")})')
     if (network_loopback_ports is not None or network_unix_sockets
             or network_loopback_any or network_deny_ports):
         rules.append("(deny network-outbound)")

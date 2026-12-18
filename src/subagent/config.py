@@ -14,6 +14,7 @@ providers: a config with no `[providers]` table can run nothing.
 
 from __future__ import annotations
 
+import errno
 import itertools
 import json
 import logging
@@ -275,23 +276,52 @@ def kernel_path(path: str | Path) -> Path:
     rest: list[str] = []
     while True:
         try:
-            fd = os.open(p, os.O_RDONLY | os.O_NONBLOCK)
-        except OSError:
+            os.lstat(p)  # existence only: never open the path itself (SV-95 privacy)
+        except OSError as exc:
+            if exc.errno not in (errno.ENOENT, errno.ENOTDIR):
+                # Unreadable (EACCES, ...): climbing would keep this spelling's case.
+                raise ValueError(f"{path}: cannot be resolved ({exc}); fix its permissions") from exc
             if p.parent == p:
                 return Path(path).expanduser().resolve()
             rest.append(p.name)
             p = p.parent
             continue
-        try:
-            if sys.platform == "darwin":
-                import fcntl
+        return Path(_kernel_existing(p), *reversed(rest))
 
-                base = fcntl.fcntl(fd, fcntl.F_GETPATH, b"\0" * 1024).rstrip(b"\0").decode()
-            else:
-                base = os.path.realpath(p)
+
+def _kernel_existing(p: Path) -> str:
+    """Kernel spelling of an existing, symlink-free path. On macOS the PARENT is
+    opened for F_GETPATH (firmlinks, case of the directories above) and the last
+    name is matched against the parent's listing for its on-disk case, so `p`
+    itself is never opened: it may be a privacy-watched state directory (SV-95)."""
+    if sys.platform != "darwin":
+        return os.path.realpath(p)
+    import fcntl
+    import unicodedata
+
+    def getpath(target: Path) -> str:
+        fd = os.open(target, os.O_RDONLY | os.O_NONBLOCK)
+        try:
+            return fcntl.fcntl(fd, fcntl.F_GETPATH, b"\0" * 1024).rstrip(b"\0").decode()
         finally:
             os.close(fd)
-        return Path(base, *reversed(rest))
+
+    parent = p.parent
+    if parent != p:
+        try:
+            names = os.listdir(parent)
+            fold = lambda n: unicodedata.normalize("NFC", n).casefold()  # noqa: E731
+            hits = [n for n in names if n == p.name] or [
+                n for n in names if fold(n) == fold(p.name)]
+            if len(hits) == 1:
+                return str(Path(getpath(parent), hits[0]))
+        except OSError:
+            pass
+    # Root, an unreadable parent, or an ambiguous name: resolve through p itself.
+    try:
+        return getpath(p)
+    except OSError as exc:
+        raise ValueError(f"{p}: cannot be resolved ({exc}); fix its permissions") from exc
 
 
 def _inside(path: Path, root: Path) -> bool:
@@ -388,8 +418,9 @@ def _read(path: Path) -> dict[str, Any]:
         raise ConfigError(f"{path}: larger than {MAX_CONFIG_BYTES} bytes")
     try:
         text = raw.decode("utf-8")
-    except ValueError:
-        return {}
+    except ValueError as exc:
+        # A layer that exists but cannot be decoded must not read as absent.
+        raise ConfigError(f"{path}: not valid UTF-8: {exc}") from exc
     return _layer(path, parse_toml(text, path))
 
 
@@ -412,8 +443,8 @@ def read_config(project_root: Path | None = None, extra: Path | None = None) -> 
     """The merged config table from every layer that exists."""
     data: dict[str, Any] = {}
     for path in config_paths(project_root, extra):
-        if path.exists() or path.is_symlink():
-            data = _merge(data, _read(path))
+        # No exists() gate: it reads a loop or an unreadable ancestor as absent.
+        data = _merge(data, _read(path))
     return data
 
 
@@ -1199,9 +1230,8 @@ def load_paths(
             data = _merge(data, _layer(Path(path), parsed))
     else:
         for path in paths:
-            # A symlink loop reads as "absent" to exists(); let _read refuse it.
-            if path.exists() or path.is_symlink():
-                data = _merge(data, _read(path))
+            # No exists() gate: it reads a loop or an unreadable ancestor as absent.
+            data = _merge(data, _read(path))
     core = _table(data, "core")
     guard = _table(data, "guard")
     telemetry = _table(data, "telemetry")

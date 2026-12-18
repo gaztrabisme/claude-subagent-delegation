@@ -119,7 +119,11 @@ def test_config_layers_xdg_then_project_then_named_file(tmp_path: Path, monkeypa
     })
     project = tmp_path / "project"
     (project / ".subagent").mkdir(parents=True)
+    # SV-95: a project layer may set only project-safe keys.
     write_config(project / ".subagent" / "config.toml", {"core": {"max_agents": 2}})
+    with pytest.raises(ConfigError, match=r"core\.max_agents"):
+        config.load(project_root=project)
+    write_config(project / ".subagent" / "config.toml", {"core": {"summary_tokens": 22}})
     named = write_config(tmp_path / "named.toml", {"core": {"max_agents": 3}})
     monkeypatch.setenv("XDG_CONFIG_HOME", str(xdg))
     monkeypatch.setenv(config.CONFIG_ENV, str(named))
@@ -127,9 +131,10 @@ def test_config_layers_xdg_then_project_then_named_file(tmp_path: Path, monkeypa
     assert config.load().max_agents == 3
     assert config.load(project_root=project).max_agents == 3
     monkeypatch.delenv(config.CONFIG_ENV)
-    assert config.load(project_root=project).max_agents == 2
+    assert config.load(project_root=project).summary_tokens == 22
     # Layers merge: a key only the first file set survives the later ones.
-    assert config.load(project_root=project).summary_tokens == 11
+    assert config.load(project_root=project).max_agents == 1
+    assert config.load().summary_tokens == 11
     assert list(config.load().providers) == ["glm"]
 
 

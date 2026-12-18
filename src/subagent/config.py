@@ -397,17 +397,55 @@ def _layer(path: Path, data: dict[str, Any]) -> dict[str, Any]:
 MAX_CONFIG_BYTES = 1 << 20
 
 
+_FIRMLINKS = frozenset({"/tmp", "/var", "/etc"})
+
+
+def check_owner_layer(path: Path) -> bool:
+    """Admit an owner layer by its path (SV-95): no symlink component below HOME (below / for
+    a path outside HOME; the /tmp, /var, /etc firmlinks excepted), a parent directory that is
+    ours and not group/world-writable. A layer inside the workspace is not refused here: the
+    sandbox deny (owner_layers_inside) covers it by every spelling. False means plain
+    absence; anything else wrong raises ConfigError."""
+    p = Path(path).expanduser()
+    p = p if p.is_absolute() else Path.cwd() / p
+    if ".." in p.parts:
+        raise ConfigError(f"{path}: refused: a '..' component hides which link is followed")
+    home = Path.home()
+    base = home if p.is_relative_to(home) else Path("/")
+    cur = base
+    for part in p.relative_to(base).parts:
+        cur = cur / part
+        try:
+            linked = stat.S_ISLNK(os.lstat(cur).st_mode)
+        except (FileNotFoundError, NotADirectoryError):
+            return False
+        except OSError as exc:
+            raise ConfigError(f"{path}: refused: {cur} cannot be inspected: {exc}") from exc
+        if linked and not (str(cur) in _FIRMLINKS and os.path.realpath(cur) == "/private" + str(cur)):
+            raise ConfigError(f"{path}: refused: {cur} is a symlink")
+    parent = os.stat(p.parent)
+    if parent.st_uid != os.getuid() or parent.st_mode & 0o022:
+        raise ConfigError(f"{path}: refused: its directory is not ours or is group/world-writable")
+    return True
+
+
 def _read(path: Path) -> dict[str, Any]:
+    owner = not is_project_layer(path)
+    if owner and not check_owner_layer(path):
+        return {}
     try:
-        fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
+        fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | (os.O_NOFOLLOW if owner else 0))
     except (FileNotFoundError, NotADirectoryError):
         return {}
     except OSError as exc:
         raise ConfigError(f"{path}: cannot be read: {exc}") from exc
     try:
         # fdopen refuses a directory with IsADirectoryError, so check the type first.
-        if not stat.S_ISREG(os.fstat(fd).st_mode):
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode):
             raise ConfigError(f"{path}: not a regular file")
+        if owner and (info.st_uid != os.getuid() or info.st_mode & 0o022):
+            raise ConfigError(f"{path}: refused: not ours or group/world-writable")
         fh = os.fdopen(fd, "rb")
     except BaseException:
         os.close(fd)

@@ -78,3 +78,10 @@ def test_no_environment_values_printed(tmp_path, monkeypatch, capsys):
     _run(tmp_path, _py("import os; print(os.environ.get('SECRET_TOKEN'))"))
     assert "s3cr3t-value" not in capsys.readouterr().out
     assert _record(tmp_path)["tail"] == ["None"]
+
+
+def test_failures_in_summary_fail_even_if_expect_matches(tmp_path):
+    _done(tmp_path)
+    rc = _run(tmp_path, _py("print('11 failed, 41 passed in 1.76s')"), "--expect", " passed")
+    rec = _record(tmp_path)
+    assert rc == 1 and rec["verdict"] == "FAIL" and rec["failures_seen"] is True

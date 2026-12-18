@@ -89,6 +89,11 @@ def main(argv: list[str] | None = None) -> int:
         "exit_code": code,
     }
     ok = code == 0
+    # A pytest summary with any failure or error is a FAIL even when the
+    # gate exits 0 (e.g. a `| tail -1` pipeline) or --expect also matches.
+    failed = re.search(r"\b[1-9]\d* (failed|errors?)\b", output) is not None
+    record["failures_seen"] = failed
+    ok = ok and not failed
     if args.expect is not None:
         matched = re.search(args.expect, output, re.MULTILINE) is not None
         record["matched"] = matched

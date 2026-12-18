@@ -17,6 +17,7 @@ from __future__ import annotations
 import itertools
 import json
 import logging
+import math
 import os
 import pwd
 import shlex
@@ -267,7 +268,10 @@ def kernel_path(path: str | Path) -> Path:
     """The path the kernel, and so Seatbelt, sees: symlinks, `/tmp`, firmlinks
     (`/System/Volumes/Data/...`) and letter case resolved. For a path that does not
     exist yet, its nearest existing ancestor is resolved and the rest appended."""
-    p = Path(path).expanduser().resolve()
+    try:
+        p = Path(path).expanduser().resolve()
+    except (OSError, RuntimeError) as exc:  # a symlink loop, or an unreadable parent
+        raise ValueError(f"{path}: cannot be resolved ({exc}); remove the symlink loop") from exc
     rest: list[str] = []
     while True:
         try:
@@ -325,7 +329,36 @@ def check_single_link(paths: Sequence[str | Path]) -> None:
             raise ValueError(f"{path} has {links} hard links; remove the others before a run")
 
 
+MAX_CONFIG_DEPTH = 32
+
+
+def check_depth(data: Any, path: str | Path) -> None:
+    """Refuse a document nested deeper than MAX_CONFIG_DEPTH, walking without recursion:
+    a deep table or array would otherwise crash the recursive walkers (SV-95)."""
+    stack = [(data, 0)]
+    while stack:
+        node, depth = stack.pop()
+        if depth > MAX_CONFIG_DEPTH:
+            raise ConfigError(f"{path}: nested deeper than {MAX_CONFIG_DEPTH} levels")
+        children = (
+            node.values() if isinstance(node, Mapping)
+            else node if isinstance(node, list) else ()
+        )
+        stack.extend((child, depth + 1) for child in children)
+
+
+def parse_toml(text: str, path: str | Path) -> dict[str, Any]:
+    """tomllib.loads that raises only ConfigError, deep nesting included."""
+    try:
+        return tomllib.loads(text)
+    except (tomllib.TOMLDecodeError, RecursionError) as exc:
+        if isinstance(exc, RecursionError):
+            raise ConfigError(f"{path}: nested too deeply to parse") from exc
+        raise ConfigError(f"{path}: {exc}") from exc
+
+
 def _layer(path: Path, data: dict[str, Any]) -> dict[str, Any]:
+    check_depth(data, path)
     if is_project_layer(path):
         check_project_layer(data, path)
     return data
@@ -337,12 +370,19 @@ MAX_CONFIG_BYTES = 1 << 20
 def _read(path: Path) -> dict[str, Any]:
     try:
         fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
-    except OSError:
+    except (FileNotFoundError, NotADirectoryError):
         return {}
-    with os.fdopen(fd, "rb") as fh:
-        info = os.fstat(fh.fileno())
-        if not stat.S_ISREG(info.st_mode):
+    except OSError as exc:
+        raise ConfigError(f"{path}: cannot be read: {exc}") from exc
+    try:
+        # fdopen refuses a directory with IsADirectoryError, so check the type first.
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
             raise ConfigError(f"{path}: not a regular file")
+        fh = os.fdopen(fd, "rb")
+    except BaseException:
+        os.close(fd)
+        raise
+    with fh:
         raw = fh.read(MAX_CONFIG_BYTES + 1)
     if len(raw) > MAX_CONFIG_BYTES:
         raise ConfigError(f"{path}: larger than {MAX_CONFIG_BYTES} bytes")
@@ -350,10 +390,7 @@ def _read(path: Path) -> dict[str, Any]:
         text = raw.decode("utf-8")
     except ValueError:
         return {}
-    try:
-        return _layer(path, tomllib.loads(text))
-    except tomllib.TOMLDecodeError as exc:
-        raise ConfigError(f"{path}: {exc}") from exc
+    return _layer(path, parse_toml(text, path))
 
 
 def config_paths(project_root: Path | None = None, extra: Path | None = None) -> list[Path]:
@@ -375,7 +412,7 @@ def read_config(project_root: Path | None = None, extra: Path | None = None) -> 
     """The merged config table from every layer that exists."""
     data: dict[str, Any] = {}
     for path in config_paths(project_root, extra):
-        if path.exists():
+        if path.exists() or path.is_symlink():
             data = _merge(data, _read(path))
     return data
 
@@ -415,6 +452,12 @@ def _num(table: Mapping[str, Any], key: str, default: float | None,
         return None
     if isinstance(raw, bool) or not isinstance(raw, (int, float)):
         raise ConfigError(f"{key} must be a number, got {raw!r}")
+    try:
+        finite = math.isfinite(raw) and math.isfinite(float(raw))
+    except OverflowError:
+        finite = False
+    if not finite:
+        raise ConfigError(f"{key} must be a finite number, got {raw!r}")
     if positive and raw <= 0:
         raise ConfigError(f"{key} must be positive, got {raw!r}")
     if not positive and raw < 0:
@@ -1149,13 +1192,15 @@ def load_paths(
             if blob is None:
                 continue
             try:
-                parsed = tomllib.loads(blob.decode("utf-8"))
-            except (UnicodeDecodeError, tomllib.TOMLDecodeError) as exc:
+                text = blob.decode("utf-8")
+            except UnicodeDecodeError as exc:
                 raise ConfigError(f"{path}: {exc}") from exc
+            parsed = parse_toml(text, path)
             data = _merge(data, _layer(Path(path), parsed))
     else:
         for path in paths:
-            if path.exists():
+            # A symlink loop reads as "absent" to exists(); let _read refuse it.
+            if path.exists() or path.is_symlink():
                 data = _merge(data, _read(path))
     core = _table(data, "core")
     guard = _table(data, "guard")

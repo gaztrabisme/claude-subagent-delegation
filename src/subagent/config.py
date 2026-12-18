@@ -25,7 +25,7 @@ import sys
 import tempfile
 import tomllib
 from collections.abc import Iterator, Mapping, Sequence
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -208,13 +208,91 @@ def _merge(base: dict[str, Any], over: Mapping[str, Any]) -> dict[str, Any]:
     return out
 
 
+# SV-95: a project layer (`<root>/.subagent/config.toml`) lies in a workspace a
+# worker can write, so it may set only these keys, by dotted path. Every other
+# key, including any key this server does not know yet, is owner-only: it runs a
+# command, picks a binary, endpoint, environment, path, sandbox or guard
+# behaviour, budget, credential or the test lock. An owner-only key in a project
+# layer is refused, never ignored.
+PROJECT_SAFE_KEYS = frozenset({
+    "core.transcript_limit",
+    "core.summary_tokens",
+    "core.chars_per_token",
+    "loop.test_output_cap",
+    "loop.parallel_tool_calls",
+    "loop.no_narration",
+})
+_PROJECT_SAFE_TABLES = frozenset(
+    ".".join(key.split(".")[:n]) for key in PROJECT_SAFE_KEYS
+    for n in range(1, key.count(".") + 1)
+)
+
+
+def is_project_layer(path: str | Path) -> bool:
+    """Whether `path` is a project layer: named `.subagent/config.toml` in any case,
+    by its own spelling or by its real path, whichever layer named it."""
+    raw = Path(path).expanduser()
+    candidates = [raw]
+    with suppress(OSError, RuntimeError):
+        candidates.append(raw.resolve())
+    return any(
+        c.name.casefold() == CONFIG_NAME and c.parent.name.casefold() == PROJECT_DIR
+        for c in candidates
+    )
+
+
+def _key_paths(data: Mapping[str, Any], prefix: tuple[str, ...] = ()) -> Iterator[str]:
+    """Every key a TOML document sets, as a dotted path; an empty table is one too."""
+    for key, value in data.items():
+        parts = (*prefix, str(key))
+        if isinstance(value, Mapping) and value:
+            yield from _key_paths(value, parts)
+        else:
+            yield ".".join(parts)
+
+
+def check_project_layer(data: Mapping[str, Any], path: str | Path) -> None:
+    """Raise ConfigError naming the first owner-only key a project layer sets."""
+    for dotted in _key_paths(data):
+        if dotted in PROJECT_SAFE_KEYS or dotted in _PROJECT_SAFE_TABLES:
+            continue
+        raise ConfigError(
+            f"{path}: {dotted} is owner-only and cannot be set in a project config "
+            f"({PROJECT_DIR}/{CONFIG_NAME}); a worker can write that file. Move it to "
+            f"the user config or the file ${CONFIG_ENV} names, outside every workspace"
+        )
+
+
+def owner_layers_inside(workspace: str | Path) -> list[str]:
+    """The owner config layers that exist inside `workspace`, by spelling or real path.
+
+    Every layer but a project layer may set owner-only keys, so a worker profile
+    must write-deny each of these (SV-95).
+    """
+    root = Path(workspace).expanduser().resolve()
+    found: list[str] = []
+    for layer in config_paths():
+        if is_project_layer(layer) or not layer.exists():
+            continue
+        spelling = Path(layer).expanduser().absolute()
+        if any(c == root or c.is_relative_to(root) for c in (spelling, spelling.resolve())):
+            found.append(str(spelling))
+    return found
+
+
+def _layer(path: Path, data: dict[str, Any]) -> dict[str, Any]:
+    if is_project_layer(path):
+        check_project_layer(data, path)
+    return data
+
+
 def _read(path: Path) -> dict[str, Any]:
     try:
         text = path.read_text(encoding="utf-8")
     except (OSError, ValueError):
         return {}
     try:
-        return tomllib.loads(text)
+        return _layer(path, tomllib.loads(text))
     except tomllib.TOMLDecodeError as exc:
         raise ConfigError(f"{path}: {exc}") from exc
 
@@ -1012,9 +1090,10 @@ def load_paths(
             if blob is None:
                 continue
             try:
-                data = _merge(data, tomllib.loads(blob.decode("utf-8")))
+                parsed = tomllib.loads(blob.decode("utf-8"))
             except (UnicodeDecodeError, tomllib.TOMLDecodeError) as exc:
                 raise ConfigError(f"{path}: {exc}") from exc
+            data = _merge(data, _layer(Path(path), parsed))
     else:
         for path in paths:
             if path.exists():

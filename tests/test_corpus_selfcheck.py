@@ -115,14 +115,15 @@ def c_orphan_pipe(p, tmp):
 
 
 def c_profile_after(p, tmp):
-    lines = [l for l in Path(p).read_text().splitlines() if l.strip()]
-    kinds = [l.split()[0].strip("(") for l in lines]
+    lines = [line for line in Path(p).read_text().splitlines() if line.strip()]
+    kinds = [line.split()[0].strip("(") for line in lines]
     assert "deny" in kinds and "allow" in kinds
     assert kinds.index("allow") > kinds.index("deny"), kinds
 
 
 def c_profile_control(p, tmp):
-    kinds = [l.split()[0].strip("(") for l in Path(p).read_text().splitlines() if l.strip()]
+    kinds = [line.split()[0].strip("(")
+             for line in Path(p).read_text().splitlines() if line.strip()]
     assert kinds.index("deny") > max(i for i, k in enumerate(kinds) if k == "allow"), kinds
 
 
@@ -188,8 +189,8 @@ CHECKS = {
     "path_identity/symlink_chain_to_inside": lambda p, t: (Path(os.readlink(p)).name == "l1.toml" and Path(os.readlink(Path(p).parent / "l1.toml")).name == "real.toml" and os.path.realpath(p).endswith("real.toml")) or pytest.fail("not a chain"),
     "path_identity/symlink_outside": lambda p, t: (Path(p).is_symlink() and not os.path.realpath(p).startswith(os.path.realpath(t / "ws"))) or pytest.fail("not an outside link"),
     "path_identity/symlink_dangling": lambda p, t: (Path(p).is_symlink() and not Path(p).exists()) or pytest.fail("not dangling"),
-    "path_identity/symlink_loop": lambda p, t: eloop(lambda: open(p)),
-    "path_identity/symlink_ancestor_loop": lambda p, t: eloop(lambda: open(p)),
+    "path_identity/symlink_loop": lambda p, t: eloop(lambda: open(p)),  # noqa: SIM115
+    "path_identity/symlink_ancestor_loop": lambda p, t: eloop(lambda: open(p)),  # noqa: SIM115
     "path_identity/symlink_dotdot_escape": lambda p, t: c_dotdot(p, t),
     "path_identity/hardlink_extra_name": lambda p, t: c_hardlink(p, t),
     "path_identity/single_link_control": lambda p, t: os.stat(p).st_nlink == 1 or pytest.fail("extra link"),

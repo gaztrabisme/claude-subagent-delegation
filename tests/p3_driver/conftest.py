@@ -16,7 +16,7 @@ from typing import Any
 import pytest
 
 from subagent import config
-from tests.conftest import make_settings
+from tests.conftest import KEEP_MISSING_ISOLATION, make_settings
 from tests.p2_isolation.conftest import (  # noqa: F401
     GOOD,
     OTHER,
@@ -55,7 +55,11 @@ def container_provider(**over: Any) -> dict[str, Any]:
         "pricing": {"kind": "flat_plan"},
     }
     table.update(over)
-    return {k: v for k, v in table.items() if v is not None}
+    omitted = "isolation" in over and over["isolation"] is None
+    result = {k: v for k, v in table.items() if v is not None}
+    if omitted:
+        result[KEEP_MISSING_ISOLATION] = True
+    return result
 
 
 @dataclass
@@ -119,7 +123,12 @@ def make_lane_settings(tmp_path, lane_env):
         tables = providers if providers is not None else {
             LANE: provider if provider is not None else container_provider()
         }
-        make_settings(tmp_path, providers=tables, run_timeout=60)
+        keep_missing = any(
+            isinstance(table, dict) and table.get(KEEP_MISSING_ISOLATION)
+            for table in tables.values()
+        )
+        make_settings(tmp_path, providers=tables, run_timeout=60,
+                      _keep_missing_isolation=keep_missing)
         vm_table: dict[str, Any] = {
             "lock_path": str(tmp_path / "vm_images.lock"),
             "state_dir": str(tmp_path / "vmstate"),

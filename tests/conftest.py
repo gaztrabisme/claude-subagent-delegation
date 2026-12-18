@@ -193,6 +193,26 @@ GUARD_KEYS = ("supervisor", "supervisor_cmd", "supervisor_timeout", "approval_so
               "allow_unguarded")
 TELEMETRY_KEYS = ("sample_seconds",)
 
+# A shared fixture can mark a provider table as "leave isolation absent" (the v2
+# default-container acceptance tests). Direct config builders still add the old
+# host opt-in explicitly so existing host-lane tests keep their configuration.
+KEEP_MISSING_ISOLATION = "_test_keep_missing_isolation"
+
+
+def _with_host_isolation(tables: dict[str, Any], *, add_host: bool = True,
+                         keep_marker: bool = False) -> dict[str, Any]:
+    prepared: dict[str, Any] = {}
+    for name, table in tables.items():
+        if not isinstance(table, dict):
+            prepared[name] = table
+            continue
+        copy = dict(table)
+        marker = bool(copy.pop(KEEP_MISSING_ISOLATION, False))
+        if "isolation" not in copy and add_host and not (marker and keep_marker):
+            copy["isolation"] = "host"
+        prepared[name] = copy
+    return prepared
+
 # Fake CLI controls and record paths are explicit child inputs in tests. Keep
 # these here, in the test fixture, instead of baking test-only names into src.
 TEST_CHILD_ENV_PASSTHROUGH = (
@@ -235,9 +255,13 @@ def _resolve(value: Any) -> Any:
     return value
 
 
-def write_config(path: Path, tables: dict[str, Any]) -> Path:
+def write_config(path: Path, tables: dict[str, Any], *,
+                 default_host_isolation: bool = True) -> Path:
     """Write `tables` as TOML and return the path."""
     tables = _resolve(tables)
+    if default_host_isolation and isinstance(tables.get("providers"), dict):
+        tables = dict(tables)
+        tables["providers"] = _with_host_isolation(tables["providers"], add_host=True)
     path.write_text("\n\n".join(
         _toml_table(name, table) for name, table in tables.items() if table
     ) + "\n")
@@ -273,6 +297,8 @@ def make_settings(tmp_path: Path, providers: dict[str, Any] | None = None,
     or [telemetry], whichever owns it.
     """
     tables = default_providers() if providers is None else providers
+    keep_missing = bool(overrides.pop("_keep_missing_isolation", False))
+    tables = _with_host_isolation(tables, add_host=True, keep_marker=keep_missing)
     core: dict[str, Any] = {
         "workspace": str(tmp_path),
         # Outside every test's tmp_path too: a workspace that contains the
@@ -309,7 +335,7 @@ def make_settings(tmp_path: Path, providers: dict[str, Any] | None = None,
         "telemetry": telemetry,
         "fallback": {"chain": chain},
         "providers": tables,
-    })
+    }, default_host_isolation=False)
     settings = config.load(extra=path)
     settings.session_root.mkdir(parents=True, exist_ok=True)
     return settings
@@ -318,6 +344,7 @@ def make_settings(tmp_path: Path, providers: dict[str, Any] | None = None,
 def provider_cfg(name: str, **patch):
     """One default provider as a ProviderConfig, with `patch` merged in."""
     table = default_providers()[name]
+    table.setdefault("isolation", "host")
     for key, value in patch.items():
         if isinstance(value, dict) and isinstance(table.get(key), dict):
             table[key] = {**table[key], **value}

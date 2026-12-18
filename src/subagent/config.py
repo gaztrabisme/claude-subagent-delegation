@@ -424,7 +424,8 @@ def check_owner_layer(path: Path) -> bool:
         except OSError as exc:
             raise ConfigError(f"{path}: refused: {cur} cannot be inspected: {exc}") from exc
         if linked and not (
-            str(cur) in _FIRMLINKS and os.path.realpath(cur) == "/private" + str(cur)
+            str(cur) in _FIRMLINKS
+            and os.path.realpath(cur) == "/private" + str(cur)
         ):
             raise ConfigError(f"{path}: refused: {cur} is a symlink")
     parent = os.stat(p.parent)

@@ -44,7 +44,7 @@ def outside_script(tmp_path: Path) -> Path:
     return script
 
 
-def _call(server, ws: Path, verification: str, **kwargs):
+def _call(server, ws: Path, verification: str, **kwargs):  # noqa: F811
     async def go():
         return await server.delegate(
             task="do it", verification=verification, workspace=str(ws),
@@ -54,19 +54,19 @@ def _call(server, ws: Path, verification: str, **kwargs):
     return anyio.run(go)
 
 
-def _done_files(server) -> list[Path]:
+def _done_files(server) -> list[Path]:  # noqa: F811
     done = Path(server.settings.session_root) / "done"
     return sorted(done.glob("*.json")) if done.is_dir() else []
 
 
-def _assert_nothing_started(server) -> None:
+def _assert_nothing_started(server) -> None:  # noqa: F811
     assert server.created == []
     assert server.spawned == []
     assert server.registry.agents() == []
     assert _done_files(server) == []
 
 
-def _refused(server, ws, verification):
+def _refused(server, ws, verification):  # noqa: F811
     """Return the refusal text; `delegate` either raises ToolError or returns rejected."""
     try:
         out = _call(server, ws, verification)
@@ -152,7 +152,7 @@ def test_a_failing_allowed_check_is_failed_not_blocked(server, ws):  # noqa: F81
 # --- the after-the-fact flag ----------------------------------------------------
 
 
-def _run_through_registry(server, ws: Path, verification: str):
+def _run_through_registry(server, ws: Path, verification: str):  # noqa: F811
     """Skip the delegate-time refusal: the registry path still runs verification."""
     agent = server.registry.create_agent(
         name="t", workspace=ws, provider="glm", fallback="none"

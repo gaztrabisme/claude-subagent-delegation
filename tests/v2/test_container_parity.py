@@ -286,5 +286,5 @@ def test_container_run_writes_hop_run_summary_and_sample(
     assert len(summaries) == 1 and summaries[0]["lane"] == LANE
     assert summaries[0]["run_id"] == run.run_id
     samples = [r for r in records if r["kind"] == "sample"]
-    assert samples and all(LANE == s["lane"] and run.run_id in s["run_ids"] for s in samples)
+    assert samples and all(s["lane"] == LANE and run.run_id in s["run_ids"] for s in samples)
     assert [p for r in records for p in problems(r)] == []

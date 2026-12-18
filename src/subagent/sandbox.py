@@ -178,6 +178,7 @@ def build_profile(
     write_allow_devices: bool = False,
     deny_ipc_escapes: bool = False,
     write_deny_last: Sequence[str] = (),
+    write_deny_before_allow: Sequence[str] = (),
 ) -> str:
     """Restrict writes, deny excluded realpaths, and prevent ancestor renames.
 
@@ -191,6 +192,9 @@ def build_profile(
     `write_deny_last` is emitted after every write allow (`write_allow_exact`,
     `write_allow_subpaths` included): a path there stays write-denied, with its
     ancestors pinned, whatever any allow covers (SV-95 owner and project layers).
+    `write_deny_before_allow` names `write_deny` entries that are NOT repeated after the
+    allows, so a `write_allow_exact` file inside one stays writable (the DSH bootstrap
+    file). An entry also in `write_deny_last` is still repeated: protection wins.
     """
     rules = ["(version 1)", "(allow default)"]
     if write_allow is not None:
@@ -252,7 +256,8 @@ def build_profile(
     # Later SBPL rules win: these go after every write allow, so no allow list
     # can re-open a protected path or rename it away.
     final_paths: dict[str, None] = {}
-    for raw in (*write_deny, *write_deny_last):
+    open_to_exact = set(write_deny_before_allow)
+    for raw in (*(r for r in write_deny if r not in open_to_exact), *write_deny_last):
         resolved = normalize_paths([raw])[0]
         spelling = os.path.abspath(Path(raw).expanduser())
         final_paths.update(dict.fromkeys((spelling, resolved)))
@@ -330,6 +335,7 @@ def wrap_argv(
     write_allow_devices: bool = False,
     deny_ipc_escapes: bool = False,
     write_deny_last: Sequence[str] = (),
+    write_deny_before_allow: Sequence[str] = (),
 ) -> list[str]:
     """Pass arguments directly to sandbox-exec; never fall back on sandbox failure."""
     network_policy = (
@@ -356,7 +362,8 @@ def wrap_argv(
                       read_deny_after_allow=read_deny_after_allow,
                       write_allow_devices=write_allow_devices,
                       deny_ipc_escapes=deny_ipc_escapes,
-                      write_deny_last=write_deny_last),
+                      write_deny_last=write_deny_last,
+                      write_deny_before_allow=write_deny_before_allow),
         *argv,
     ]
 
@@ -411,6 +418,7 @@ def agent_profile_kwargs(
     read_allow: Sequence[str] = (), read_metadata_allow: Sequence[str] = (),
     write_allow_exact: Sequence[str] = (), write_allow_subpaths: Sequence[str] = (),
     workspace: str | Path | None = None, driver: str | None = None,
+    write_deny_before_allow: Sequence[str] = (),
 ) -> dict:
     """`wrap_argv` keywords for a hook driver's one A9 profile.
 
@@ -465,6 +473,7 @@ def agent_profile_kwargs(
         # SV-95: emitted after every write allow, so an allow list can never
         # re-open the approval key, `.codex` or a config layer.
         "write_deny_last": list(common_deny),
+        "write_deny_before_allow": list(write_deny_before_allow),
         "read_allow": list(read_allow),
         # Path resolution through agents/ to this agent's own directory needs
         # the directory's metadata, not a listing of its siblings.

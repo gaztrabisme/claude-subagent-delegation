@@ -7,7 +7,7 @@ import os
 import sys
 import threading
 from collections.abc import Iterator, Sequence
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from contextvars import ContextVar
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -362,6 +362,18 @@ def check_write_roots(
             )
 
 
+def prepare_workspace_state_dir(workspace: str | Path) -> None:
+    """Make `<workspace>/.subagent` a real directory; refuse a link or a file there."""
+    root = Path(workspace)
+    if not root.is_dir():
+        return
+    state = root / ".subagent"
+    with suppress(FileExistsError):
+        state.mkdir(exist_ok=True)
+    if state.is_symlink() or not state.is_dir():
+        raise ValueError(f"{state} must be a real directory, not a link or a file")
+
+
 def agent_profile_kwargs(
     *, session_root: Path, agent_id: str, approval_socket: str, base_url: str | None,
     write_roots: Sequence[str], write_deny: Sequence[str] = (),
@@ -395,6 +407,21 @@ def agent_profile_kwargs(
         # Codex reads hook trust and project config from <workspace>/.codex
         # (N6, with --dangerously-bypass-hook-trust): no child may write it.
         common_deny.append(str(Path(workspace) / ".codex"))
+        # SV-95: the project config layer. The deny also pins `.subagent`
+        # itself, so it is created here, before the child, as a real directory
+        # the child can still write its report files into.
+        prepare_workspace_state_dir(workspace)
+        common_deny.append(str(Path(workspace) / ".subagent" / "config.toml"))
+        # An owner layer (the user config, $SUBAGENT_CONFIG) the owner keeps
+        # inside this workspace: the child must not rewrite it either.
+        from .config import check_single_link, kernel_path, owner_layers_inside
+
+        layer = Path(workspace) / ".subagent" / "config.toml"
+        common_deny.append(str(kernel_path(layer)))
+        owners = owner_layers_inside(
+            workspace, [*write_roots, *write_allow_exact, *write_allow_subpaths])
+        common_deny.extend(owners)
+        check_single_link([layer, *owners])
     socket_deny = approval_socket_write_deny(
         approval_socket, [*write_roots, *write_allow_subpaths, *write_allow_exact],
     )

@@ -142,6 +142,9 @@ class _Item:
     sha256: str
     size: int
     link: str | None = None
+    # When set, the source is reopened through this root with O_NOFOLLOW on
+    # every path component instead of trusting item.source as a path.
+    source_root: str | None = None
 
 
 def _excluded(rel: str, name: str, patterns: Sequence[str]) -> bool:
@@ -169,28 +172,32 @@ def _inside(root: str, target: str) -> bool:
         return False
 
 
-def _scan_file(path: str, rel: str, max_bytes: int | None = None) -> tuple[str, int]:
+def _scan_fd(fd: int, rel: str, max_bytes: int | None = None) -> tuple[str, int]:
     digest = hashlib.sha256()
     total = 0
     tail = b""
+    while True:
+        chunk = os.read(fd, 1 << 20)
+        if not chunk:
+            break
+        total += len(chunk)
+        if max_bytes is not None and total > max_bytes:
+            raise QuotaExceeded(f"staging quota exceeded at {rel}")
+        digest.update(chunk)
+        probe = tail + chunk
+        if any(pattern.search(probe) for pattern in _SECRET_PATTERNS):
+            raise SecretFound(rel)
+        tail = probe[-128:]
+    return digest.hexdigest(), total
+
+
+def _scan_file(path: str, rel: str, max_bytes: int | None = None) -> tuple[str, int]:
     flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
     fd = os.open(path, flags)
     try:
-        while True:
-            chunk = os.read(fd, 1 << 20)
-            if not chunk:
-                break
-            total += len(chunk)
-            if max_bytes is not None and total > max_bytes:
-                raise QuotaExceeded(f"staging quota exceeded at {rel}")
-            digest.update(chunk)
-            probe = tail + chunk
-            if any(pattern.search(probe) for pattern in _SECRET_PATTERNS):
-                raise SecretFound(rel)
-            tail = probe[-128:]
+        return _scan_fd(fd, rel, max_bytes)
     finally:
         os.close(fd)
-    return digest.hexdigest(), total
 
 
 def _excluded_inodes(src: Path, patterns: Sequence[str]) -> set[tuple[int, int]]:
@@ -285,7 +292,19 @@ def _copy_items(items: Sequence[_Item], dst: Path) -> None:
         if item.kind == "symlink":
             os.symlink(item.link or "", target)
             continue
-        source_fd = os.open(item.source, os.O_RDONLY | nofollow)
+        if item.source_root is not None:
+            try:
+                root_fd = os.open(item.source_root, _DIR_FLAGS)
+            except OSError as exc:
+                raise StagingError(f"cannot open source root for {item.rel}") from exc
+            try:
+                source_fd = _open_selected_file(root_fd, item.rel)
+            finally:
+                os.close(root_fd)
+            if source_fd is None:
+                raise StagingError(f"cannot open staged source {item.rel}")
+        else:
+            source_fd = os.open(item.source, os.O_RDONLY | nofollow)
         try:
             dest_fd = os.open(
                 target,
@@ -322,7 +341,12 @@ def _git_paths(src: Path, *args: str) -> list[str]:
     }
     try:
         result = subprocess.run(
-            ["git", "-C", str(src), *args],
+            [
+                "git",
+                "-c", "core.fsmonitor=false",
+                "-c", "core.hooksPath=/dev/null",
+                "-C", str(src), *args,
+            ],
             capture_output=True,
             env=env,
             check=False,
@@ -372,46 +396,110 @@ def _tracked_selection(src: Path, allow: Sequence[str]) -> list[str]:
     return [*tracked, *extra]
 
 
+def _open_selected_file(root_fd: int, rel: str) -> int | None:
+    """Open *rel* below *root_fd*, refusing any symlink in any component."""
+    parts = rel.split("/")
+    try:
+        parent_fd = _open_parent(root_fd, parts, create=False)
+    except OSError:
+        return None
+    try:
+        fd = os.open(
+            parts[-1],
+            os.O_RDONLY | _NOFOLLOW | os.O_NONBLOCK,
+            dir_fd=parent_fd,
+        )
+    except OSError:
+        return None
+    finally:
+        os.close(parent_fd)
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            os.close(fd)
+            return None
+    except OSError:
+        os.close(fd)
+        return None
+    return fd
+
+
 def _collect_selected(
     src: Path, rels: Sequence[str], patterns: Sequence[str], quota: int
 ) -> list[_Item]:
     root = os.path.realpath(src)
+    try:
+        root_fd = os.open(root, _DIR_FLAGS)
+    except OSError as exc:
+        raise StagingError(f"cannot open source directory {src}") from exc
     items: list[_Item] = []
     total = 0
-    for rel in sorted(set(rels)):
-        if not _valid_rel(rel):
-            continue
-        name = rel.rsplit("/", 1)[-1]
-        if _own_entry_name(name) or _excluded(rel, name, patterns):
-            continue
-        path = src / rel
-        try:
-            info = os.lstat(path)
-        except OSError:
-            continue
-        if stat.S_ISLNK(info.st_mode):
+    try:
+        for rel in sorted(set(rels)):
+            if not _valid_rel(rel):
+                continue
+            name = rel.rsplit("/", 1)[-1]
+            parts = rel.split("/")
+            if _own_entry_name(name) or any(
+                _excluded("/".join(parts[: index + 1]), parts[index], patterns)
+                for index in range(len(parts))
+            ):
+                continue
             try:
-                target = os.readlink(path)
+                parent_fd = _open_parent(root_fd, parts, create=False)
             except OSError:
+                continue  # a parent is missing, a file, or a symlink
+            target: str | None = None
+            try:
+                try:
+                    info = os.stat(
+                        parts[-1], dir_fd=parent_fd, follow_symlinks=False
+                    )
+                except OSError:
+                    continue
+                if stat.S_ISLNK(info.st_mode):
+                    try:
+                        target = os.readlink(parts[-1], dir_fd=parent_fd)
+                    except OSError:
+                        continue
+            finally:
+                os.close(parent_fd)
+            path = Path(root) / rel
+            if stat.S_ISLNK(info.st_mode):
+                assert target is not None
+                encoded = target.encode("utf-8")
+                if not _inside(root, os.path.realpath(path)):
+                    continue
+                digest = hashlib.sha256(encoded).hexdigest()
+                items.append(
+                    _Item(
+                        rel, str(path), "symlink", info.st_mode,
+                        digest, len(encoded), target, root,
+                    )
+                )
                 continue
-            encoded = target.encode("utf-8")
-            if not _inside(root, os.path.realpath(path)):
+            if not stat.S_ISREG(info.st_mode):
                 continue
-            digest = hashlib.sha256(encoded).hexdigest()
+            fd = _open_selected_file(root_fd, rel)
+            if fd is None:
+                continue
+            try:
+                finfo = os.fstat(fd)
+                if not stat.S_ISREG(finfo.st_mode):
+                    continue
+                remaining = quota - total
+                if finfo.st_size > remaining:
+                    raise QuotaExceeded(f"staging quota exceeded at {rel}")
+                digest, size = _scan_fd(fd, rel, remaining)
+            finally:
+                os.close(fd)
+            total += size
+            if total > quota:
+                raise QuotaExceeded(f"staging quota exceeded at {rel}")
             items.append(
-                _Item(rel, str(path), "symlink", info.st_mode, digest, len(encoded), target)
+                _Item(rel, str(path), "file", finfo.st_mode, digest, size, None, root)
             )
-            continue
-        if not stat.S_ISREG(info.st_mode):
-            continue
-        remaining = quota - total
-        if info.st_size > remaining:
-            raise QuotaExceeded(f"staging quota exceeded at {rel}")
-        digest, size = _scan_file(str(path), rel, remaining)
-        total += size
-        if total > quota:
-            raise QuotaExceeded(f"staging quota exceeded at {rel}")
-        items.append(_Item(rel, str(path), "file", info.st_mode, digest, size))
+    finally:
+        os.close(root_fd)
     return items
 
 
@@ -421,7 +509,7 @@ def copy_in(
     *,
     exclude: Sequence[str] = DEFAULT_EXCLUDES,
     quota_bytes: int = DEFAULT_QUOTA_BYTES,
-    tracked_only: bool = False,
+    tracked_only: bool = True,
     allow: Sequence[str] = (),
 ) -> Manifest:
     if not src.is_dir() or not dst.is_dir():
@@ -435,9 +523,14 @@ def copy_in(
     patterns = tuple(DEFAULT_EXCLUDES) + tuple(exclude)
     try:
         if tracked_only:
-            items = _collect_selected(
-                src, _tracked_selection(src, allow), (".git/", ".subagent/"), quota_bytes
-            )
+            selected = [
+                rel for rel in _tracked_selection(src, allow)
+                if not any(
+                    part.casefold() in (".git", ".subagent")
+                    for part in rel.split("/")
+                )
+            ]
+            items = _collect_selected(src, selected, patterns, quota_bytes)
         else:
             items = _collect(src, patterns, quota_bytes)
         _copy_items(items, dst)
@@ -1316,9 +1409,7 @@ def copy_out(
         if any(part == ".subagent" for part in folded_parts):
             report.refused[rel] = "changes under .subagent are always refused"
             continue
-        if parts[-1].casefold().startswith(".running") or parts[-1].casefold().endswith(
-            ".running"
-        ):
+        if any(part.casefold() == ".running" for part in parts):
             report.refused[rel] = "run marker files are always refused"
             continue
         if item is not None and item.kind == "symlink":

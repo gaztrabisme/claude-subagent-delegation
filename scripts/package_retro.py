@@ -331,6 +331,39 @@ DEFAULT_FINDINGS = REPO_ROOT / "wiki" / "status" / "findings"
 LEDGER_NAME_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
 
 
+class LedgerError(Exception):
+    pass
+
+
+def read_ledger(path: Path) -> list[dict[str, Any]]:
+    """Parse and validate a findings ledger; raise LedgerError naming the bad line."""
+    recs: list[dict[str, Any]] = []
+    for no, line in enumerate(path.read_text(encoding="utf-8", errors="replace").splitlines(), 1):
+        if not line.strip():
+            continue
+        try:
+            rec = json.loads(line)
+        except ValueError as e:
+            raise LedgerError(f"line {no}: not JSON ({e})") from None
+        if not isinstance(rec, dict):
+            raise LedgerError(f"line {no}: not a JSON object")
+        rnd = rec.get("round")
+        if not isinstance(rnd, int) or isinstance(rnd, bool):
+            raise LedgerError(f"line {no}: round must be an integer")
+        if "fixed_class" in rec:
+            if rec["fixed_class"] not in FINDINGS_CLASSES:
+                raise LedgerError(f"line {no}: fixed_class must be one of {FINDINGS_CLASSES}")
+        else:
+            if not isinstance(rec.get("finding"), str) or not rec["finding"].strip():
+                raise LedgerError(f"line {no}: finding must be a non-empty string")
+            if rec.get("class") not in FINDINGS_CLASSES:
+                raise LedgerError(f"line {no}: class must be one of {FINDINGS_CLASSES}")
+            if not isinstance(rec.get("source"), str):
+                raise LedgerError(f"line {no}: source must be a string")
+        recs.append(rec)
+    return recs
+
+
 def tripwire(pkg: str, findings_dir: Path) -> int:
     if not LEDGER_NAME_RE.fullmatch(pkg) or ".." in pkg:
         print(f"tripwire: invalid package name {pkg!r}", file=sys.stderr)
@@ -338,6 +371,11 @@ def tripwire(pkg: str, findings_dir: Path) -> int:
     path = findings_dir / f"{pkg}.jsonl"
     if not path.is_file():
         print(f"tripwire: no ledger at {path}", file=sys.stderr)
+        return 2
+    try:
+        recs = read_ledger(path)
+    except LedgerError as e:
+        print(f"tripwire: malformed ledger {path}: {e}", file=sys.stderr)
         return 2
     reasons: list[str] = []
     if reasons:

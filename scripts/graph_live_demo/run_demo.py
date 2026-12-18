@@ -121,10 +121,14 @@ class Demo:
         doc["budget_usd"] = self.args.budget
         doc["inputs"] = {"provider": self.args.provider, "budget_usd": self.args.budget}
         (self.run_dir / "graph.json").write_text(json.dumps(doc, indent=2), encoding="utf-8")
-        cfg = self.project / ".subagent"
-        cfg.mkdir()
+        # SV-95: these keys are owner-only. They go in an owner layer beside the
+        # project (which the graph's workers write), named by $SUBAGENT_CONFIG.
+        # Registry mode (barred until N3f) keeps the user's own SUBAGENT_CONFIG;
+        # N3f must merge this file into it before that mode can run.
         autostart = "false" if self.fake else "true"
-        (cfg / "config.toml").write_text(
+        self.owner_config = self.run_dir / "owner.toml"
+        self.env.setdefault("SUBAGENT_CONFIG", str(self.owner_config))
+        self.owner_config.write_text(
             f'[core]\nsession_root = {_toml(self.run_dir / "sessions")}\n'
             f'trace = {_toml(self.trace)}\n\n'
             f'[graph]\nstate_dir = {_toml(self.state)}\naddress = {_toml(self.address)}\n'

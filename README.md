@@ -147,7 +147,11 @@ is written without `api_key_env`; loading it warns until you name a key variable
 
 Configuration layers merge in this order: the user config selected by `XDG_CONFIG_HOME` (or the
 standard config directory when unset), `.subagent/config.toml` in the project, then the file named
-by `SUBAGENT_CONFIG`. Later layers override earlier values. API keys belong in environment
+by `SUBAGENT_CONFIG`. Later layers override earlier values. A worker can write its workspace, so
+the project layer may set only `core.transcript_limit`, `core.summary_tokens`,
+`core.chars_per_token`, `loop.test_output_cap`, `loop.parallel_tool_calls` and
+`loop.no_narration`; any other key there stops the load with an error naming it. Keep the rest in
+the user config or in a `SUBAGENT_CONFIG` file outside every workspace. API keys belong in environment
 variables; config stores their names in `api_key_env`, never their values. To check providers and
 configuration, run:
 
@@ -548,7 +552,8 @@ The tools are `graph_validate`, `graph_start`, `graph_status`, `graph_pause`, `g
 
 ### From another project
 
-Put a `[graph]` table in the project's `.subagent/config.toml`:
+Put a `[graph]` table in the user config or the file `SUBAGENT_CONFIG` names (not in the
+project's `.subagent/config.toml`, which may not set it):
 
 ```toml
 [graph]

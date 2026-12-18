@@ -1069,9 +1069,10 @@ def test_review_10_cli_lanes_respects_root_and_project_config(
 
     rc = cli.main(["--root", str(proj), "lanes", "--json"])
     out = capsys.readouterr().out
-    assert rc == 0, f"lanes --root failed (rc={rc}): {out}"
-    data = json.loads(out)
-    assert "proj_lane" in data
+    # SV-95: --root still selects this project's config, and its owner-only
+    # keys are refused by name instead of being run with.
+    assert rc == 1, f"lanes --root loaded owner-only project keys (rc={rc}): {out}"
+    assert "core.workspace is owner-only" in json.loads(out)["error"]
 
 
 # --- Finding 11 (minor): flat_plan spend & native_usage cash_usd ----------------

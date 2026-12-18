@@ -21,8 +21,8 @@ from tests.conftest import default_providers, write_config
 REPO = Path(__file__).resolve().parents[2]
 BASE_COMMIT = "16fa308"
 EXAMPLES = sorted((REPO / "examples").glob("config.*.toml"))
-PROJECT_TABLE = {"core": {"max_agents": 2}, "providers": {"p0": {
-    "driver": "claude", "base_url": "http://127.0.0.1:1", "model": "m", "api_key": "fake-lit"}}}
+# SV-95: a project layer may set only project-safe keys.
+PROJECT_TABLE = {"core": {"summary_tokens": 2}}
 
 
 @pytest.fixture(scope="module")

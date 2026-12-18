@@ -178,6 +178,8 @@ def test_review_a_report_loads_the_project_config_from_its_directory(
     config_path = _agent_config(tmp_path)
     state = root / ".subagent"
     state.mkdir()
+    # SV-95: the project config is found from the directory, and its owner-only
+    # keys are refused by name; the provider and supervisor live in an owner layer.
     (state / "config.toml").write_text(config_path.read_text(encoding="utf-8"),
                                        encoding="utf-8")
     monkeypatch.chdir(root)
@@ -185,6 +187,10 @@ def test_review_a_report_loads_the_project_config_from_its_directory(
     called = []
     monkeypatch.setattr("subagent.report.main", lambda raw: called.append(raw) or 0)
 
+    assert main(["report"]) == 1
+    assert called == []
+    (state / "config.toml").write_text("[core]\nsummary_tokens = 77\n", encoding="utf-8")
+    monkeypatch.setenv(config.CONFIG_ENV, str(config_path))
     assert main(["report"]) == 0
     assert called == [[]]
 
@@ -203,6 +209,11 @@ def test_review_a_subdirectory_command_finds_the_ancestor_project_config(
     monkeypatch.delenv(config.CONFIG_ENV, raising=False)
     _forbid_the_socket(monkeypatch)
 
+    # SV-95: the ancestor's project config is found, and its owner-only keys refused.
+    assert main(["detect"]) != 0
+    assert "owner-only" in capsys.readouterr().err
+    (state / "config.toml").write_text("[core]\nsummary_tokens = 77\n", encoding="utf-8")
+    monkeypatch.setenv(config.CONFIG_ENV, str(config_path))
     assert main(["detect"]) == 0
     assert "test_cmd" in json.loads(capsys.readouterr().out)
 

@@ -7,7 +7,7 @@ import os
 import sys
 import threading
 from collections.abc import Iterator, Sequence
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from contextvars import ContextVar
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -177,6 +177,8 @@ def build_profile(
     read_deny_after_allow: Sequence[str] = (),
     write_allow_devices: bool = False,
     deny_ipc_escapes: bool = False,
+    write_deny_last: Sequence[str] = (),
+    write_deny_before_allow: Sequence[str] = (),
 ) -> str:
     """Restrict writes, deny excluded realpaths, and prevent ancestor renames.
 
@@ -187,6 +189,12 @@ def build_profile(
     except loopback TCP on the listed ports, loopback on any port, and those
     socket paths. `network_deny_ports` is emitted after those allows so a
     specific loopback port (another agent's egress proxy) stays unreachable.
+    `write_deny_last` is emitted after every write allow (`write_allow_exact`,
+    `write_allow_subpaths` included): a path there stays write-denied, with its
+    ancestors pinned, whatever any allow covers (SV-95 owner and project layers).
+    `write_deny_before_allow` names `write_deny` entries that are NOT repeated after the
+    allows, so a `write_allow_exact` file inside one stays writable (the DSH bootstrap
+    file). An entry also in `write_deny_last` is still repeated: protection wins.
     """
     rules = ["(version 1)", "(allow default)"]
     if write_allow is not None:
@@ -245,6 +253,29 @@ def build_profile(
     # parent; it cannot cover the socket file or its direct siblings.
     for path in normalize_paths(write_allow_subpaths):
         rules.append(f'(allow file-write* {_filter(path, "subpath")})')
+    # Later SBPL rules win: these go after every write allow, so no allow list
+    # can re-open a protected path or rename it away.
+    final_paths: dict[str, None] = {}
+    open_to_exact = set(write_deny_before_allow)
+    for raw in (*(r for r in write_deny if r not in open_to_exact), *write_deny_last):
+        resolved = normalize_paths([raw])[0]
+        spelling = os.path.abspath(Path(raw).expanduser())
+        final_paths.update(dict.fromkeys((spelling, resolved)))
+    for path in final_paths:
+        for kind in ("literal", "subpath"):
+            rules.append(f'(deny file-write* {_filter(path, kind)})')
+    final_ancestors = dict.fromkeys(
+        str(parent) for path in final_paths
+        for parent in Path(path).parents if parent != Path("/")
+    )
+    for ancestor in final_ancestors:
+        rules.append(f'(deny file-write* {_filter(ancestor, "literal")})')
+    if write_allow_exact or write_allow_subpaths:
+        # The earlier subtree write denials sit before these allows; repeat them.
+        for path in denied:
+            rules.append(f'(deny file-write* {_filter(path, "subpath")})')
+        for path in read_denied:
+            rules.append(f'(deny file-write* {_filter(path, "literal")})')
     if (network_loopback_ports is not None or network_unix_sockets
             or network_loopback_any or network_deny_ports):
         rules.append("(deny network-outbound)")
@@ -303,6 +334,8 @@ def wrap_argv(
     read_deny_after_allow: Sequence[str] = (),
     write_allow_devices: bool = False,
     deny_ipc_escapes: bool = False,
+    write_deny_last: Sequence[str] = (),
+    write_deny_before_allow: Sequence[str] = (),
 ) -> list[str]:
     """Pass arguments directly to sandbox-exec; never fall back on sandbox failure."""
     network_policy = (
@@ -328,7 +361,9 @@ def wrap_argv(
                       read_deny_subpaths=read_deny_subpaths,
                       read_deny_after_allow=read_deny_after_allow,
                       write_allow_devices=write_allow_devices,
-                      deny_ipc_escapes=deny_ipc_escapes),
+                      deny_ipc_escapes=deny_ipc_escapes,
+                      write_deny_last=write_deny_last,
+                      write_deny_before_allow=write_deny_before_allow),
         *argv,
     ]
 
@@ -362,12 +397,28 @@ def check_write_roots(
             )
 
 
+def prepare_workspace_state_dir(workspace: str | Path) -> None:
+    """Make `<workspace>/.subagent` a real directory; refuse a link or a file there."""
+    root = Path(workspace)
+    if not root.is_dir():
+        return
+    state = root / ".subagent"
+    try:
+        with suppress(FileExistsError):
+            state.mkdir(exist_ok=True)
+    except OSError as exc:
+        raise ValueError(f"workspace {root}: cannot create .subagent: {exc}") from exc
+    if state.is_symlink() or not state.is_dir():
+        raise ValueError(f"{state} must be a real directory, not a link or a file")
+
+
 def agent_profile_kwargs(
     *, session_root: Path, agent_id: str, approval_socket: str, base_url: str | None,
     write_roots: Sequence[str], write_deny: Sequence[str] = (),
     read_allow: Sequence[str] = (), read_metadata_allow: Sequence[str] = (),
     write_allow_exact: Sequence[str] = (), write_allow_subpaths: Sequence[str] = (),
     workspace: str | Path | None = None, driver: str | None = None,
+    write_deny_before_allow: Sequence[str] = (),
 ) -> dict:
     """`wrap_argv` keywords for a hook driver's one A9 profile.
 
@@ -395,6 +446,21 @@ def agent_profile_kwargs(
         # Codex reads hook trust and project config from <workspace>/.codex
         # (N6, with --dangerously-bypass-hook-trust): no child may write it.
         common_deny.append(str(Path(workspace) / ".codex"))
+        # SV-95: the project config layer. The deny also pins `.subagent`
+        # itself, so it is created here, before the child, as a real directory
+        # the child can still write its report files into.
+        prepare_workspace_state_dir(workspace)
+        common_deny.append(str(Path(workspace) / ".subagent" / "config.toml"))
+        # An owner layer (the user config, $SUBAGENT_CONFIG) the owner keeps
+        # inside this workspace: the child must not rewrite it either.
+        from .config import check_single_link, kernel_path, owner_layers_inside
+
+        layer = Path(workspace) / ".subagent" / "config.toml"
+        common_deny.append(str(kernel_path(layer)))
+        owners = owner_layers_inside(
+            workspace, [*write_roots, *write_allow_exact, *write_allow_subpaths])
+        common_deny.extend(owners)
+        check_single_link([layer, *owners])
     socket_deny = approval_socket_write_deny(
         approval_socket, [*write_roots, *write_allow_subpaths, *write_allow_exact],
     )
@@ -404,6 +470,10 @@ def agent_profile_kwargs(
         # The per-run supervisor locks live here; no worker may touch them.
         "write_deny": [*write_deny, *common_deny, socket_deny,
                        str((Path(session_root) / "runs").resolve())],
+        # SV-95: emitted after every write allow, so an allow list can never
+        # re-open the approval key, `.codex` or a config layer.
+        "write_deny_last": list(common_deny),
+        "write_deny_before_allow": list(write_deny_before_allow),
         "read_allow": list(read_allow),
         # Path resolution through agents/ to this agent's own directory needs
         # the directory's metadata, not a listing of its siblings.

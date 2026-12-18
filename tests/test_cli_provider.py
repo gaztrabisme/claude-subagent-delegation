@@ -59,15 +59,15 @@ def test_provider_add_unknown_preset_exits_two(tmp_path, monkeypatch, capsys):
     assert path.read_text(encoding="utf-8") == ""
 
 
-def test_provider_add_project_writes_project_config(tmp_path, monkeypatch):
+def test_provider_add_project_is_refused(tmp_path, monkeypatch):
+    # SV-95: providers are owner-only; a project config cannot hold them.
     user = _user_config(monkeypatch, tmp_path, "[core]\nrun_timeout = 700\n")
     root = tmp_path / "project"
     root.mkdir()
     assert main(["--root", str(root), "provider", "add", "local-copy", "--from", "omlx",
-                 "--project"]) == 0
+                 "--project"]) == 1
 
-    project = tomllib.loads((root / ".subagent" / "config.toml").read_text(encoding="utf-8"))
-    assert project["providers"]["local-copy"]["local"] is True
+    assert not (root / ".subagent" / "config.toml").exists()
     assert tomllib.loads(user.read_text(encoding="utf-8")) == {"core": {"run_timeout": 700}}
 
 

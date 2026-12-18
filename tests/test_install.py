@@ -362,10 +362,11 @@ def test_review_b2_installer_skill_sources_are_packaged():
         assert packaged.read_text(encoding="utf-8") == source.read_text(encoding="utf-8")
 
 
-def test_install_default_timeout_uses_project_run_timeout(tmp_path):
+def test_install_default_timeout_refuses_project_run_timeout(tmp_path):
+    # SV-95: run_timeout is a budget, owner-only; a project config cannot set it.
     target = tmp_path / "target"
     (target / ".subagent").mkdir(parents=True)
     (target / ".subagent/config.toml").write_text("[core]\nrun_timeout = 240\n")
 
-    assert cli.main(["install", "--for", "claude", "--target-dir", str(target)]) == 0
-    assert _json_config(target)["mcpServers"]["subagent"]["timeout"] == 240_000
+    assert cli.main(["install", "--for", "claude", "--target-dir", str(target)]) == 1
+    assert not (target / ".mcp.json").exists()

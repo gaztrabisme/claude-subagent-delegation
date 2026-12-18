@@ -779,6 +779,8 @@ class DshProvider:
             read_allow=read_allow,
             read_metadata_allow=read_metadata_allow,
             write_allow_exact=[str(headless_cordis)],
+            # The one file DSH rewrites inside the denied profiles/ tree.
+            write_deny_before_allow=[str(dsh_home / "profiles")],
             write_allow_subpaths=[str(agent_tmp)],
             workspace=cwd,
             driver=DRIVER_DSH,

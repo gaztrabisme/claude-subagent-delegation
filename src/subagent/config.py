@@ -14,9 +14,11 @@ providers: a config with no `[providers]` table can run nothing.
 
 from __future__ import annotations
 
+import errno
 import itertools
 import json
 import logging
+import math
 import os
 import pwd
 import shlex
@@ -25,7 +27,7 @@ import sys
 import tempfile
 import tomllib
 from collections.abc import Iterator, Mapping, Sequence
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -208,15 +210,256 @@ def _merge(base: dict[str, Any], over: Mapping[str, Any]) -> dict[str, Any]:
     return out
 
 
-def _read(path: Path) -> dict[str, Any]:
+# SV-95: a project layer (`<root>/.subagent/config.toml`) lies in a workspace a
+# worker can write, so it may set only these keys, by dotted path. Every other
+# key, including any key this server does not know yet, is owner-only: it runs a
+# command, picks a binary, endpoint, environment, path, sandbox or guard
+# behaviour, budget, credential or the test lock. An owner-only key in a project
+# layer is refused, never ignored.
+PROJECT_SAFE_KEYS = frozenset({
+    "core.transcript_limit",
+    "core.summary_tokens",
+    "core.chars_per_token",
+    "loop.test_output_cap",
+    "loop.parallel_tool_calls",
+    "loop.no_narration",
+})
+_PROJECT_SAFE_TABLES = frozenset(
+    ".".join(key.split(".")[:n]) for key in PROJECT_SAFE_KEYS
+    for n in range(1, key.count(".") + 1)
+)
+
+
+def is_project_layer(path: str | Path) -> bool:
+    """Whether `path` is a project layer: named `.subagent/config.toml` in any case,
+    by its own spelling or by its real path, whichever layer named it."""
+    raw = Path(path).expanduser()
+    candidates = [raw]
+    with suppress(OSError, RuntimeError):
+        candidates.append(raw.resolve())
+    return any(
+        c.name.casefold() == CONFIG_NAME and c.parent.name.casefold() == PROJECT_DIR
+        for c in candidates
+    )
+
+
+def _key_paths(data: Mapping[str, Any], prefix: tuple[str, ...] = ()) -> Iterator[str]:
+    """Every key a TOML document sets, as a dotted path; an empty table is one too."""
+    for key, value in data.items():
+        parts = (*prefix, str(key))
+        if isinstance(value, Mapping) and value:
+            yield from _key_paths(value, parts)
+        else:
+            yield ".".join(parts)
+
+
+def check_project_layer(data: Mapping[str, Any], path: str | Path) -> None:
+    """Raise ConfigError naming the first owner-only key a project layer sets."""
+    for dotted in _key_paths(data):
+        if dotted in PROJECT_SAFE_KEYS or dotted in _PROJECT_SAFE_TABLES:
+            continue
+        raise ConfigError(
+            f"{path}: {dotted} is owner-only and cannot be set in a project config "
+            f"({PROJECT_DIR}/{CONFIG_NAME}); a worker can write that file. Move it to "
+            f"the user config or the file ${CONFIG_ENV} names, outside every workspace"
+        )
+
+
+def kernel_path(path: str | Path) -> Path:
+    """The path the kernel, and so Seatbelt, sees: symlinks, `/tmp`, firmlinks
+    (`/System/Volumes/Data/...`) and letter case resolved. For a path that does not
+    exist yet, its nearest existing ancestor is resolved and the rest appended."""
     try:
-        text = path.read_text(encoding="utf-8")
-    except (OSError, ValueError):
-        return {}
+        p = Path(path).expanduser().resolve()
+    except (OSError, RuntimeError) as exc:  # a symlink loop, or an unreadable parent
+        raise ValueError(f"{path}: cannot be resolved ({exc}); remove the symlink loop") from exc
+    rest: list[str] = []
+    while True:
+        try:
+            os.lstat(p)  # existence only: never open the path itself (SV-95 privacy)
+        except OSError as exc:
+            if exc.errno not in (errno.ENOENT, errno.ENOTDIR):
+                # Unreadable (EACCES, ...): climbing would keep this spelling's case.
+                raise ValueError(f"{path}: cannot be resolved ({exc}); fix its permissions") from exc
+            if p.parent == p:
+                return Path(path).expanduser().resolve()
+            rest.append(p.name)
+            p = p.parent
+            continue
+        return Path(_kernel_existing(p), *reversed(rest))
+
+
+def _kernel_existing(p: Path) -> str:
+    """Kernel spelling of an existing, symlink-free path. On macOS the PARENT is
+    opened for F_GETPATH (firmlinks, case of the directories above) and the last
+    name is matched against the parent's listing for its on-disk case, so `p`
+    itself is never opened: it may be a privacy-watched state directory (SV-95)."""
+    if sys.platform != "darwin":
+        return os.path.realpath(p)
+    import fcntl
+    import unicodedata
+
+    def getpath(target: Path) -> str:
+        fd = os.open(target, os.O_RDONLY | os.O_NONBLOCK)
+        try:
+            return fcntl.fcntl(fd, fcntl.F_GETPATH, b"\0" * 1024).rstrip(b"\0").decode()
+        finally:
+            os.close(fd)
+
+    parent = p.parent
+    if parent != p:
+        try:
+            names = os.listdir(parent)
+            fold = lambda n: unicodedata.normalize("NFC", n).casefold()  # noqa: E731
+            hits = [n for n in names if n == p.name] or [
+                n for n in names if fold(n) == fold(p.name)]
+            if len(hits) == 1:
+                return str(Path(getpath(parent), hits[0]))
+        except OSError:
+            pass
+    # Root, an unreadable parent, or an ambiguous name: resolve through p itself.
+    try:
+        return getpath(p)
+    except OSError as exc:
+        raise ValueError(f"{p}: cannot be resolved ({exc}); fix its permissions") from exc
+
+
+def _inside(path: Path, root: Path) -> bool:
+    a, b = str(path).casefold(), str(root).casefold().rstrip("/")
+    return a == b or a.startswith(b + "/")
+
+
+def owner_layers_inside(workspace: str | Path, write_roots: Sequence[str | Path] = ()) -> list[str]:
+    """Every owner config layer path inside `workspace` or another write root, by
+    spelling or kernel path, whether or not the file exists yet (a worker could
+    create it). Both spellings are returned so the profile denies the one the
+    kernel sees (SV-95)."""
+    roots = [kernel_path(r) for r in (workspace, *write_roots)]
+    roots += [Path(r).expanduser().absolute() for r in (workspace, *write_roots)]
+    found: list[str] = []
+    for layer in config_paths():
+        if is_project_layer(layer):
+            continue
+        spelling = Path(layer).expanduser().absolute()
+        real = kernel_path(spelling)
+        if any(_inside(c, r) for c in (spelling, real) for r in roots):
+            found.extend(s for s in (str(spelling), str(real)) if s not in found)
+    return found
+
+
+def check_single_link(paths: Sequence[str | Path]) -> None:
+    """Refuse a config layer with another hard link: a path deny cannot cover a name
+    the worker made earlier (SV-95)."""
+    for path in paths:
+        try:
+            links = os.stat(path).st_nlink
+        except OSError:
+            continue
+        if links > 1:
+            raise ValueError(f"{path} has {links} hard links; remove the others before a run")
+
+
+MAX_CONFIG_DEPTH = 32
+
+
+def check_depth(data: Any, path: str | Path) -> None:
+    """Refuse a document nested deeper than MAX_CONFIG_DEPTH, walking without recursion:
+    a deep table or array would otherwise crash the recursive walkers (SV-95)."""
+    stack = [(data, 0)]
+    while stack:
+        node, depth = stack.pop()
+        if depth > MAX_CONFIG_DEPTH:
+            raise ConfigError(f"{path}: nested deeper than {MAX_CONFIG_DEPTH} levels")
+        children = (
+            node.values() if isinstance(node, Mapping)
+            else node if isinstance(node, list) else ()
+        )
+        stack.extend((child, depth + 1) for child in children)
+
+
+def parse_toml(text: str, path: str | Path) -> dict[str, Any]:
+    """tomllib.loads that raises only ConfigError, deep nesting included."""
     try:
         return tomllib.loads(text)
-    except tomllib.TOMLDecodeError as exc:
+    except (tomllib.TOMLDecodeError, RecursionError) as exc:
+        if isinstance(exc, RecursionError):
+            raise ConfigError(f"{path}: nested too deeply to parse") from exc
         raise ConfigError(f"{path}: {exc}") from exc
+
+
+def _layer(path: Path, data: dict[str, Any]) -> dict[str, Any]:
+    check_depth(data, path)
+    if is_project_layer(path):
+        check_project_layer(data, path)
+    return data
+
+
+MAX_CONFIG_BYTES = 1 << 20
+
+
+_FIRMLINKS = frozenset({"/tmp", "/var", "/etc"})
+
+
+def check_owner_layer(path: Path) -> bool:
+    """Admit an owner layer by its path (SV-95): no symlink component below HOME (below / for
+    a path outside HOME; the /tmp, /var, /etc firmlinks excepted), a parent directory that is
+    ours and not group/world-writable. A layer inside the workspace is not refused here: the
+    sandbox deny (owner_layers_inside) covers it by every spelling. False means plain
+    absence; anything else wrong raises ConfigError."""
+    p = Path(path).expanduser()
+    p = p if p.is_absolute() else Path.cwd() / p
+    if ".." in p.parts:
+        raise ConfigError(f"{path}: refused: a '..' component hides which link is followed")
+    home = Path.home()
+    base = home if p.is_relative_to(home) else Path("/")
+    cur = base
+    for part in p.relative_to(base).parts:
+        cur = cur / part
+        try:
+            linked = stat.S_ISLNK(os.lstat(cur).st_mode)
+        except (FileNotFoundError, NotADirectoryError):
+            return False
+        except OSError as exc:
+            raise ConfigError(f"{path}: refused: {cur} cannot be inspected: {exc}") from exc
+        if linked and not (str(cur) in _FIRMLINKS and os.path.realpath(cur) == "/private" + str(cur)):
+            raise ConfigError(f"{path}: refused: {cur} is a symlink")
+    parent = os.stat(p.parent)
+    if parent.st_uid != os.getuid() or parent.st_mode & 0o022:
+        raise ConfigError(f"{path}: refused: its directory is not ours or is group/world-writable")
+    return True
+
+
+def _read(path: Path) -> dict[str, Any]:
+    owner = not is_project_layer(path)
+    if owner and not check_owner_layer(path):
+        return {}
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | (os.O_NOFOLLOW if owner else 0))
+    except (FileNotFoundError, NotADirectoryError):
+        return {}
+    except OSError as exc:
+        raise ConfigError(f"{path}: cannot be read: {exc}") from exc
+    try:
+        # fdopen refuses a directory with IsADirectoryError, so check the type first.
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode):
+            raise ConfigError(f"{path}: not a regular file")
+        if owner and (info.st_uid != os.getuid() or info.st_mode & 0o022):
+            raise ConfigError(f"{path}: refused: not ours or group/world-writable")
+        fh = os.fdopen(fd, "rb")
+    except BaseException:
+        os.close(fd)
+        raise
+    with fh:
+        raw = fh.read(MAX_CONFIG_BYTES + 1)
+    if len(raw) > MAX_CONFIG_BYTES:
+        raise ConfigError(f"{path}: larger than {MAX_CONFIG_BYTES} bytes")
+    try:
+        text = raw.decode("utf-8")
+    except ValueError as exc:
+        # A layer that exists but cannot be decoded must not read as absent.
+        raise ConfigError(f"{path}: not valid UTF-8: {exc}") from exc
+    return _layer(path, parse_toml(text, path))
 
 
 def config_paths(project_root: Path | None = None, extra: Path | None = None) -> list[Path]:
@@ -238,8 +481,8 @@ def read_config(project_root: Path | None = None, extra: Path | None = None) -> 
     """The merged config table from every layer that exists."""
     data: dict[str, Any] = {}
     for path in config_paths(project_root, extra):
-        if path.exists():
-            data = _merge(data, _read(path))
+        # No exists() gate: it reads a loop or an unreadable ancestor as absent.
+        data = _merge(data, _read(path))
     return data
 
 
@@ -278,6 +521,12 @@ def _num(table: Mapping[str, Any], key: str, default: float | None,
         return None
     if isinstance(raw, bool) or not isinstance(raw, (int, float)):
         raise ConfigError(f"{key} must be a number, got {raw!r}")
+    try:
+        finite = math.isfinite(raw) and math.isfinite(float(raw))
+    except OverflowError:
+        finite = False
+    if not finite:
+        raise ConfigError(f"{key} must be a finite number, got {raw!r}")
     if positive and raw <= 0:
         raise ConfigError(f"{key} must be positive, got {raw!r}")
     if not positive and raw < 0:
@@ -1012,13 +1261,15 @@ def load_paths(
             if blob is None:
                 continue
             try:
-                data = _merge(data, tomllib.loads(blob.decode("utf-8")))
-            except (UnicodeDecodeError, tomllib.TOMLDecodeError) as exc:
+                text = blob.decode("utf-8")
+            except UnicodeDecodeError as exc:
                 raise ConfigError(f"{path}: {exc}") from exc
+            parsed = parse_toml(text, path)
+            data = _merge(data, _layer(Path(path), parsed))
     else:
         for path in paths:
-            if path.exists():
-                data = _merge(data, _read(path))
+            # No exists() gate: it reads a loop or an unreadable ancestor as absent.
+            data = _merge(data, _read(path))
     core = _table(data, "core")
     guard = _table(data, "guard")
     telemetry = _table(data, "telemetry")

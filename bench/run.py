@@ -263,15 +263,19 @@ def toml_dump(data: dict) -> str:
 
 
 def write_cell_config(source: Path, cell: Path, session_root: Path) -> Path:
-    """Write the cell config where the project-root loader discovers it."""
+    """Write the cell config beside the cell, never inside it.
+
+    The cell is the orchestrator's workspace, which its workers can write, and the
+    config sets owner-only keys (SV-95). It reaches the orchestrator through
+    $SUBAGENT_CONFIG only.
+    """
     data = tomllib.loads(source.read_text(encoding="utf-8"))
     core = data.get("core")
     if not isinstance(core, dict):
         core = {}
         data["core"] = core
     core["session_root"] = str(session_root)
-    path = cell / ".subagent" / "config.toml"
-    path.parent.mkdir(parents=True, exist_ok=True)
+    path = cell.with_name(f"{cell.name}.subagent.toml")
     path.write_text(toml_dump(data), encoding="utf-8")
     return path
 

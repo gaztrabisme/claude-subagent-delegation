@@ -53,7 +53,8 @@ If the command fails, its output is not valid JSON, `loop_auto` is missing, or i
    - Overrides: `force` in the request always delegates; "do it yourself" never does.
 
 1. **Detect**: `DELEGATE detect` (test command, protected test files, git). If detection is wrong,
-   set `test_cmd` / `test_globs` in the project's `.subagent/config.toml` (`[loop]` table). Install
+   set `test_cmd` / `test_globs` (`[loop]` table) in the user config or a `$SUBAGENT_CONFIG` file
+   outside the workspace; the project's `.subagent/config.toml` may not set them. Install
    the test framework first if needed (e.g. `npm install`).
 2. **Plan**: write `.subagent/PLAN.md`: goal, files, public interfaces (signatures, types),
    behavior, edge cases, constraints. Be concrete: the worker cannot ask questions.
@@ -144,6 +145,9 @@ returns on its own and you retry with `--continue --feedback-file`, and run `DEL
 
 Config files are layered, each overriding the one before: `~/.config/subagent/config.toml`
 (all projects), then `<project>/.subagent/config.toml`, then the file `$SUBAGENT_CONFIG` names.
+The project file may set only display and prompt keys (`core.transcript_limit`,
+`core.summary_tokens`, `core.chars_per_token`, `loop.test_output_cap`,
+`loop.parallel_tool_calls`, `loop.no_narration`); anything else there is refused.
 Run `DELEGATE init` to write a starter config from the examples in `examples/` (it prints the
 `export NAME=...` lines for any key that is not yet in the environment), and `DELEGATE doctor`
 to check each configured provider against this machine.

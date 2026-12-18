@@ -36,7 +36,12 @@ def _project_root(args: argparse.Namespace) -> Path:
 
 def _destination(args: argparse.Namespace, root: Path) -> Path:
     if args.project:
-        return root / config.PROJECT_DIR / config.CONFIG_NAME
+        # SV-95: providers and the default provider are owner-only keys.
+        raise ConfigError(
+            "--project is refused: providers and default_provider are owner-only and "
+            f"cannot live in {config.PROJECT_DIR}/{config.CONFIG_NAME}; omit --project "
+            "to write the user config"
+        )
     return _cli()._dest_path(None)
 
 

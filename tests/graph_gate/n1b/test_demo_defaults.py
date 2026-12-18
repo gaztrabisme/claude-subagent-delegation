@@ -52,5 +52,7 @@ def test_fake_mode_config_does_not_autostart(tmp_path):
     demo.state = run_dir / "graph-state"
     demo.trace = run_dir / "trace.jsonl"
     demo.setup()
-    text = (demo.project / ".subagent" / "config.toml").read_text(encoding="utf-8")
+    # SV-95: the demo's owner-only keys live beside the project, not inside it.
+    assert not (demo.project / ".subagent" / "config.toml").exists()
+    text = demo.owner_config.read_text(encoding="utf-8")
     assert tomllib.loads(text)["graph"]["autostart"] is False

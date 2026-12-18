@@ -230,7 +230,7 @@ def test_sv95_oversize_layer_is_refused_and_a_large_valid_one_loads(tmp_path):
     assert out.returncode == 3 and "larger" in out.stdout
 
 
-def test_sv95_control_regular_layers_and_symlinked_owner_layer_still_load(tmp_path, monkeypatch):
+def test_sv95_control_regular_layers_load_and_a_symlinked_owner_layer_is_refused(tmp_path, monkeypatch):
     real = tmp_path / "dotfiles" / "subagent.toml"
     real.parent.mkdir()
     real.write_text("[core]\nmax_steps = 7\n")
@@ -239,6 +239,11 @@ def test_sv95_control_regular_layers_and_symlinked_owner_layer_still_load(tmp_pa
     (xdg / "subagent" / "config.toml").symlink_to(real)
     monkeypatch.setenv("XDG_CONFIG_HOME", str(xdg))
     monkeypatch.delenv(config.CONFIG_ENV, raising=False)
+    with pytest.raises(ConfigError, match="symlink"):
+        config.read_config()
+    (xdg / "subagent" / "config.toml").unlink()
+    (xdg / "subagent" / "config.toml").write_text("[core]\nmax_steps = 7\n")
+    os.chmod(xdg / "subagent" / "config.toml", 0o600)
     assert config.read_config()["core"]["max_steps"] == 7
     root = tmp_path / "p"
     (root / ".subagent").mkdir(parents=True)

@@ -271,20 +271,20 @@ def test_the_cell_config_overrides_session_root(tmp_path, monkeypatch):
     assert subconfig.load().session_root == (tmp_path / "sessions").resolve()
 
 
-def test_cell_session_root_is_discovered_from_project_config_without_env(tmp_path, monkeypatch):
-    """A Codex tool shell can find the cell config from the project root alone."""
+def test_cell_config_lives_outside_the_cell(tmp_path, monkeypatch):
+    """SV-95: the cell is a workspace; its owner-only config must not be inside it."""
     source = ROOT / "examples" / "config.glm.toml"
     cell = tmp_path / "cell"
     cell.mkdir()
     sessions = cell / "sessions"
-    run.write_cell_config(source, cell, sessions)
+    path = run.write_cell_config(source, cell, sessions)
 
-    monkeypatch.delenv("SUBAGENT_CONFIG", raising=False)
+    assert not path.resolve().is_relative_to(cell.resolve())
+    assert not (cell / ".subagent" / "config.toml").exists()
+    monkeypatch.setenv("SUBAGENT_CONFIG", str(path))
     from subagent import config as subconfig
 
-    loaded = subconfig.load(project_root=cell)
-    assert (cell / ".subagent" / "config.toml").is_file()
-    assert loaded.session_root == sessions.resolve()
+    assert subconfig.load(project_root=cell).session_root == sessions.resolve()
 
 
 def test_toml_dump_round_trips_the_shapes_a_bench_config_has():
@@ -382,7 +382,7 @@ def test_a_cell_gets_the_skill_the_path_and_a_cell_json(tmp_path, monkeypatch):
     # ... and the bench variables, as before.
     assert seen["env"]["SUBAGENT_BENCH_RUN_ID"] == row["cell"]
     assert Path(seen["env"]["SUBAGENT_CONFIG"]).is_file()
-    assert (work / ".subagent" / "config.toml").is_file()
+    assert not Path(seen["env"]["SUBAGENT_CONFIG"]).resolve().is_relative_to(work.resolve())
 
 
 def test_cell_env_leaves_the_path_alone_without_a_venv():

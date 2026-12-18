@@ -263,21 +263,66 @@ def check_project_layer(data: Mapping[str, Any], path: str | Path) -> None:
         )
 
 
-def owner_layers_inside(workspace: str | Path) -> list[str]:
-    """The owner config layers that exist inside `workspace`, by spelling or real path.
+def kernel_path(path: str | Path) -> Path:
+    """The path the kernel, and so Seatbelt, sees: symlinks, `/tmp`, firmlinks
+    (`/System/Volumes/Data/...`) and letter case resolved. For a path that does not
+    exist yet, its nearest existing ancestor is resolved and the rest appended."""
+    p = Path(path).expanduser().resolve()
+    rest: list[str] = []
+    while True:
+        try:
+            fd = os.open(p, os.O_RDONLY | os.O_NONBLOCK)
+        except OSError:
+            if p.parent == p:
+                return Path(path).expanduser().resolve()
+            rest.append(p.name)
+            p = p.parent
+            continue
+        try:
+            if sys.platform == "darwin":
+                import fcntl
 
-    Every layer but a project layer may set owner-only keys, so a worker profile
-    must write-deny each of these (SV-95).
-    """
-    root = Path(workspace).expanduser().resolve()
+                base = fcntl.fcntl(fd, fcntl.F_GETPATH, b"\0" * 1024).rstrip(b"\0").decode()
+            else:
+                base = os.path.realpath(p)
+        finally:
+            os.close(fd)
+        return Path(base, *reversed(rest))
+
+
+def _inside(path: Path, root: Path) -> bool:
+    a, b = str(path).casefold(), str(root).casefold().rstrip("/")
+    return a == b or a.startswith(b + "/")
+
+
+def owner_layers_inside(workspace: str | Path, write_roots: Sequence[str | Path] = ()) -> list[str]:
+    """Every owner config layer path inside `workspace` or another write root, by
+    spelling or kernel path, whether or not the file exists yet (a worker could
+    create it). Both spellings are returned so the profile denies the one the
+    kernel sees (SV-95)."""
+    roots = [kernel_path(r) for r in (workspace, *write_roots)]
+    roots += [Path(r).expanduser().absolute() for r in (workspace, *write_roots)]
     found: list[str] = []
     for layer in config_paths():
-        if is_project_layer(layer) or not layer.exists():
+        if is_project_layer(layer):
             continue
         spelling = Path(layer).expanduser().absolute()
-        if any(c == root or c.is_relative_to(root) for c in (spelling, spelling.resolve())):
-            found.append(str(spelling))
+        real = kernel_path(spelling)
+        if any(_inside(c, r) for c in (spelling, real) for r in roots):
+            found.extend(s for s in (str(spelling), str(real)) if s not in found)
     return found
+
+
+def check_single_link(paths: Sequence[str | Path]) -> None:
+    """Refuse a config layer with another hard link: a path deny cannot cover a name
+    the worker made earlier (SV-95)."""
+    for path in paths:
+        try:
+            links = os.stat(path).st_nlink
+        except OSError:
+            continue
+        if links > 1:
+            raise ValueError(f"{path} has {links} hard links; remove the others before a run")
 
 
 def _layer(path: Path, data: dict[str, Any]) -> dict[str, Any]:
@@ -286,10 +331,24 @@ def _layer(path: Path, data: dict[str, Any]) -> dict[str, Any]:
     return data
 
 
+MAX_CONFIG_BYTES = 1 << 20
+
+
 def _read(path: Path) -> dict[str, Any]:
     try:
-        text = path.read_text(encoding="utf-8")
-    except (OSError, ValueError):
+        fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
+    except OSError:
+        return {}
+    with os.fdopen(fd, "rb") as fh:
+        info = os.fstat(fh.fileno())
+        if not stat.S_ISREG(info.st_mode):
+            raise ConfigError(f"{path}: not a regular file")
+        raw = fh.read(MAX_CONFIG_BYTES + 1)
+    if len(raw) > MAX_CONFIG_BYTES:
+        raise ConfigError(f"{path}: larger than {MAX_CONFIG_BYTES} bytes")
+    try:
+        text = raw.decode("utf-8")
+    except ValueError:
         return {}
     try:
         return _layer(path, tomllib.loads(text))

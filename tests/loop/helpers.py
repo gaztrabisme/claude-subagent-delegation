@@ -100,6 +100,7 @@ class Sandbox(unittest.TestCase):
             "",
             "[providers.fakeclaude]",
             "driver = \"claude\"",
+            "isolation = \"host\"",
             f'binary = "{FAKES / "fake_claude.py"}"',
             "base_url = \"http://127.0.0.1:1\"",
             "api_key = \"fake\"",

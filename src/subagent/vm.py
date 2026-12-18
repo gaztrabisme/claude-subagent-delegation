@@ -176,17 +176,17 @@ def _run_git(cwd: str | Path, *args: str) -> subprocess.CompletedProcess[bytes]:
 def _git_worktree_paths(repo: Path) -> set[Path]:
     """The worktree paths git itself lists for *repo*; empty on any failure."""
     try:
-        result = _run_git(repo, "worktree", "list", "--porcelain")
+        result = _run_git(repo, "worktree", "list", "--porcelain", "-z")
     except OSError:
         return set()
     if result.returncode != 0:
         return set()
     paths: set[Path] = set()
-    for line in result.stdout.decode("utf-8", "surrogateescape").splitlines():
-        if not line.startswith("worktree "):
+    for item in result.stdout.decode("utf-8", "surrogateescape").split("\0"):
+        if not item.startswith("worktree "):
             continue
-        raw = line[len("worktree "):]
-        if not raw:
+        raw = item[len("worktree "):]
+        if not raw or "\n" in raw or "\0" in raw:
             continue
         try:
             paths.add(Path(raw).resolve())

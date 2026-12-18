@@ -1883,7 +1883,7 @@ class AppleContainerBackend:
             manifest = staging.copy_in(
                 vm.worktree,
                 stage,
-                tracked_only=self.worktrees is not None,
+                tracked_only=True,
                 allow=self.config.copy_in_allow,
             )
             gate = self._gate(vm, network=False, canary=False)
@@ -2170,13 +2170,6 @@ class AppleContainerBackend:
             rel for rel in baseline
             if any(staging._glob_match_folded(rel, pattern) for pattern in protected)
         }
-        for directory, dirs, files in os.walk(root, followlinks=False):
-            dirs[:] = [name for name in dirs if name not in (".git", ".subagent")]
-            base = Path(directory)
-            for name in [*files, *(d for d in dirs if (base / d).is_symlink())]:
-                rel = (base / name).relative_to(root).as_posix()
-                if any(staging._glob_match_folded(rel, pattern) for pattern in protected):
-                    candidates.add(rel)
         for rel in sorted(candidates):
             candidate = root / rel
             if candidate.is_symlink():

@@ -51,6 +51,7 @@ from .providers.base import (
     DRIVER_ANTIGRAVITY,
     DRIVER_CODEX,
     DRIVER_DSH,
+    DRIVER_GROK,
     HOOK_GUARD_DRIVERS,
     Process,
     ProviderConfig,
@@ -3560,6 +3561,11 @@ class Registry:
         reason = chosen.unavailable()
         if reason is not None:
             raise RegistryError(reason)
+        if chosen.driver in (DRIVER_CODEX, DRIVER_GROK) and is_container_lane(chosen):
+            raise RegistryError(
+                uncontained_refusal(chosen.driver)
+                or f"the {chosen.driver} driver is refused until it runs in a container lane"
+            )
         return chosen
 
     def create_agent(

@@ -11,6 +11,16 @@ from subagent import cli, config
 
 from ._helpers import providers, seed_runs, write_plan
 
+_ENV: list = []
+
+
+@pytest.fixture(autouse=True)
+def _owner_layer_env(monkeypatch):
+    # SV-95: owner-only keys live in an owner layer, not in <root>/.subagent/config.toml.
+    _ENV[:] = [monkeypatch]
+    yield
+    _ENV.clear()
+
 
 def project(tmp_path: Path, *, envelope: bool = True, percent=None, usd=None, runs_lane="codex"):
     root = tmp_path / "proj"
@@ -27,7 +37,9 @@ def project(tmp_path: Path, *, envelope: bool = True, percent=None, usd=None, ru
         lines += [f"[providers.{name}]"] + [f'{k} = "{v}"' for k, v in table.items()] + [""]
     if envelope:
         lines += ["[envelope]", f'lane_plan = "{plan}"', ""]
-    (root / config.PROJECT_DIR / config.CONFIG_NAME).write_text("\n".join(lines))
+    owner = tmp_path / "owner.toml"
+    owner.write_text("\n".join(lines))
+    _ENV[0].setenv(config.CONFIG_ENV, str(owner))
     (tmp_path / "trace.jsonl").write_text("")
     from subagent.lane_status import LaneStatusStore
 

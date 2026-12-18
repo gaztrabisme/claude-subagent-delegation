@@ -50,6 +50,7 @@ import os
 import re
 import shutil
 import sys
+import subprocess
 import tempfile
 import time
 import urllib.request
@@ -402,8 +403,20 @@ def main(argv: list[str] | None = None) -> int:
         parser.error(f"unknown provider {provider!r}; known providers: "
                      f"{', '.join(sorted(known)) or '(none)'}")
     scratch = Path(tempfile.mkdtemp(prefix=f"subagent-smoke-{provider}-")).resolve()
+    # Container lanes copy back only into a git-listed linked worktree of an
+    # owner-listed repo ([vm] package_repos), so the smoke builds one: a repo
+    # with one commit and a linked worktree "ws".
+    repo = scratch / "repo"
+    repo.mkdir()
+    git = ["git", "-c", "core.fsmonitor=false", "-c", "user.name=smoke",
+           "-c", "user.email=smoke@localhost"]
+    subprocess.run([*git, "init", "-q", str(repo)], check=True)
+    (repo / "README.md").write_text("smoke\n")
+    subprocess.run([*git, "-C", str(repo), "add", "README.md"], check=True)
+    subprocess.run([*git, "-C", str(repo), "commit", "-q", "-m", "smoke"], check=True)
     workspace = scratch / "ws"
-    workspace.mkdir()
+    subprocess.run([*git, "-C", str(repo), "worktree", "add", "-q", "--detach",
+                    str(workspace)], check=True)
     out = (args.out.expanduser().resolve() if args.out else scratch)
     out.mkdir(parents=True, exist_ok=True)
     proxy_log_path = out / PROXY_LOG
@@ -411,7 +424,7 @@ def main(argv: list[str] | None = None) -> int:
 
     # Run-time knobs are config, not environment; sample_seconds is short
     # because the sampler's first row lands at once on a run this size.
-    core = {"workspace": str(workspace), "max_steps": 8, "rate_limit_retries": 1,
+    core = {"workspace": str(repo), "max_steps": 8, "rate_limit_retries": 1,
             "run_timeout": args.timeout, "sample_seconds": 5.0}
     config, overrides = _config_for(args, provider, scratch, core, settings.providers)
     run_settings = (lane_harness.load_settings(config, overrides)
@@ -428,9 +441,10 @@ def main(argv: list[str] | None = None) -> int:
                      if provider == "omlx" else None)
     upstream = _sampling_upstream(provider, cfg_for_proxy)
     proxy = lane_harness.SamplingProxy(upstream, proxy_log_path).start() if upstream else None
+    if overrides is None:
+        overrides = {}
+    overrides.setdefault("vm", {})["package_repos"] = [str(repo)]
     if proxy is not None:
-        if overrides is None:
-            overrides = {}
         overrides.setdefault("providers", {})[provider] = {
             "base_url": _proxy_base_url(proxy, cfg_for_proxy.base_url)}
 

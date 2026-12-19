@@ -38,7 +38,6 @@ PROXY_CAPS = {
 CLAUDE_PATHS = (
     ("POST", r"/v1/messages", {"beta"}),
     ("POST", r"/v1/messages/count_tokens", {"beta"}),
-    ("POST", r"/v1/complete", set()),
     ("GET", r"/v1/models(?:/[^/]+)?", set()),
 )
 

@@ -176,10 +176,39 @@ def parse_model_limits(info: Any) -> dict[str, int | None] | None:
     return limits
 
 
+def adapts_path(name: str, path: str) -> bool:
+    """Whether the adapter list rewrites requests to `path`."""
+    names = [part.strip() for part in name.split(",") if part.strip()]
+    return (
+        bool(names)
+        and all(adapter_name in ADAPTERS for adapter_name in names)
+        and path.split("?", 1)[0] in _ADAPTED_PATHS
+    )
+
+
 def needs_model_limit(name: str, path: str) -> bool:
     """Whether the adapter list needs the model limit on this path (strip_sampling)."""
     names = [part.strip() for part in name.split(",")]
     return STRIP_SAMPLING in names and path.split("?", 1)[0] == _MESSAGES
+
+
+# Unknown model names must not turn into an unbounded stream of /v1/models reads:
+# remember a negative answer briefly and bound refreshes per window.
+MODEL_NEGATIVE_TTL_SECONDS = 60.0
+MODEL_REFRESH_WINDOW_SECONDS = 60.0
+MODEL_REFRESH_MAX = 3
+
+
+def allow_model_refresh(attempts: list[float], now: float) -> bool:
+    """Whether another upstream /v1/models read is allowed now.
+
+    `attempts` holds the monotonic timestamps of recent reads. Expired entries
+    are pruned in place; the caller holds the model-discovery lock.
+    """
+    cutoff = now - MODEL_REFRESH_WINDOW_SECONDS
+    while attempts and attempts[0] <= cutoff:
+        attempts.pop(0)
+    return len(attempts) < MODEL_REFRESH_MAX
 
 
 def blocks_on_error(name: str, path: str) -> bool:
@@ -246,7 +275,8 @@ class AdapterProxy:
         strip_required = STRIP_SAMPLING in names
         cls = http.client.HTTPSConnection if https else http.client.HTTPConnection
         model_limits: dict[str, int | None] = {}
-        model_revision = 0
+        negative_models: dict[str, float] = {}
+        refresh_attempts: list[float] = []
         model_lock = threading.Lock()
         proxy = self
         self.last_activity = time.monotonic()
@@ -275,14 +305,25 @@ class AdapterProxy:
             def _model_limit(self, model: Any) -> int | None:
                 limit = None
                 if isinstance(model, str):
-                    revision = model_revision
                     # Cache hits never wait for discovery of a different model.
-                    if model not in model_limits:
+                    if model in model_limits:
+                        limit = model_limits[model]
+                    elif not (negative_models.get(model, 0.0) > time.monotonic()):
                         with model_lock:
-                            # Share an overlapping attempt even when it failed.
-                            if model not in model_limits and revision == model_revision:
+                            now = time.monotonic()
+                            if model in model_limits:
+                                limit = model_limits[model]
+                            elif not (negative_models.get(model, 0.0) > now) \
+                                    and allow_model_refresh(refresh_attempts, now):
+                                refresh_attempts.append(now)
                                 self._refresh_models()
-                    limit = model_limits.get(model)
+                                limit = model_limits.get(model)
+                                if limit is not None:
+                                    negative_models.pop(model, None)
+                                else:
+                                    negative_models[model] = (
+                                        time.monotonic() + MODEL_NEGATIVE_TTL_SECONDS
+                                    )
                 if limit is None:
                     log.warning("strip_sampling: model %r has no available max_model_len; "
                                 "request blocked",
@@ -290,7 +331,7 @@ class AdapterProxy:
                 return limit
 
             def _refresh_models(self) -> None:
-                nonlocal model_limits, model_revision
+                nonlocal model_limits
                 headers = {k: v for k, v in self.headers.items()
                            if k.lower() in ("authorization", "x-api-key")}
                 conn = cls(host, port, timeout=10)
@@ -305,7 +346,6 @@ class AdapterProxy:
                     pass  # discovery must not prevent forwarding the message
                 finally:
                     conn.close()
-                    model_revision += 1
 
             def _forward(self) -> None:
                 raw = self._body()

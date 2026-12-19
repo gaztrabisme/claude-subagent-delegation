@@ -15,6 +15,7 @@ import re
 import socket
 import ssl
 import threading
+import time
 from collections.abc import Callable, Collection, Sequence
 from dataclasses import dataclass
 from typing import Any
@@ -336,7 +337,8 @@ class _AdapterState:
     def __init__(self, name: str) -> None:
         self.name = name
         self.model_limits: dict[str, int | None] = {}
-        self.revision = 0
+        self.negative_models: dict[str, float] = {}
+        self.refresh_attempts: list[float] = []
         self.lock = threading.Lock()
 
 
@@ -544,21 +546,34 @@ class BridgeProxy:
             if conn is not None:
                 with contextlib.suppress(Exception):
                     conn.close()
-            state.revision += 1
 
     def _model_limit(
         self, route: Route, state: _AdapterState, model: Any
     ) -> int | None:
         limit = None
         if isinstance(model, str):
-            revision = state.revision
             # Cache hits never wait for discovery of a different model.
-            if model not in state.model_limits:
+            if model in state.model_limits:
+                limit = state.model_limits[model]
+            elif not (state.negative_models.get(model, 0.0) > time.monotonic()):
                 with state.lock:
-                    # Share an overlapping attempt even when it failed.
-                    if model not in state.model_limits and revision == state.revision:
+                    now = time.monotonic()
+                    if model in state.model_limits:
+                        limit = state.model_limits[model]
+                    elif not (state.negative_models.get(model, 0.0) > now) \
+                            and request_adapter.allow_model_refresh(
+                                state.refresh_attempts, now
+                            ):
+                        state.refresh_attempts.append(now)
                         self._refresh_model_limits(route, state)
-            limit = state.model_limits.get(model)
+                        limit = state.model_limits.get(model)
+                        if limit is not None:
+                            state.negative_models.pop(model, None)
+                        else:
+                            state.negative_models[model] = (
+                                time.monotonic()
+                                + request_adapter.MODEL_NEGATIVE_TTL_SECONDS
+                            )
         if limit is None:
             _log.warning(
                 "strip_sampling: model %r has no available max_model_len; request blocked",
@@ -757,6 +772,13 @@ class _BridgeHandler(http.server.BaseHTTPRequestHandler):
             self._deny(proxy, 403)
             return
 
+        adapter_state = proxy._adapter_states.get(route.name)
+        if adapter_state is not None and not request_adapter.adapts_path(
+            adapter_state.name, rel_path
+        ):
+            self._deny(proxy, 403)
+            return
+
         if _has_unsupported_content_encoding(self.headers):
             self._deny(proxy, 415)
             return
@@ -779,7 +801,6 @@ class _BridgeHandler(http.server.BaseHTTPRequestHandler):
         else:
             payload, forward_body = None, b""
 
-        adapter_state = proxy._adapter_states.get(route.name)
         if adapter_state is not None and body:
             try:
                 limit = None

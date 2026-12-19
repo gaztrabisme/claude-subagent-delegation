@@ -736,6 +736,13 @@ def _provider(name: str, table: Mapping[str, Any], core: Mapping[str, Any],
     adapter_name = _str(table, "adapter", None)
     if adapter_name and adapter_name.lower() in ("none", "off"):
         adapter_name = None
+    if adapter_name and driver == "antigravity":
+        adapter_names = [part.strip() for part in adapter_name.split(",")]
+        if adapter.STRIP_SAMPLING in adapter_names:
+            raise ConfigError(
+                f"provider {name!r}: adapter strip_sampling is not supported on the "
+                "antigravity driver; its :streamGenerateContent path cannot be adapted"
+            )
     thinking = table.get("thinking")
     if thinking is not None and thinking not in ("off", "low"):
         raise ConfigError(f"provider {name!r} thinking must be 'off' or 'low'")

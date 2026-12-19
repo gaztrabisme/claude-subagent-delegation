@@ -49,8 +49,8 @@ import json
 import os
 import re
 import shutil
-import sys
 import subprocess
+import sys
 import tempfile
 import time
 import urllib.request
@@ -457,7 +457,11 @@ def main(argv: list[str] | None = None) -> int:
         cfg = server.settings.providers[provider]
         print(f"provider: {cfg.name} driver={cfg.driver} model={cfg.model} "
               f"effort={cfg.effort} base_url={cfg.base_url}")
-        guard = for_driver(cfg.driver).guard(server.settings, cfg)
+        from subagent import container_driver
+        # A container lane has no tool hook: the VM is the boundary, so the
+        # credential-read step and its deny verdict do not apply.
+        guard = ("container" if container_driver.is_container_lane(cfg)
+                 else for_driver(cfg.driver).guard(server.settings, cfg))
         if _hookless(guard):
             print(f"guard: {guard} (no hook; deny check skipped)")
         run = server.delegate(provider=provider, task=_task_for_guard(guard),

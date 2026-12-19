@@ -141,7 +141,10 @@ def test_a_weekly_stop_closes_both_antigravity_lanes_until_the_weekly_reset(tmp_
 def test_a_five_hour_stop_closes_the_lane_until_the_five_hour_reset(tmp_path, monkeypatch):
     settings, store = _setup(tmp_path, monkeypatch, Agy(LOW_FIVE))
     snap, _ = _refresh(settings, store)
-    five_reset = datetime.now(UTC) + timedelta(hours=1)
+    # Read the reset from the fixture: LOW_FIVE is built at import, minutes before this runs in a full suite.
+    five_reset = datetime.fromisoformat(
+        next(b for g in LOW_FIVE["command"]["data"]["groups"] if g["name"] == "Gemini Models"
+             for b in g["buckets"] if b["window"] != "weekly")["reset_time"])
     assert snap["gemini"]["state"] == "closed"
     assert "5h" in snap["gemini"]["reason"].lower()
     assert abs((_until(snap["gemini"]) - five_reset).total_seconds()) < 120

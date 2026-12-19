@@ -12,6 +12,7 @@ import pytest
 from subagent.runs import COMPLETED, FAILED, Registry
 from subagent.telemetry.trace import Trace
 from subagent.vm import AppleContainerBackend, IsolationError
+from tests.conftest import git_add_all
 from tests.p2_isolation.conftest import new_slot
 from tests.p3_driver.conftest import LANE, wait
 
@@ -26,6 +27,7 @@ def host(worktree):
     (worktree / "tests" / "test_a.py").write_text(LOCKED)
     (worktree / "deep" / "sub").mkdir(parents=True)
     (worktree / DEEP).write_text("def test_deep():\n    assert False\n")
+    git_add_all(worktree)
     return worktree
 
 

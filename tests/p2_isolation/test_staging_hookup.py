@@ -16,6 +16,7 @@ import pytest
 from subagent.bridge_proxy import BridgeProxy, Route, _source_allowed
 from subagent.staging import CopyOutReport, Manifest, SecretFound, StagingError
 from subagent.vm import AppleContainerBackend, IsolationError
+from tests.conftest import git_add_all
 
 from .conftest import TOKEN, new_slot
 
@@ -63,6 +64,7 @@ def test_transfer_helper_is_networkless_volume_only_and_gone_afterwards(backend,
 def test_copy_in_refuses_a_worktree_holding_a_secret_and_nothing_reaches_the_volume(
         backend, vm, fake, worktree, cfg):
     (worktree / "src" / "oops.py").write_text("KEY = 'AKIAABCDEFGHIJKLMNOP'\n")
+    git_add_all(worktree)
     with pytest.raises(SecretFound):
         backend.copy_in(vm)
     assert list(fake.volume_dir(vm.volume).rglob("*")) == []

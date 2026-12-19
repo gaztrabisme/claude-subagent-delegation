@@ -7,6 +7,8 @@ import os
 
 import pytest
 
+from tests.conftest import git_add_all
+
 from .conftest import assert_normalised, new_slot
 
 A = "print('a')\n"
@@ -100,6 +102,7 @@ def test_colliding_directories_are_keyed_without_a_slash_and_protect_their_child
         backend, worktree, fake):
     (worktree / "lib" / "pkg").mkdir(parents=True)
     (worktree / "lib" / "pkg" / "mod.py").write_text("x = 1\n")
+    git_add_all(worktree)
     vm = new_slot(backend, worktree)
     backend.copy_in(vm)
     report = run(backend, vm, fake, [{"name": "./lib/Pkg/", "type": "dir"}],

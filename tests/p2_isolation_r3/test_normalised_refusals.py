@@ -8,6 +8,7 @@ import pytest
 
 from subagent import staging
 from subagent.vm import IsolationError
+from tests.conftest import git_add_all
 
 from .conftest import assert_normalised, needs_real_tar, new_slot, snapshot
 
@@ -157,6 +158,7 @@ def test_a_baseline_file_over_the_total_cap_survives_the_abort(
         make_backend, worktree, fake, style):
     big = worktree / "src" / "data.bin"
     big.write_bytes(b"\0" * (2 << 20))
+    git_add_all(worktree)
     b = make_backend(copy_out_max_bytes=1 << 20)
     vm = new_slot(b, worktree)
     b.copy_in(vm)

@@ -49,7 +49,7 @@ def _setup(base: Path, files: dict[str, str]):
         for root in (src, dst):
             (root / rel).parent.mkdir(parents=True, exist_ok=True)
             (root / rel).write_text(text)
-    return src, staged, dst, copy_in(src, staged)
+    return src, staged, dst, copy_in(src, staged, tracked_only=False)
 
 
 def _names(root: Path) -> list[str]:
@@ -156,7 +156,7 @@ def test_two_creates_colliding_after_fold_refused(tmp_path: Path, cs_volume: Pat
     (dst / "a.txt").write_text("a\n")
     staged = cs_volume / "staged"
     staged.mkdir()
-    base = copy_in(src, staged)
+    base = copy_in(src, staged, tracked_only=False)
     (staged / "New.py").write_text("one\n")
     (staged / "new.py").write_text("two\n")
     before = _names(dst)
@@ -178,7 +178,7 @@ def test_create_colliding_with_baseline_path_refused(tmp_path: Path, cs_volume: 
         (root / "foo.py").write_text("orig\n")
     staged = cs_volume / "staged"
     staged.mkdir()
-    base = copy_in(src, staged)
+    base = copy_in(src, staged, tracked_only=False)
     (staged / "foo.py").write_text("changed\n")
     (staged / "Foo.py").write_text("other\n")
     before = _names(dst)
@@ -255,7 +255,7 @@ def test_nfc_nfd_creates_colliding_refused(
     (dst / "a.txt").write_text("a\n")
     staged = cs_volume / "staged"
     staged.mkdir()
-    base = copy_in(src, staged)
+    base = copy_in(src, staged, tracked_only=False)
     _stage_both_spellings(staged, monkeypatch)
     before = _names(dst)
     try:

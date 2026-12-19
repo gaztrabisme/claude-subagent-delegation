@@ -13,6 +13,7 @@ from pathlib import Path
 import pytest
 
 from subagent.staging import CopyOutReport, StagingError, copy_in, copy_out
+from tests.conftest import git_add_all, git_init_repo
 
 
 def _fs_insensitive(base: Path) -> bool:
@@ -71,7 +72,7 @@ def _make(base: Path, files: dict[str, str], staged_root: Path | None = None):
         for root in (src, dst):
             (root / rel).parent.mkdir(parents=True, exist_ok=True)
             (root / rel).write_text(text)
-    return staged, dst, copy_in(src, staged)
+    return staged, dst, copy_in(src, staged, tracked_only=False)
 
 
 def _files(root: Path) -> dict[str, str]:
@@ -279,6 +280,8 @@ def test_copy_in_excludes_our_hold_and_tmp_names(tmp_path: Path) -> None:
     for rel in (*ours, *others):
         (src / rel).parent.mkdir(parents=True, exist_ok=True)
         (src / rel).write_text("data " + rel + "\n")
+    git_init_repo(src)
+    git_add_all(src)
     base = copy_in(src, staged)
     staged_files = _files(staged)
     for rel in ours:

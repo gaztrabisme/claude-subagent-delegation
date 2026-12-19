@@ -10,6 +10,7 @@ import os
 import pytest
 
 from subagent.vm import AppleContainerBackend
+from tests.conftest import git_add_all
 from tests.p2_isolation.conftest import new_slot
 
 from .conftest import BIG, needs_real_tar, snapshot
@@ -21,6 +22,7 @@ PROTECTED = ["tests/test_a.py"]
 def big(worktree):
     with open(worktree / "data.bin", "wb") as handle:
         handle.write(b"\x07" * BIG)
+    git_add_all(worktree)
     return worktree / "data.bin"
 
 

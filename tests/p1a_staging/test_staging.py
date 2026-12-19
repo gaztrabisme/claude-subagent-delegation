@@ -16,13 +16,25 @@ from subagent.staging import (
     QuotaExceeded,
     SecretFound,
     StagingError,
-    copy_in,
     copy_out,
 )
+from subagent.staging import (
+    copy_in as _staging_copy_in,
+)
+from tests.conftest import git_add_all, git_init_repo
+
+
+def copy_in(src: Path, dst: Path, **kwargs):
+    """Track every fixture file before the tracked-only copy-in reads the worktree."""
+    if (src / ".git").is_dir():
+        git_add_all(src)
+    return _staging_copy_in(src, dst, **kwargs)
 
 
 def _write(base: Path, rel: str, data: str | bytes = "ok\n") -> Path:
     target = base / rel
+    if rel.split("/")[0] == ".git" and (base / ".git" / "HEAD").exists():
+        return target  # never clobber the real repository's metadata
     target.parent.mkdir(parents=True, exist_ok=True)
     if isinstance(data, bytes):
         target.write_bytes(data)
@@ -36,6 +48,8 @@ def _make_pair(tmp_path: Path) -> tuple[Path, Path]:
     staged = tmp_path / "staged"
     src.mkdir()
     staged.mkdir()
+    git_init_repo(src)
+    (src / ".git" / "config").unlink()
     return src, staged
 
 

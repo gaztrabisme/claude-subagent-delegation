@@ -78,7 +78,7 @@ def _make(base: Path, files: dict[str, str], staged_root: Path | None = None):
         for root in (src, dst):
             (root / rel).parent.mkdir(parents=True, exist_ok=True)
             (root / rel).write_text(text)
-    return staged, dst, copy_in(src, staged)
+    return staged, dst, copy_in(src, staged, tracked_only=False)
 
 
 def _files(root: Path) -> dict[str, str]:

@@ -18,6 +18,12 @@ from subagent.staging import (
     copy_in,
     copy_out,
 )
+from tests.conftest import (
+    git_add_all,
+    git_add_paths,
+    git_init_repo,
+    git_track_placeholder,
+)
 
 _T = TypeVar("_T")
 
@@ -119,7 +125,7 @@ def test_b1_case_insensitive_and_nested_hard_denies(tmp_path: Path) -> None:
 
     dst1, staged1 = _make_pair(tmp_path, "_1")
     _write(dst1, ".git/HEAD", "ref: refs/heads/main\n")
-    baseline1 = copy_in(dst1, staged1)
+    baseline1 = copy_in(dst1, staged1, tracked_only=False)
 
     denied1 = {
         ".GIT/x",
@@ -141,7 +147,7 @@ def test_b1_case_insensitive_and_nested_hard_denies(tmp_path: Path) -> None:
     assert (dst1 / ".git/HEAD").read_text(encoding="utf-8") == "ref: refs/heads/main\n"
 
     dst2, staged2 = _make_pair(tmp_path, "_2")
-    baseline2 = copy_in(dst2, staged2)
+    baseline2 = copy_in(dst2, staged2, tracked_only=False)
     _write(staged2, ".Git/hooks/pre-commit", "#!/bin/sh\necho pwn\n")
     r2 = copy_out(staged2, dst2, baseline2, allowed_write_paths=["**"])
     assert r2.applied == []
@@ -149,7 +155,7 @@ def test_b1_case_insensitive_and_nested_hard_denies(tmp_path: Path) -> None:
     assert not (dst2 / ".Git/hooks/pre-commit").exists()
 
     dst3, staged3 = _make_pair(tmp_path, "_3")
-    baseline3 = copy_in(dst3, staged3)
+    baseline3 = copy_in(dst3, staged3, tracked_only=False)
     for rel in (".GIT/x", "vendor/sub/.git/config", ".SUBAGENT/config.toml"):
         _write(staged3, rel, "pwn\n")
     agent_rel = {"src/claude.md", "docs/Agents.MD", "pkg/.MCP.json"}
@@ -167,7 +173,7 @@ def test_b1_case_insensitive_and_nested_hard_denies(tmp_path: Path) -> None:
 
 def test_b2_hostile_staged_tree_never_crashes_or_blocks(tmp_path: Path) -> None:
     dst, staged = _make_pair(tmp_path)
-    baseline = copy_in(dst, staged)
+    baseline = copy_in(dst, staged, tracked_only=False)
 
     sparse = staged / "sparse.bin"
     sparse.touch()
@@ -217,7 +223,7 @@ def test_b2_hostile_staged_tree_never_crashes_or_blocks(tmp_path: Path) -> None:
 
 def test_b3_report_files_refuse_hardlink_fifo_symlink(tmp_path: Path) -> None:
     dst1, staged1 = _make_pair(tmp_path, "_hlink")
-    baseline1 = copy_in(dst1, staged1)
+    baseline1 = copy_in(dst1, staged1, tracked_only=False)
     decoy1 = _write(staged1, "decoy.json", b'{"verdict": "PASS"}\n')
     (staged1 / ".subagent").mkdir()
     os.link(decoy1, staged1 / ".subagent/result.json")
@@ -228,7 +234,7 @@ def test_b3_report_files_refuse_hardlink_fifo_symlink(tmp_path: Path) -> None:
     assert not (dst1 / ".subagent/result.json").exists()
 
     dst2, staged2 = _make_pair(tmp_path, "_fifo")
-    baseline2 = copy_in(dst2, staged2)
+    baseline2 = copy_in(dst2, staged2, tracked_only=False)
     (staged2 / ".subagent").mkdir()
     os.mkfifo(staged2 / ".subagent/result.json")
     r2 = _run_with_alarm(
@@ -239,7 +245,7 @@ def test_b3_report_files_refuse_hardlink_fifo_symlink(tmp_path: Path) -> None:
     assert not (dst2 / ".subagent/result.json").exists()
 
     dst3, staged3 = _make_pair(tmp_path, "_sym")
-    baseline3 = copy_in(dst3, staged3)
+    baseline3 = copy_in(dst3, staged3, tracked_only=False)
     _write(staged3, "decoy.json", b'{"verdict": "PASS"}\n')
     (staged3 / ".subagent").mkdir()
     (staged3 / ".subagent/result.json").symlink_to("../decoy.json")
@@ -256,7 +262,7 @@ def test_b4_atomic_replace_no_hardlink_overwrite_and_strip_special_bits(
     target = _write(dst1, "shared.txt", "original\n")
     outside_link = tmp_path / "outside_hardlink.txt"
     os.link(target, outside_link)
-    baseline1 = copy_in(dst1, staged1)
+    baseline1 = copy_in(dst1, staged1, tracked_only=False)
     _write(staged1, "shared.txt", "updated\n")
 
     r1 = copy_out(staged1, dst1, baseline1, allowed_write_paths=["**"])
@@ -266,7 +272,7 @@ def test_b4_atomic_replace_no_hardlink_overwrite_and_strip_special_bits(
 
     dst2, staged2 = _make_pair(tmp_path, "_atomic")
     _write(dst2, "atomic.txt", b"original-intact\n")
-    baseline2 = copy_in(dst2, staged2)
+    baseline2 = copy_in(dst2, staged2, tracked_only=False)
     _write(staged2, "atomic.txt", b"X" * ((2 << 20) + 4096))
 
     real_read = os.read
@@ -296,7 +302,7 @@ def test_b4_atomic_replace_no_hardlink_overwrite_and_strip_special_bits(
 
     dst3, staged3 = _make_pair(tmp_path, "_modes")
     _write(dst3, "mod_suid.sh", "#!/bin/sh\n")
-    baseline3 = copy_in(dst3, staged3)
+    baseline3 = copy_in(dst3, staged3, tracked_only=False)
     modes = {
         "suid.sh": 0o4755,
         "sgid.sh": 0o2755,
@@ -324,6 +330,8 @@ def test_b5_copy_in_secrets_case_excludes_git_file_and_hardlink(
     for idx, secret in enumerate(secrets):
         src, staged = _make_pair(tmp_path, f"_sec{idx}")
         _write(src, "cfg.txt", f"KEY={secret}\n")
+        git_init_repo(src)
+        git_add_all(src)
         with pytest.raises(SecretFound) as exc_info:
             copy_in(src, staged)
         exc = exc_info.value
@@ -341,12 +349,17 @@ def test_b5_copy_in_secrets_case_excludes_git_file_and_hardlink(
     _write(src, "ID_RSA", "dummy-key\n")
     _write(src, ".git", "gitdir: ../.git/worktrees/p1a\n")
     os.link(env_file, src / "notes.txt")
+    (src / ".git").unlink()
+    git_init_repo(src)
+    git_add_all(src)
 
-    manifest = copy_in(src, staged)
-    assert list(manifest) == ["keep.txt"]
-    assert (staged / "keep.txt").is_file()
-    for excluded_name in (".ENV", ".Npmrc", "ID_RSA", ".git", "notes.txt"):
-        assert not (staged / excluded_name).exists()
+    # v2 (tracked-only copy-in): the tracked hard link notes.txt is scanned and
+    # carries the secret, so the whole copy fails closed instead of skipping it.
+    with pytest.raises(SecretFound) as exc_info:
+        copy_in(src, staged)
+    assert exc_info.value.path == "notes.txt"
+    assert fake_ant not in str(exc_info.value)
+    assert list(staged.iterdir()) == []
 
 
 def test_b6_copy_in_enforces_quota_from_stat_on_sparse_file(tmp_path: Path) -> None:
@@ -355,6 +368,9 @@ def test_b6_copy_in_enforces_quota_from_stat_on_sparse_file(tmp_path: Path) -> N
     sparse = src / "sparse.bin"
     sparse.touch()
     os.truncate(sparse, 1 << 40)
+    git_init_repo(src)
+    git_add_paths(src, "small.txt")
+    git_track_placeholder(src, "sparse.bin")
 
     start = time.monotonic()
     with pytest.raises(QuotaExceeded):

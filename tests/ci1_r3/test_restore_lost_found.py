@@ -9,6 +9,8 @@ from pathlib import Path
 
 import pytest
 
+from tests.conftest import git_add_all
+
 from .conftest import new_slot
 
 LF = "lost+found"
@@ -113,6 +115,7 @@ def host_lf(request, worktree):
     spelling = request.param
     (worktree / spelling).mkdir()
     (worktree / spelling / "test_host.py").write_text(HOST_BYTES)
+    git_add_all(worktree)
     return spelling
 
 

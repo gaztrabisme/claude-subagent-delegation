@@ -46,7 +46,7 @@ def _run_with_alarm(seconds: int, fn: Callable[[], _T]) -> _T:
 
 def test_b3(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     dst1, staged1 = _make_pair(tmp_path, "_sym")
-    baseline1 = copy_in(dst1, staged1)
+    baseline1 = copy_in(dst1, staged1, tracked_only=False)
     outside = tmp_path / "outside"
     outside.mkdir()
     _write(outside, "result.json", b'{"secret": 1}\n')
@@ -61,7 +61,7 @@ def test_b3(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     dst2.mkdir()
     real_staged = real_parent / "staged"
     real_staged.mkdir(parents=True)
-    baseline2 = copy_in(dst2, real_staged)
+    baseline2 = copy_in(dst2, real_staged, tracked_only=False)
     payload = b'{"verdict": "PASS"}\n'
     _write(real_staged, ".subagent/result.json", payload)
     link_parent = tmp_path / "link_parent"
@@ -97,7 +97,7 @@ def test_n1(tmp_path: Path) -> None:
     _write(dst, "target.txt", "keep\n")
     (dst / "link").symlink_to("target.txt")
     (dst / "old").symlink_to("target.txt")
-    baseline = copy_in(dst, staged)
+    baseline = copy_in(dst, staged, tracked_only=False)
     (staged / "link").unlink()
     _write(staged, "link", "clobber\n")
     (staged / "old").unlink()
@@ -114,7 +114,7 @@ def test_n2(tmp_path: Path) -> None:
     dst, staged = _make_pair(tmp_path)
     for name in ("big.txt", "locked.txt", "pipe.txt"):
         _write(dst, name, f"orig-{name}\n")
-    baseline = copy_in(dst, staged)
+    baseline = copy_in(dst, staged, tracked_only=False)
     os.truncate(staged / "big.txt", 128)
     os.chmod(staged / "locked.txt", 0o000)
     (staged / "pipe.txt").unlink()

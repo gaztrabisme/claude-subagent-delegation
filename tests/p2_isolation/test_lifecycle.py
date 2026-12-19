@@ -195,7 +195,9 @@ def test_only_the_container_cli_is_ever_started_and_never_root_tools(
     backend.run(vm, ["true"])
     backend.verify(vm, ["true"])
     backend.destroy(vm)
-    assert spawned and set(spawned) == {"container"}
+    # v2: tracked-only copy-in asks host git (fsmonitor and hooks off) for the
+    # tracked paths; still no root tool.
+    assert spawned and set(spawned) == {"container", "git"}
     assert fake.forbidden_calls() == []
 
 

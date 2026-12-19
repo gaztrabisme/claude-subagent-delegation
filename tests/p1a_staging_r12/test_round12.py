@@ -72,7 +72,7 @@ def _make(base: Path, files: dict[str, str], staged_root: Path | None = None):
         for root in (src, dst):
             (root / rel).parent.mkdir(parents=True, exist_ok=True)
             (root / rel).write_text(text)
-    return staged, dst, copy_in(src, staged)
+    return staged, dst, copy_in(src, staged, tracked_only=False)
 
 
 def _files(root: Path) -> dict[str, str]:
@@ -409,7 +409,7 @@ def test_probe_left_by_a_failed_unlink_is_not_staged_by_copy_in(
     monkeypatch.undo()
     again = dst.parent / "staged_again"
     again.mkdir()
-    copy_in(dst, again)
+    copy_in(dst, again, tracked_only=False)
     assert not [p for p in _all_rel(again) if _OWN_SHAPE.match(os.path.basename(p))]
 
 

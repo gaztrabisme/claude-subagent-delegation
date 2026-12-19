@@ -11,6 +11,8 @@ from pathlib import Path
 
 import pytest
 
+from tests.conftest import git_add_all
+
 from .conftest import new_slot
 
 LF = "lost+found"
@@ -276,6 +278,7 @@ def test_setid_bits_from_the_staged_tar_never_land_in_the_volume(
     tool.chmod(0o4755)
     if _special(tool) == 0:
         pytest.fail("host refused to set the setuid bit; the test cannot model the case")
+    git_add_all(worktree)
     backend.copy_in(vm)
     assert (vol / "src" / "tool.sh").exists()
     assert _special(vol / "src" / "tool.sh") == 0
@@ -286,6 +289,7 @@ def test_setid_bits_never_land_through_restore_protected(backend, vm, vol, workt
     tool = worktree / "tests" / "helper.sh"
     tool.write_text("#!/bin/sh\n")
     tool.chmod(0o4755)
+    git_add_all(worktree)
     backend.copy_in(vm)
     (vol / "tests" / "helper.sh").write_text("worker\n")
     backend.restore_protected(vm, ["tests/**"])

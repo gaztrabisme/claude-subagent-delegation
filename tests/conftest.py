@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import subprocess
 import sys
 from pathlib import Path
 from typing import Any
@@ -12,6 +13,55 @@ import pytest
 
 from subagent import cli, config
 from subagent.config import Settings
+
+
+def _git_run(path: Path, *args: str) -> None:
+    """Run one git command in a test repository with an isolated environment."""
+    env = {
+        "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+        "HOME": str(path),
+        "GIT_CONFIG_NOSYSTEM": "1",
+        "GIT_CONFIG_GLOBAL": os.devnull,
+        "GIT_AUTHOR_NAME": "t",
+        "GIT_AUTHOR_EMAIL": "t@example.invalid",
+        "GIT_COMMITTER_NAME": "t",
+        "GIT_COMMITTER_EMAIL": "t@example.invalid",
+    }
+    done = subprocess.run(
+        ["git", *args], cwd=path, env=env, capture_output=True, text=True
+    )
+    assert done.returncode == 0, f"git {args} in {path}: {done.stderr}"
+
+
+def git_init_repo(path: Path) -> None:
+    """Make *path* a real git repository (the worktree tracked-only copy-in reads)."""
+    path.mkdir(parents=True, exist_ok=True)
+    _git_run(path, "init", "-q", "-b", "main")
+
+
+def git_add_all(path: Path) -> None:
+    """Stage every file (including normally ignored names) in the test repository."""
+    _git_run(path, "add", "-A", "-f")
+
+
+def git_add_paths(path: Path, *rels: str) -> None:
+    _git_run(path, "add", "-f", "--", *rels)
+
+
+def git_commit_all(path: Path, message: str = "init") -> None:
+    git_add_all(path)
+    _git_run(path, "commit", "-q", "--no-gpg-sign", "-m", message)
+
+
+def git_track_placeholder(path: Path, rel: str) -> None:
+    """Track *rel* without hashing its content (for a huge sparse test file)."""
+    _git_run(
+        path,
+        "update-index",
+        "--add",
+        "--cacheinfo",
+        f"100644,{'e69de29bb2d1d6434b8b29ae775ad8c2e48c5391'},{rel}",
+    )
 
 # Every provider's key variable. Tests never see the machine's real keys.
 KEY_ENVS = ("GLM_API_KEY", "ZAI_API_KEY", "DEEPSEEK_API_KEY", "GPUBOX_API_KEY",

@@ -99,6 +99,9 @@ def _fake_smoke_server(seen: dict[str, Any]):
     class FakeSmokeServer:
         def __init__(self, session_root, config=None, *, overrides=None):
             self.settings = harness.load_settings(config, overrides)
+            # v2: these fakes stand for host lanes (container is the default).
+            for cfg in self.settings.providers.values():
+                cfg.extra.setdefault("isolation", "host")
             seen["overrides"] = overrides
             session_root.mkdir(parents=True, exist_ok=True)
             self.trace_path = session_root / "trace.jsonl"
@@ -155,7 +158,7 @@ def _gemini_config(path: Path) -> Path:
     path.write_text(
         '[core]\ndefault_provider = "gemini"\n\n'
         '[providers.gemini]\ndriver = "antigravity"\nmodel = "gemini-test"\n'
-        'effort = "high"\nexperimental = true\n',
+        'effort = "high"\nexperimental = true\nisolation = "host"\n',
         encoding="utf-8",
     )
     return path
@@ -249,11 +252,12 @@ def test_smoke_omlx_override_keeps_v1_and_prints_forbidden_fields(
     config.write_text(
         '[core]\ndefault_provider = "omlx"\n\n'
         '[providers.omlx]\ndriver = "claude"\nmodel = "test-model"\n'
-        'base_url = "http://127.0.0.1:8000/v1"\n',
+        'base_url = "http://127.0.0.1:8000/v1"\nisolation = "host"\n',
         encoding="utf-8",
     )
     cfg = SimpleNamespace(name="omlx", driver="claude", model="test-model", effort="low",
-                          base_url="http://127.0.0.1:8000/v1", vendor="omlx")
+                          base_url="http://127.0.0.1:8000/v1", vendor="omlx",
+                          extra={"isolation": "host"})
     settings = SimpleNamespace(default_provider="omlx", providers={"omlx": cfg})
     monkeypatch.setattr(smoke.lane_harness, "load_settings", lambda *_args, **_kwargs: settings)
 
@@ -771,7 +775,8 @@ def _fake_guard_server(seen: dict[str, Any], verdict: dict[str, Any] | None):
             self.trace_path = session_root / "trace.jsonl"
             self.settings = SimpleNamespace(providers={"glm": SimpleNamespace(
                 name="glm", driver="claude", model="glm-5.3-flash[1m]",
-                base_url="https://api.z.ai/api/anthropic")})
+                base_url="https://api.z.ai/api/anthropic",
+                extra={"isolation": "host"})})
 
         def start(self):
             return self

@@ -11,6 +11,28 @@ the final workspace and sends prose rows to the configured reviewer. A tool-call
 worker actions on drivers that support it; checkpoints and the test runner provide additional
 protection during the delegation loop.
 
+## Version 2.0: workers are contained by default
+
+From 2.0, every worker runs in a container lane (Apple `container`, one Linux VM per run)
+unless the owner's own config sets `isolation = "host"` for that provider. A project-level
+`.subagent/config.toml` can never choose the host or widen what a worker sees.
+
+- **What the worker gets:** only the workspace's `git ls-files`, plus any paths the owner lists in
+  `[vm] copy_in_allow`. Untracked, ignored and nested-repository files, `.git/`, `.subagent/` and
+  the default secret names (`.env`, `*.pem`, `*.key`, `id_rsa*`, `credentials.json`, `.netrc`) never
+  reach it. A path with a symlinked parent folder is refused.
+- **Where results land:** a container run copies results back only into a linked git worktree of a
+  repository the owner lists in `[vm] package_repos` (or a worktree listed in
+  `[vm] package_worktrees`). Main checkouts and unlisted repositories are refused before the worker
+  starts.
+- **Keys and network:** the provider key stays in a host-side proxy; the worker holds a per-run
+  token and can reach only that proxy. A provider's `strip_sampling` adapter is applied in the proxy,
+  so a worker cannot send generation parameters past it.
+- **Lanes that need the host:** drivers without a base URL (Antigravity, `auth = "login"`) and
+  DeepSeek Harness do not run in the container yet; they need an explicit `isolation = "host"` in
+  the owner's config. Codex and Grok are refused.
+- **Removed:** the durable workflow engine and its command and MCP tools (unused since v1).
+
 ## Install
 
 Python 3.11 or later and `uv` are required. From a checkout of this repository, install the CLI

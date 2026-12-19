@@ -14,7 +14,8 @@ from .conftest import new_slot
 
 @pytest.fixture
 def quick(make_backend):
-    return make_backend(cli_timeout=0.5)
+    # 3 s, not 0.5: the fake CLI is a Python script and its setup calls ran past 0.5 s under full-suite load.
+    return make_backend(cli_timeout=3.0)
 
 
 def test_a_hung_gate_call_times_out_and_the_worker_never_starts(quick, fake, worktree):

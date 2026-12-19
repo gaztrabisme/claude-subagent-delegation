@@ -2209,10 +2209,19 @@ class Agent:
                 max_steps=self._step_limit_for(run, cfg),
             )
             env = harness.env(cfg, self.settings)
-            result = backend.run(
-                vm, argv, env=env, timeout=self._remaining_seconds(run),
-                env_role=harness.env_role,
+            self._sample_begin(run)
+            try:
+                result = backend.run(
+                    vm, argv, env=env, timeout=self._remaining_seconds(run),
+                    env_role=harness.env_role,
+                )
+            finally:
+                self._sample_end(run)
+            hop = router.Hop(
+                0, cfg.name, cfg.vendor, self.model, router.HOP_RAN,
+                driver=self.driver.name, guard=run.guard,
             )
+            self._hop(run, hop)
             meter = _Meter(0, _now())
             for event in harness.parse_events(result):
                 meter.see(event, _now())

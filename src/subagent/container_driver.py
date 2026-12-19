@@ -116,6 +116,7 @@ def worker_route(cfg: ProviderConfig) -> Route:
         allow=[(method, path, keys) for method, path, keys in CLAUDE_PATHS],
         inject_headers={"Authorization": f"Bearer {key}"},
         local=cfg.local,
+        adapter=cfg.adapter,
     )
 
 
@@ -235,6 +236,7 @@ def agy_route(cfg: ProviderConfig) -> Route:
         inject_headers={AGY_API_KEY_HEADER: key},
         local=cfg.local,
         default_max_tokens=8192,
+        adapter=cfg.adapter,
     )
 
 

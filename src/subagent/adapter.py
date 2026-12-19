@@ -157,6 +157,37 @@ def strip_sampling(body: dict[str, Any], limit: int | None = None) -> dict[str, 
     return out
 
 
+def parse_model_limits(info: Any) -> dict[str, int | None] | None:
+    """Per-model context limits from a /v1/models response, or None when malformed."""
+    data = info.get("data") if isinstance(info, dict) else None
+    if not isinstance(data, list):
+        return None
+    limits: dict[str, int | None] = {}
+    for entry in data:
+        if not isinstance(entry, dict) or not isinstance(entry.get("id"), str):
+            continue
+        value = entry.get("max_model_len")
+        if not (type(value) is int and value > 0):
+            # llama.cpp reports the served context as meta.n_ctx;
+            # n_ctx_train (the trained context) is never used.
+            meta = entry.get("meta")
+            value = meta.get("n_ctx") if isinstance(meta, dict) else None
+        limits[entry["id"]] = value if type(value) is int and value > 0 else None
+    return limits
+
+
+def needs_model_limit(name: str, path: str) -> bool:
+    """Whether the adapter list needs the model limit on this path (strip_sampling)."""
+    names = [part.strip() for part in name.split(",")]
+    return STRIP_SAMPLING in names and path.split("?", 1)[0] == _MESSAGES
+
+
+def blocks_on_error(name: str, path: str) -> bool:
+    """Whether a failing adapter blocks this path instead of forwarding it as sent."""
+    names = [part.strip() for part in name.split(",")]
+    return STRIP_SAMPLING in names and path.split("?", 1)[0] in _ADAPTED_PATHS
+
+
 ADAPTERS: dict[str, Callable[[dict[str, Any]], dict[str, Any]]] = {
     FOLD_SYSTEM: fold_system,
     STRIP_SAMPLING: strip_sampling,
@@ -267,20 +298,8 @@ class AdapterProxy:
                     conn.request("GET", prefix + "/v1/models", headers=headers)
                     resp = conn.getresponse()
                     info = json.loads(resp.read()) if resp.status == 200 else None
-                    data = info.get("data") if isinstance(info, dict) else None
-                    if isinstance(data, list):
-                        refreshed: dict[str, int | None] = {}
-                        for entry in data:
-                            if not isinstance(entry, dict) or not isinstance(entry.get("id"), str):
-                                continue
-                            value = entry.get("max_model_len")
-                            if not (type(value) is int and value > 0):
-                                # llama.cpp reports the served context as meta.n_ctx;
-                                # n_ctx_train (the trained context) is never used.
-                                meta = entry.get("meta")
-                                value = meta.get("n_ctx") if isinstance(meta, dict) else None
-                            refreshed[entry["id"]] = (
-                                value if type(value) is int and value > 0 else None)
+                    refreshed = parse_model_limits(info)
+                    if refreshed is not None:
                         model_limits = refreshed
                 except (OSError, http.client.HTTPException, ValueError):
                     pass  # discovery must not prevent forwarding the message

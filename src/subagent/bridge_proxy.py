@@ -20,6 +20,8 @@ from dataclasses import dataclass
 from typing import Any
 from urllib.parse import parse_qsl, unquote, urlsplit
 
+from . import adapter as request_adapter
+
 _log = logging.getLogger("subagent.bridge_proxy")
 
 _STAT_KEYS = (
@@ -42,6 +44,7 @@ _MAX_JSON_INT_CHARS = len(str(_MAX_JSON_INT)) + 1
 _CAP_FIELDS = {"maxtokens", "maxcompletiontokens", "maxoutputtokens", "maxnewtokens"}
 _MULTIPLIER_FIELDS = {"n", "candidatecount", "bestof"}
 _GEN_CONFIG_KEY = "generationconfig"
+_COUNT_TOKENS_PATH = "/v1/messages/count_tokens"
 _READ_CHUNK_BYTES = 64 * 1024
 
 
@@ -152,8 +155,15 @@ def _scan_token_object(
     return mult, gen_cfg
 
 
-def _declared_tokens(payload: dict[str, Any] | None, route: Route) -> int | None:
+def _declared_tokens(
+    payload: dict[str, Any] | None,
+    route: Route,
+    *,
+    empty_is_zero: bool = False,
+) -> int | None:
     if payload is None:
+        if empty_is_zero:
+            return 0
         return _valid_token_int(route.default_max_tokens)
     caps: list[int] = []
     scanned = _scan_token_object(payload, caps, 1, allow_gen_config=True)
@@ -165,7 +175,12 @@ def _declared_tokens(payload: dict[str, Any] | None, route: Route) -> int | None
         if nested is None:
             return None
         mult, _ = nested
-    base = max(caps) if caps else _valid_token_int(route.default_max_tokens)
+    if caps:
+        base: int | None = max(caps)
+    else:
+        base = _valid_token_int(route.default_max_tokens)
+        if base is None and empty_is_zero:
+            base = 0
     if base is None:
         return None
     return base * mult
@@ -312,6 +327,17 @@ class Route:
     inject_headers: dict[str, str]
     local: bool = False
     default_max_tokens: int | None = None
+    adapter: str | None = None
+
+
+class _AdapterState:
+    """One route's request adapter name and cached upstream model limits."""
+
+    def __init__(self, name: str) -> None:
+        self.name = name
+        self.model_limits: dict[str, int | None] = {}
+        self.revision = 0
+        self.lock = threading.Lock()
 
 
 def _check_verifying_context(ctx: Any) -> ssl.SSLContext:
@@ -466,6 +492,17 @@ class BridgeProxy:
         self._lock = threading.Lock()
         self._resolver = resolver or _default_resolver
         self._route_by_name = {route.name: route for route in self.routes}
+        self._adapter_states: dict[str, _AdapterState] = {}
+        for route in self.routes:
+            name = getattr(route, "adapter", None)
+            if not name:
+                continue
+            for adapter_name in (part.strip() for part in name.split(",")):
+                if adapter_name not in request_adapter.ADAPTERS:
+                    raise ValueError(
+                        f"unknown adapter {adapter_name!r}; known: "
+                        f"{', '.join(request_adapter.ADAPTERS)}")
+            self._adapter_states[route.name] = _AdapterState(name)
         self._pinned_host: dict[str, str] = {}
         self._pinned_port: dict[str, int] = {}
         self._server: http.server.ThreadingHTTPServer | None = None
@@ -474,6 +511,60 @@ class BridgeProxy:
     def _bump(self, key: str, n: int = 1) -> None:
         with self._lock:
             self._counts[key] += n
+
+    def _adapter_connection(self, route: Route, timeout: float) -> Any:
+        host = self._pinned_host[route.name]
+        port = self._pinned_port[route.name]
+        parts = urlsplit(route.upstream_base)
+        if self.upstream_opener is not None:
+            return self.upstream_opener(host, port)
+        if parts.scheme == "https":
+            return _PinnedHTTPSConnection(
+                host, port, parts.hostname or host, self.upstream_ssl_context, timeout
+            )
+        return http.client.HTTPConnection(host, port, timeout=timeout)
+
+    def _refresh_model_limits(self, route: Route, state: _AdapterState) -> None:
+        """Read the upstream /v1/models map; a failure leaves the cache untouched."""
+        parts = urlsplit(route.upstream_base)
+        prefix = parts.path.rstrip("/")
+        headers = dict(route.inject_headers)
+        conn: Any = None
+        try:
+            conn = self._adapter_connection(route, 10)
+            conn.request("GET", prefix + "/v1/models", headers=headers)
+            resp = conn.getresponse()
+            info = json.loads(resp.read()) if resp.status == 200 else None
+            refreshed = request_adapter.parse_model_limits(info)
+            if refreshed is not None:
+                state.model_limits = refreshed
+        except (OSError, http.client.HTTPException, ValueError):
+            pass
+        finally:
+            if conn is not None:
+                with contextlib.suppress(Exception):
+                    conn.close()
+            state.revision += 1
+
+    def _model_limit(
+        self, route: Route, state: _AdapterState, model: Any
+    ) -> int | None:
+        limit = None
+        if isinstance(model, str):
+            revision = state.revision
+            # Cache hits never wait for discovery of a different model.
+            if model not in state.model_limits:
+                with state.lock:
+                    # Share an overlapping attempt even when it failed.
+                    if model not in state.model_limits and revision == state.revision:
+                        self._refresh_model_limits(route, state)
+            limit = state.model_limits.get(model)
+        if limit is None:
+            _log.warning(
+                "strip_sampling: model %r has no available max_model_len; request blocked",
+                model if isinstance(model, str) else "<missing or invalid>",
+            )
+        return limit
 
     def _check_request_cap(self) -> bool:
         with self._lock:
@@ -688,7 +779,44 @@ class _BridgeHandler(http.server.BaseHTTPRequestHandler):
         else:
             payload, forward_body = None, b""
 
-        declared = _declared_tokens(payload, route)
+        adapter_state = proxy._adapter_states.get(route.name)
+        if adapter_state is not None and body:
+            try:
+                limit = None
+                if request_adapter.needs_model_limit(adapter_state.name, rel_path):
+                    model = payload.get("model") if isinstance(payload, dict) else None
+                    limit = proxy._model_limit(route, adapter_state, model)
+                    if limit is None:
+                        self._send_502()
+                        return
+                adapted = request_adapter.adapt_body(
+                    adapter_state.name, rel_path, forward_body, limit
+                )
+            except Exception:  # noqa: BLE001
+                if request_adapter.blocks_on_error(adapter_state.name, rel_path):
+                    _log.warning(
+                        "adapter %s failed; request blocked",
+                        adapter_state.name, exc_info=True,
+                    )
+                    self._send_502()
+                    return
+                _log.warning(
+                    "adapter %s failed; forwarding the body as sent",
+                    adapter_state.name, exc_info=True,
+                )
+                adapted = forward_body
+            if adapted != forward_body:
+                forward_body = adapted
+                try:
+                    adapted_payload = json.loads(adapted)
+                except (ValueError, RecursionError):
+                    adapted_payload = None
+                if isinstance(adapted_payload, dict):
+                    payload = adapted_payload
+
+        declared = _declared_tokens(
+            payload, route, empty_is_zero=rel_path == _COUNT_TOKENS_PATH
+        )
         if declared is None:
             self._deny(proxy, 400)
             return
@@ -720,11 +848,14 @@ class _BridgeHandler(http.server.BaseHTTPRequestHandler):
         query_keys: set[str],
     ) -> bool:
         method = command.upper()
+        # The query string is matched separately against the allowed keys;
+        # it is never part of the path pattern.
+        match_path = rel_path.split("?", 1)[0]
         for match_method, path_regex, allowed_query_keys in route.allow:
             if match_method.upper() != method:
                 continue
             try:
-                path_match = re.fullmatch(path_regex, rel_path)
+                path_match = re.fullmatch(path_regex, match_path)
             except re.error:
                 continue
             if path_match and query_keys.issubset(set(allowed_query_keys)):

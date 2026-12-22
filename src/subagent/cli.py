@@ -47,11 +47,16 @@ from .goal import Goal, GoalError, parse_goal
 from .health import check as health_check
 from .lane_status import LaneStatusStore, probe_stale_lanes
 from .loop import loop
-from .providers.base import ProviderConfig, os_boundary_refusal, uncontained_refusal
+from .providers.base import ProviderConfig, lane_refusal, os_boundary_refusal
+from .roles import lane_roles, role_coverage
 from .sandbox import OS_SANDBOX_DRIVERS
 
-# The examples `init` offers, one per file.
-EXAMPLES = Path(__file__).resolve().parents[2] / "examples"
+# Wheels bundle the presets and build context under subagent/. Editable installs
+# read the same files from the checkout, independently of the caller's project.
+_ASSETS = Path(__file__).resolve().parent
+if _ASSETS.parent.name == "src":
+    _ASSETS = _ASSETS.parent.parent
+EXAMPLES = _ASSETS / "examples"
 
 # The binary each driver runs when a provider names none. The claude and codex
 # modules carry their own defaults; the unported drivers use their own name.
@@ -345,8 +350,12 @@ def _prompt_turn(
 
 def _doctor_row(settings: Settings, cfg: ProviderConfig, args: argparse.Namespace
                 ) -> tuple[dict[str, Any], bool]:
+    from .readiness import uses_container
+
     hard = False
-    binary = _binary(cfg)
+    refusal = os_boundary_refusal(cfg.driver) or lane_refusal(cfg)
+    # The coding harness lives in the image. Only the container CLI is needed locally.
+    binary = settings.vm.container_bin if uses_container(cfg) and not refusal else _binary(cfg)
     path = shutil.which(binary)
     row: dict[str, Any] = {
         "name": cfg.name,
@@ -362,7 +371,6 @@ def _doctor_row(settings: Settings, cfg: ProviderConfig, args: argparse.Namespac
     }
     # RR-17 (wrong platform) or CG-1 (no container lane yet): a refused
     # driver reports unavailable and is never probed. RR-17 speaks first.
-    refusal = os_boundary_refusal(cfg.driver) or uncontained_refusal(cfg.driver)
     if refusal:
         row["available"] = False
         row["reason"] = refusal
@@ -516,6 +524,145 @@ def _print_table(rows: list[dict[str, Any]], args: argparse.Namespace) -> None:
         print("  ".join(cells[header].ljust(widths[header]) for header in headers))
 
 
+def _secret_allow_repo(repo_arg: str) -> tuple[str, Path]:
+    from . import staging
+
+    candidate = Path(repo_arg).expanduser()
+    try:
+        resolved = candidate.resolve(strict=True)
+    except (OSError, RuntimeError) as exc:
+        raise ValueError(f"{repo_arg}: cannot be resolved: {exc}") from exc
+    if not resolved.is_dir():
+        raise ValueError(f"{repo_arg}: not a directory")
+    raw = staging._git_output(resolved, "rev-parse", "--show-toplevel")
+    lines = raw.decode("utf-8", "surrogateescape").splitlines()
+    if not lines or not lines[0].strip():
+        raise ValueError(f"{repo_arg}: not a git worktree")
+    top = Path(lines[0].strip())
+    if not top.is_absolute():
+        top = resolved / top
+    try:
+        top = top.resolve()
+        main = Path(staging._git_repo_top(top)).resolve()
+    except (OSError, RuntimeError) as exc:
+        raise ValueError(f"{repo_arg}: cannot resolve repository: {exc}") from exc
+    return str(main), top
+
+
+def cmd_secret_allow(args: argparse.Namespace) -> int:
+    from . import staging
+
+    try:
+        settings = config.load()
+    except ConfigError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
+    allow_file = settings.vm.secret_allow_file
+    try:
+        repo_key, root = _secret_allow_repo(args.repo)
+    except (ValueError, staging.StagingError) as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
+    if args.secret_allow_command == "scan":
+        allowed = (
+            staging.load_secret_allowlist(allow_file)
+            if allow_file is not None else frozenset()
+        )
+        try:
+            tracked = staging._git_paths(root, "ls-files", "-z")
+        except staging.StagingError as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            return 1
+        for rel in sorted(set(tracked)):
+            if not staging._valid_rel(rel):
+                continue
+            result = staging._scan_allow_file(root / rel)
+            if result is None:
+                continue
+            digest, hits = result
+            for index in hits:
+                allowed_flag = "yes" if (repo_key, rel, digest) in allowed else "no"
+                print(f"{rel}\tpattern={index}\tallowed={allowed_flag}")
+        return 0
+    if args.secret_allow_command == "add":
+        if allow_file is None:
+            print(
+                "error: [vm] secret_allow_file is not configured",
+                file=sys.stderr,
+            )
+            return 1
+        reason = args.reason
+        if not reason.strip():
+            print("error: --reason must be nonempty text", file=sys.stderr)
+            return 1
+        raw_path = args.path
+        if os.path.isabs(raw_path):
+            try:
+                rel = Path(raw_path).resolve().relative_to(root).as_posix()
+            except (OSError, ValueError):
+                print(
+                    f"error: {raw_path} is not inside {root}",
+                    file=sys.stderr,
+                )
+                return 1
+        else:
+            rel = raw_path
+        if not staging._valid_rel(rel):
+            print(
+                f"error: {raw_path} is not a repo-relative posix path",
+                file=sys.stderr,
+            )
+            return 1
+        try:
+            tracked = set(staging._git_paths(root, "ls-files", "-z"))
+        except staging.StagingError as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            return 1
+        if rel not in tracked:
+            print(
+                f"error: {rel} is not a tracked file of {repo_key}",
+                file=sys.stderr,
+            )
+            return 1
+        result = staging._scan_allow_file(root / rel)
+        if result is None:
+            print(
+                f"error: {rel} is not a regular file of {repo_key}",
+                file=sys.stderr,
+            )
+            return 1
+        digest = result[0]
+        try:
+            existing = staging.load_secret_allow_entries(allow_file)
+        except staging.SecretAllowMissing:
+            existing = ()
+        except staging.SecretAllowError as exc:
+            print(
+                f"error: secret_allow_file {allow_file}: {exc}",
+                file=sys.stderr,
+            )
+            return 1
+        entries = [
+            *existing,
+            staging.SecretAllowEntry(repo_key, rel, digest, reason),
+        ]
+        try:
+            staging.write_secret_allow_file(allow_file, entries)
+        except staging.SecretAllowError as exc:
+            print(
+                f"error: secret_allow_file {allow_file}: {exc}",
+                file=sys.stderr,
+            )
+            return 1
+        print(f"allowed {rel} in {repo_key}")
+        return 0
+    print(
+        f"error: unknown secret-allow command {args.secret_allow_command!r}",
+        file=sys.stderr,
+    )
+    return 2
+
+
 def cmd_vm(args: argparse.Namespace) -> int:
     if args.vm_command == "build-images":
         from .vm_build import BuildError, build_images
@@ -603,8 +750,12 @@ def cmd_doctor(args: argparse.Namespace) -> int:
         )
         return 2
 
+    from .readiness import container_setup
+
     names = [args.provider] if args.provider else list(settings.providers)
-    refusal = settings.workspace_refusal(workspace)
+    setup = container_setup(settings, workspace)
+    selected = setup.get(args.provider or settings.default_provider)
+    refusal = selected["workspace_reason"] if selected else settings.workspace_refusal(workspace)
     workspace_row: dict[str, Any] = {
         "path": str(workspace),
         "accepted": refusal is None,
@@ -614,6 +765,7 @@ def cmd_doctor(args: argparse.Namespace) -> int:
     hard = False
     for name in names:
         row, failed = _doctor_row(settings, settings.providers[name], args)
+        row.update(setup.get(name, {}))
         rows.append(row)
         hard = hard or failed
 
@@ -626,7 +778,7 @@ def cmd_doctor(args: argparse.Namespace) -> int:
     firewall_row = firewall.app_firewall_status()
     if args.json:
         response: dict[str, Any] = {
-            "ok": not hard,
+            "ok": not hard and (selected is None or selected["setup_ready"]),
             "app_firewall": firewall_row,
             "providers": rows,
             "workspace": workspace_row,
@@ -649,6 +801,8 @@ def cmd_doctor(args: argparse.Namespace) -> int:
         for row in rows:
             if row.get("reason") and row.get("available") is False:
                 print(f"{row['name']}: unavailable: {row['reason']}", file=sys.stderr)
+            elif row.get("setup_reason") and row["setup_reason"] != refusal:
+                print(f"{row['name']}: {row['setup_reason']}", file=sys.stderr)
             if row.get("warning"):
                 print(row["warning"], file=sys.stderr)
             if row.get("network_warning") and row["network_warning"] != row.get("warning"):
@@ -681,6 +835,16 @@ def cmd_wait_run(args: argparse.Namespace) -> int:
         return 2
     deadline = None if args.timeout is None else time.monotonic() + args.timeout
     while True:
+        if getattr(args, "recover", False):
+            from .recovery import recover_run
+            from .telemetry.trace import open_trace
+
+            trace = open_trace(settings.trace, settings.session_root)
+            view = recover_run(settings.session_root, trace.path, args.run_id)
+            if view is None:
+                print("error: no safe run evidence found", file=sys.stderr)
+                return 1
+            break
         try:
             view = json.loads(path.read_text(encoding="utf-8"))
         except (FileNotFoundError, ValueError):
@@ -701,6 +865,10 @@ def cmd_wait_run(args: argparse.Namespace) -> int:
         print(json.dumps(view))
     else:
         print(f"{args.run_id}: {view.get('state')} ({view.get('finish_reason')})")
+        if "verified" in view:
+            print("Verification passed" if view["verified"] is True else "Not verified")
+        if view.get("recovered_from"):
+            print(view["hint"])
         if view.get("result"):
             print(view["result"])
         if view.get("error"):
@@ -747,8 +915,12 @@ def cmd_lanes(args: argparse.Namespace) -> int:
         snapshot = store.snapshot(
             settings, count_runs=settings.envelope_lane_plan is not None,
         )
+    has_roles = any(lane_roles(cfg) for cfg in settings.providers.values())
     if args.json:
-        print(json.dumps(snapshot, indent=2))
+        data = dict(snapshot)
+        if has_roles:
+            data["role_coverage"] = role_coverage(settings, snapshot)
+        print(json.dumps(data, indent=2))
     else:
         print("lane  state    source  stale  live/limit  spend USD  money")
         for name, view in snapshot.items():
@@ -760,6 +932,9 @@ def cmd_lanes(args: argparse.Namespace) -> int:
                 f"{str(view['stale']).lower():<5}  {slots['live']}/{slots['limit']}"
                 f"        {spend_text}  {_money_text(view.get('money'))}"
             )
+        if has_roles:
+            uncovered = role_coverage(settings, snapshot)["uncovered"]
+            print(f"uncovered roles: {', '.join(uncovered) if uncovered else 'none'}")
     return 0
 
 
@@ -1113,6 +1288,8 @@ def _loop_parsers(subparsers: argparse._SubParsersAction) -> None:
     run.add_argument("--feedback", metavar="TEXT", help="reviewer feedback for this round")
     run.add_argument("--feedback-file", metavar="FILE", help="feedback from a file ('-' = stdin)")
     run.add_argument("--tier", choices=("normal", "hard"), default="normal")
+    run.add_argument("--verification", metavar="CMD",
+                     help="the task's own check command (wins over [loop].test_cmd)")
     run.add_argument("--model", metavar="MODEL", help="override the tier's model")
     run.add_argument("--provider", metavar="NAME", help="override the tier's provider")
     run.add_argument(
@@ -1133,7 +1310,9 @@ def _loop_parsers(subparsers: argparse._SubParsersAction) -> None:
     wait = subparsers.add_parser("wait", help="wait for the current run")
     wait.add_argument("--timeout", metavar="SECONDS", type=float, default=540.0)
 
-    subparsers.add_parser("test", help="run the test suite")
+    test_cmd_parser = subparsers.add_parser("test", help="run the test suite")
+    test_cmd_parser.add_argument("--verification", metavar="CMD",
+                                 help="check command to run instead of the configured one")
     subparsers.add_parser("detect", help="detected test command and protected files")
 
     review = subparsers.add_parser("review", help="review the work (or the tests) so far")
@@ -1204,6 +1383,8 @@ def _parser() -> argparse.ArgumentParser:
     wait_run.add_argument("--timeout", type=_timeout_seconds, default=None, metavar="SECONDS",
                           help="give up after this long (exit 124)")
     wait_run.add_argument("--json", action="store_true", help="print the JSON view alone")
+    wait_run.add_argument("--recover", action="store_true",
+                          help="read one recovery snapshot immediately instead of polling")
 
     envelope_command = sub.add_parser("envelope", help="inspect lane usage envelopes")
     envelope_sub = envelope_command.add_subparsers(dest="envelope_command", required=True)
@@ -1255,6 +1436,25 @@ def _parser() -> argparse.ArgumentParser:
     sub.add_parser("report", help="summarize a trace into tables and an HTML dashboard",
                    add_help=False)
 
+    secret_allow_command = sub.add_parser(
+        "secret-allow", help="owner allowlist for secret-shaped files in staging"
+    )
+    secret_allow_sub = secret_allow_command.add_subparsers(
+        dest="secret_allow_command", required=True
+    )
+    secret_allow_scan = secret_allow_sub.add_parser(
+        "scan", help="list tracked files that match a secret pattern"
+    )
+    secret_allow_scan.add_argument("repo", metavar="REPO")
+    secret_allow_add = secret_allow_sub.add_parser(
+        "add", help="approve one exact tracked file by its current bytes"
+    )
+    secret_allow_add.add_argument("repo", metavar="REPO")
+    secret_allow_add.add_argument("path", metavar="PATH")
+    secret_allow_add.add_argument(
+        "--reason", required=True, metavar="TEXT", help="why this file is approved"
+    )
+
     vm_command = sub.add_parser("vm", help="container isolation helpers")
     vm_sub = vm_command.add_subparsers(dest="vm_command", required=True)
     install_pf = vm_sub.add_parser(
@@ -1270,9 +1470,11 @@ def _parser() -> argparse.ArgumentParser:
         "build-images",
         help="operator only: build the worker and verify images from local bases, write the lock",
     )
-    build_images_cmd.add_argument("--images-dir", type=Path, default=Path("images"))
+    build_images_cmd.add_argument("--images-dir", type=Path, default=_ASSETS / "images")
     build_images_cmd.add_argument("--lock", type=Path, default=Path("vm_images.lock"))
-    build_images_cmd.add_argument("--only", choices=("claude", "verify-py", "agy"), default=None)
+    build_images_cmd.add_argument(
+        "--only", choices=("claude", "verify-py", "agy", "codex", "dsh"), default=None
+    )
 
     providers_command.register(sub)
     install_command.register(sub)
@@ -1378,6 +1580,8 @@ def main(argv: list[str] | None = None) -> int:
         return 2
     if args.command == "exec" and exec_argv is not None:
         args.argv = exec_argv
+    if args.command == "secret-allow":
+        return cmd_secret_allow(args)
     if args.command == "vm":
         return cmd_vm(args)
     if args.command == "doctor":

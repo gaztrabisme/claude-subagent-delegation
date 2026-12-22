@@ -34,6 +34,7 @@ from typing import Any
 
 from ..config import log
 from ..secrets import secret_variants
+from ..statuses import STATUS_VERSION
 
 # 2: run records carry the Claude Code session_id (2026-09-18)
 # 3: one "hop" record per lane the router tried; run and hop records carry
@@ -212,8 +213,9 @@ class Trace:
                     continue
                 if key in native:
                     extra[key] = native[key]
-            if not native_verification and getattr(run, "goal", None) is not None:
-                extra["uat"] = run.uat
+        if (getattr(run, "goal", None) is not None
+                and not getattr(run, "native_verification", False)):
+            extra["uat"] = run.uat or []
         if getattr(run, "usage_unreported", None):
             extra["usage_unreported"] = list(run.usage_unreported)
         if getattr(run, "native_usage", False):
@@ -238,6 +240,9 @@ class Trace:
         # already allows on a run record.
         run_extra = extra.get("extra")
         run_extra = dict(run_extra) if isinstance(run_extra, dict) else {}
+        # verification_passed describes only the primary command. This includes
+        # required goal rows and excludes the explicit no-check sentinel.
+        run_extra["verified"] = getattr(run, "verified", False)
         if getattr(run, "overrun", None):
             # The per-run cap or watchdog limit this run hit (R7a).
             run_extra["overrun"] = dict(run.overrun)
@@ -246,6 +251,14 @@ class Trace:
             run_extra["released_agents"] = list(run.released_agents)
         if run_extra:
             extra["extra"] = run_extra
+        if getattr(run, "lane_pick", None) is not None:
+            extra["lane_pick"] = run.lane_pick
+        end_status = getattr(run, "end_status", None)
+        if end_status is not None:
+            extra["end_status"] = (
+                end_status.value if hasattr(end_status, "value") else str(end_status)
+            )
+            extra["status_version"] = STATUS_VERSION
         distil: dict[str, Any] = {"distilled": run.distilled, "truncated": run.truncated}
         if run.distilled:
             distil["raw_chars"] = len(run.final_response)

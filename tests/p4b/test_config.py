@@ -19,7 +19,7 @@ def test_container_isolation_loads_for_the_three_container_drivers(tmp_path, tab
     assert is_container_lane(settings.provider(LANE)) is True
 
 
-@pytest.mark.parametrize("driver", ["codex", "grok"])
+@pytest.mark.parametrize("driver", ["grok"])  # v2.1: codex has a container lane
 def test_any_other_driver_with_container_isolation_is_a_config_error(tmp_path, driver):
     table = {"driver": driver, "isolation": "container", "binary": "/nonexistent/x",
              "model": "m1"}

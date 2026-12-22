@@ -3,12 +3,14 @@ from __future__ import annotations
 import errno
 import fnmatch
 import hashlib
+import json
 import os
 import re
 import shutil
 import stat
 import subprocess
 import unicodedata
+import warnings
 from collections.abc import Iterator, Mapping, Sequence
 from contextlib import suppress
 from dataclasses import dataclass, field
@@ -45,14 +47,28 @@ REPORT_FILE_PATHS: frozenset[str] = frozenset(
 
 _SECRET_PATTERNS: tuple[re.Pattern[bytes], ...] = (
     re.compile(rb"AKIA[0-9A-Z]{16}"),
-    re.compile(rb"-----BEGIN [A-Z ]*PRIVATE KEY-----"),
+    # The fixed tail only: every "-----BEGIN ... PRIVATE KEY-----" header contains it,
+    # whatever the middle length, and 16 bytes fit the scan overlap (no cap to fail open).
+    re.compile(rb"PRIVATE KEY-----"),
     re.compile(rb"sk-[A-Za-z0-9_-]{20,}"),
     re.compile(rb"gh[pousr]_[A-Za-z0-9]{20,}"),
     re.compile(rb"github_pat_[A-Za-z0-9_]{20,}"),
     re.compile(rb"AIza[0-9A-Za-z_-]{20,}"),
     re.compile(rb"xox[baprs]-[A-Za-z0-9-]{10,}"),
     re.compile(rb"npm_[A-Za-z0-9_-]{16,}"),
+    # Google OAuth (v2.1 agy token-copy lane): access token, offline refresh token.
+    re.compile(rb"ya29\.[0-9A-Za-z_-]{20,}"),
+    re.compile(rb"1//0[0-9A-Za-z_-]{30,}"),
 )
+_SCAN_CHUNK_BYTES = 1 << 20
+# Bytes of the previous chunk kept with each new chunk so a secret match
+# that crosses a read boundary is still found. Every pattern's longest
+# match must stay below this window.
+_SCAN_OVERLAP_BYTES = 256
+_COPY_OUT_SECRET = "secret-shaped content; not copied out"
+_SECRET_ALLOW_MAX_BYTES = 4 * 1024 * 1024
+_SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
+_ALLOW_ENTRY_KEYS = frozenset({"repo", "path", "sha256", "reason"})
 
 
 _NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
@@ -97,8 +113,241 @@ class SecretFound(StagingError):
         super().__init__(f"secret found in {path}")
 
 
+class SourceChanged(StagingError):
+    def __init__(self, path: str) -> None:
+        self.path = path
+        super().__init__(f"source changed between scan and copy: {path}")
+
+
 class QuotaExceeded(StagingError):
     pass
+
+
+class SecretAllowError(Exception):
+    pass
+
+
+class SecretAllowMissing(SecretAllowError):
+    pass
+
+
+@dataclass(frozen=True)
+class SecretAllowEntry:
+    repo: str
+    path: str
+    sha256: str
+    reason: str
+
+
+def _canonical_repo(repo: str) -> str:
+    return os.path.realpath(os.path.abspath(repo))
+
+
+def _valid_allow_rel(path: object) -> bool:
+    if not isinstance(path, str) or not path or "\0" in path:
+        return False
+    if path.startswith("/"):
+        return False
+    return all(part not in ("", ".", "..") for part in path.split("/"))
+
+
+def _parse_secret_allow_bytes(raw: bytes) -> tuple[SecretAllowEntry, ...]:
+    try:
+        data = json.loads(raw.decode("utf-8"))
+    except Exception as exc:
+        raise SecretAllowError(f"not valid JSON: {exc}") from exc
+    if not isinstance(data, dict):
+        raise SecretAllowError("must hold a JSON object")
+    if set(data) != {"version", "entries"}:
+        raise SecretAllowError("must hold exactly 'version' and 'entries'")
+    if type(data["version"]) is not int or data["version"] != 1:
+        raise SecretAllowError("version must be 1")
+    raw_entries = data["entries"]
+    if not isinstance(raw_entries, list):
+        raise SecretAllowError("entries must be a list")
+    parsed: list[SecretAllowEntry] = []
+    for item in raw_entries:
+        if not isinstance(item, dict):
+            raise SecretAllowError("each entry must be an object")
+        if set(item) != _ALLOW_ENTRY_KEYS:
+            raise SecretAllowError(
+                "each entry must hold exactly repo, path, sha256 and reason"
+            )
+        repo = item["repo"]
+        if (
+            not isinstance(repo, str)
+            or not repo
+            or "\0" in repo
+            or not os.path.isabs(repo)
+            or ".." in Path(repo).parts
+        ):
+            raise SecretAllowError("entry repo must be an absolute path")
+        path = item["path"]
+        if not _valid_allow_rel(path):
+            raise SecretAllowError("entry path must be a repo-relative posix path")
+        digest = item["sha256"]
+        if not isinstance(digest, str) or _SHA256_HEX_RE.fullmatch(digest) is None:
+            raise SecretAllowError("entry sha256 must be 64 lowercase hex characters")
+        reason = item["reason"]
+        if not isinstance(reason, str) or not reason.strip():
+            raise SecretAllowError("entry reason must be nonempty text")
+        parsed.append(SecretAllowEntry(repo, path, digest, reason))
+    return tuple(parsed)
+
+
+def _owner_checked_secret_allow_bytes(
+    path: str | Path,
+    workspace: str | Path | None,
+    write_roots: Sequence[str | Path],
+) -> bytes:
+    from .config import ConfigError, check_owner_layer, path_inside_roots
+
+    target = Path(path).expanduser()
+    if not target.is_absolute() or "\0" in str(target):
+        raise SecretAllowError("path must be absolute")
+    roots: list[str | Path] = []
+    if workspace is not None:
+        roots.append(workspace)
+    roots.extend(write_roots)
+    if roots and path_inside_roots(target, roots):
+        raise SecretAllowError("lies inside the workspace or a worker write root")
+    try:
+        present = check_owner_layer(target)
+    except ConfigError as exc:
+        raise SecretAllowError(str(exc)) from exc
+    except (OSError, ValueError) as exc:
+        raise SecretAllowError(f"cannot check its owner: {exc}") from exc
+    if not present:
+        raise SecretAllowMissing("file does not exist")
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    try:
+        fd = os.open(str(target), flags)
+    except FileNotFoundError as exc:
+        raise SecretAllowMissing("file does not exist") from exc
+    except OSError as exc:
+        raise SecretAllowError(f"cannot be opened: {exc.strerror or exc}") from exc
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode):
+            raise SecretAllowError("not a regular file")
+        if info.st_uid != os.getuid():
+            raise SecretAllowError("not owned by the server user")
+        if info.st_mode & 0o022:
+            raise SecretAllowError("group- or world-writable")
+        if info.st_nlink > 1:
+            raise SecretAllowError("has another hard link")
+        handle = os.fdopen(fd, "rb")
+    except BaseException:
+        os.close(fd)
+        raise
+    with handle:
+        try:
+            raw = handle.read(_SECRET_ALLOW_MAX_BYTES + 1)
+        except OSError as exc:
+            raise SecretAllowError(
+                f"cannot be read: {exc.strerror or exc}"
+            ) from exc
+    if len(raw) > _SECRET_ALLOW_MAX_BYTES:
+        raise SecretAllowError(
+            f"larger than {_SECRET_ALLOW_MAX_BYTES} bytes"
+        )
+    return raw
+
+
+def load_secret_allow_entries(
+    path: str | Path,
+    *,
+    workspace: str | Path | None = None,
+    write_roots: Sequence[str | Path] = (),
+) -> tuple[SecretAllowEntry, ...]:
+    """Read and validate the allow file, fail closed on any owner or schema fault."""
+    raw = _owner_checked_secret_allow_bytes(path, workspace, write_roots)
+    return _parse_secret_allow_bytes(raw)
+
+
+def load_secret_allowlist(
+    path: str | Path,
+    *,
+    workspace: str | Path | None = None,
+    write_roots: Sequence[str | Path] = (),
+) -> frozenset[tuple[str, str, str]]:
+    """The allowed (repo, path, sha256) set; any fault warns once and allows nothing."""
+    try:
+        entries = load_secret_allow_entries(
+            path, workspace=workspace, write_roots=write_roots
+        )
+    except SecretAllowError as exc:
+        warnings.warn(
+            f"secret_allow_file {path}: {exc}; using strict secret scan",
+            UserWarning,
+            stacklevel=2,
+        )
+        return frozenset()
+    return frozenset(
+        (_canonical_repo(item.repo), item.path, item.sha256) for item in entries
+    )
+
+
+def write_secret_allow_file(
+    path: str | Path, entries: Sequence[SecretAllowEntry]
+) -> None:
+    """Write the allow file atomically (temp file beside it + os.replace), mode 600."""
+    target = Path(path).expanduser()
+    if not target.is_absolute():
+        raise SecretAllowError("path must be absolute")
+    payload = {
+        "version": 1,
+        "entries": [
+            {
+                "repo": item.repo,
+                "path": item.path,
+                "sha256": item.sha256,
+                "reason": item.reason,
+            }
+            for item in entries
+        ],
+    }
+    data = (json.dumps(payload, indent=2) + "\n").encode("utf-8")
+    try:
+        target.parent.mkdir(parents=True, exist_ok=True)
+    except OSError as exc:
+        raise SecretAllowError(
+            f"cannot create its directory: {exc.strerror or exc}"
+        ) from exc
+    temp_name: Path | None = None
+    fd = -1
+    for _ in range(16):
+        candidate = target.parent / (
+            f".{target.name}.{os.getpid()}.{os.urandom(8).hex()}.tmp"
+        )
+        try:
+            fd = os.open(
+                candidate,
+                os.O_WRONLY | os.O_CREAT | os.O_EXCL | _NOFOLLOW,
+                0o600,
+            )
+        except FileExistsError:
+            continue
+        except OSError as exc:
+            raise SecretAllowError(
+                f"cannot create its temp file: {exc.strerror or exc}"
+            ) from exc
+        temp_name = candidate
+        break
+    if temp_name is None:
+        raise SecretAllowError("cannot allocate a temp file")
+    try:
+        try:
+            _write_all(fd, data)
+            os.fchmod(fd, 0o600)
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        os.replace(temp_name, target)
+    except OSError as exc:
+        with suppress(OSError):
+            os.unlink(temp_name)
+        raise SecretAllowError(f"cannot be written: {exc.strerror or exc}") from exc
 
 
 @dataclass(frozen=True)
@@ -131,6 +380,8 @@ class CopyOutReport:
     # Held-aside files from an earlier crash. They hold host data, so they are
     # reported and left in place, never swept or deleted.
     leftovers: list[str] = field(default_factory=list)
+    # Digests of regular files actually delivered, used to bind independent review.
+    delivered_sha256: dict[str, str] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -172,12 +423,21 @@ def _inside(root: str, target: str) -> bool:
         return False
 
 
-def _scan_fd(fd: int, rel: str, max_bytes: int | None = None) -> tuple[str, int]:
+def _scan_fd(
+    fd: int,
+    rel: str,
+    max_bytes: int | None = None,
+    *,
+    secret_repo: str | None = None,
+    secret_allowed: frozenset[tuple[str, str, str]] = frozenset(),
+) -> tuple[str, int]:
     digest = hashlib.sha256()
     total = 0
     tail = b""
+    matched = False
+    defer = bool(secret_allowed) and secret_repo is not None
     while True:
-        chunk = os.read(fd, 1 << 20)
+        chunk = os.read(fd, _SCAN_CHUNK_BYTES)
         if not chunk:
             break
         total += len(chunk)
@@ -185,17 +445,35 @@ def _scan_fd(fd: int, rel: str, max_bytes: int | None = None) -> tuple[str, int]
             raise QuotaExceeded(f"staging quota exceeded at {rel}")
         digest.update(chunk)
         probe = tail + chunk
-        if any(pattern.search(probe) for pattern in _SECRET_PATTERNS):
-            raise SecretFound(rel)
-        tail = probe[-128:]
-    return digest.hexdigest(), total
+        if not matched and any(pattern.search(probe) for pattern in _SECRET_PATTERNS):
+            if not defer:
+                raise SecretFound(rel)
+            matched = True
+        tail = probe[-_SCAN_OVERLAP_BYTES:]
+    sha256 = digest.hexdigest()
+    if matched and not (
+        secret_repo is not None
+        and (secret_repo, rel, sha256) in secret_allowed
+    ):
+        raise SecretFound(rel)
+    return sha256, total
 
 
-def _scan_file(path: str, rel: str, max_bytes: int | None = None) -> tuple[str, int]:
+def _scan_file(
+    path: str,
+    rel: str,
+    max_bytes: int | None = None,
+    *,
+    secret_repo: str | None = None,
+    secret_allowed: frozenset[tuple[str, str, str]] = frozenset(),
+) -> tuple[str, int]:
     flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
     fd = os.open(path, flags)
     try:
-        return _scan_fd(fd, rel, max_bytes)
+        return _scan_fd(
+            fd, rel, max_bytes,
+            secret_repo=secret_repo, secret_allowed=secret_allowed,
+        )
     finally:
         os.close(fd)
 
@@ -223,7 +501,14 @@ def _excluded_inodes(src: Path, patterns: Sequence[str]) -> set[tuple[int, int]]
     return inodes
 
 
-def _collect(src: Path, patterns: Sequence[str], quota: int) -> list[_Item]:
+def _collect(
+    src: Path,
+    patterns: Sequence[str],
+    quota: int,
+    *,
+    secret_repo: str | None = None,
+    secret_allowed: frozenset[tuple[str, str, str]] = frozenset(),
+) -> list[_Item]:
     root = os.path.realpath(src)
     items: list[_Item] = []
     total = 0
@@ -265,7 +550,10 @@ def _collect(src: Path, patterns: Sequence[str], quota: int) -> list[_Item]:
             remaining = quota - total
             if info.st_size > remaining:
                 raise QuotaExceeded(f"staging quota exceeded at {rel}")
-            digest, size = _scan_file(entry.path, rel, remaining)
+            digest, size = _scan_file(
+                entry.path, rel, remaining,
+                secret_repo=secret_repo, secret_allowed=secret_allowed,
+            )
             total += size
             if total > quota:
                 raise QuotaExceeded(f"staging quota exceeded at {rel}")
@@ -282,6 +570,21 @@ def _write_all(fd: int, data: bytes) -> None:
     while view:
         written = os.write(fd, view)
         view = view[written:]
+
+
+def _copy_fd_checked(
+    source_fd: int, dest_fd: int, expected_sha256: str, rel: str
+) -> None:
+    """Copy *source_fd* to *dest_fd*, refusing bytes that changed since scan."""
+    digest = hashlib.sha256()
+    while True:
+        chunk = os.read(source_fd, _SCAN_CHUNK_BYTES)
+        if not chunk:
+            break
+        digest.update(chunk)
+        _write_all(dest_fd, chunk)
+    if digest.hexdigest() != expected_sha256:
+        raise SourceChanged(rel)
 
 
 def _copy_items(items: Sequence[_Item], dst: Path) -> None:
@@ -311,15 +614,18 @@ def _copy_items(items: Sequence[_Item], dst: Path) -> None:
                 os.O_WRONLY | os.O_CREAT | os.O_EXCL | nofollow,
                 stat.S_IMODE(item.mode),
             )
+            copied = False
             try:
-                while True:
-                    chunk = os.read(source_fd, 1 << 20)
-                    if not chunk:
-                        break
-                    _write_all(dest_fd, chunk)
+                _copy_fd_checked(
+                    source_fd, dest_fd, item.sha256, item.rel
+                )
                 os.fchmod(dest_fd, stat.S_IMODE(item.mode))
+                copied = True
             finally:
                 os.close(dest_fd)
+                if not copied:
+                    with suppress(OSError):
+                        os.unlink(target)
         finally:
             os.close(source_fd)
 
@@ -329,9 +635,8 @@ def _clear_dir(path: Path) -> None:
         (shutil.rmtree if entry.is_dir(follow_symlinks=False) else os.unlink)(entry.path)
 
 
-def _git_paths(src: Path, *args: str) -> list[str]:
-    """Run one read-only git listing in *src*; fail closed if git cannot list it."""
-    env = {
+def _git_env() -> dict[str, str]:
+    return {
         "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
         "HOME": os.environ.get("HOME", ""),
         "LC_ALL": "C",
@@ -339,6 +644,10 @@ def _git_paths(src: Path, *args: str) -> list[str]:
         "GIT_CONFIG_GLOBAL": os.devnull,
         "GIT_TERMINAL_PROMPT": "0",
     }
+
+
+def _git_output(src: str | Path, *args: str) -> bytes:
+    """Run one read-only git listing in *src*; fail closed if git cannot list it."""
     try:
         result = subprocess.run(
             [
@@ -348,7 +657,7 @@ def _git_paths(src: Path, *args: str) -> list[str]:
                 "-C", str(src), *args,
             ],
             capture_output=True,
-            env=env,
+            env=_git_env(),
             check=False,
         )
     except OSError as exc:
@@ -356,11 +665,65 @@ def _git_paths(src: Path, *args: str) -> list[str]:
     if result.returncode != 0:
         detail = result.stderr.decode("utf-8", "replace").strip()
         raise StagingError(f"cannot list git files in {src}: {detail or 'git failed'}")
+    return result.stdout
+
+
+def _git_paths(src: Path, *args: str) -> list[str]:
     return [
         item.decode("utf-8", "surrogateescape")
-        for item in result.stdout.split(b"\0")
+        for item in _git_output(src, *args).split(b"\0")
         if item
     ]
+
+
+def _git_repo_top(src: Path) -> str:
+    """The resolved top level of *src*'s main git repository (worktree-safe)."""
+    raw = _git_output(src, "rev-parse", "--git-common-dir")
+    lines = raw.decode("utf-8", "surrogateescape").splitlines()
+    if not lines or not lines[0].strip():
+        raise StagingError(f"git did not report a common dir for {src}")
+    common = Path(lines[0].strip())
+    if not common.is_absolute():
+        common = Path(src) / common
+    try:
+        common = common.resolve(strict=True)
+    except (OSError, RuntimeError) as exc:
+        raise StagingError(f"cannot resolve git common dir for {src}: {exc}") from exc
+    if common.name != ".git":
+        raise StagingError(f"unexpected git common dir for {src}: {common}")
+    top = common.parent
+    if not top.is_dir():
+        raise StagingError(f"git repository top for {src} is not a directory: {top}")
+    return str(top)
+
+
+def _scan_allow_file(path: Path) -> tuple[str, tuple[int, ...]] | None:
+    """Hash one regular file and report which secret patterns occur, if any."""
+    try:
+        fd = os.open(str(path), os.O_RDONLY | _NOFOLLOW | os.O_NONBLOCK)
+    except OSError:
+        return None
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            return None
+        digest = hashlib.sha256()
+        tail = b""
+        hits: set[int] = set()
+        while True:
+            chunk = os.read(fd, _SCAN_CHUNK_BYTES)
+            if not chunk:
+                break
+            digest.update(chunk)
+            probe = tail + chunk
+            for index, pattern in enumerate(_SECRET_PATTERNS):
+                if index not in hits and pattern.search(probe):
+                    hits.add(index)
+            tail = probe[-_SCAN_OVERLAP_BYTES:]
+        return digest.hexdigest(), tuple(sorted(hits))
+    except OSError:
+        return None
+    finally:
+        os.close(fd)
 
 
 def _safe_allow_patterns(patterns: Sequence[str]) -> tuple[str, ...]:
@@ -423,8 +786,47 @@ def _open_selected_file(root_fd: int, rel: str) -> int | None:
     return fd
 
 
+def _excluded_selection(parts: list[str], patterns: Sequence[str]) -> bool:
+    return _own_entry_name(parts[-1]) or any(
+        _excluded("/".join(parts[: index + 1]), part, patterns)
+        for index, part in enumerate(parts)
+    )
+
+
+def verify_only_refusal(src: Path, paths: Sequence[str]) -> str | None:
+    """Preflight private inputs without reading their contents or staging other files.
+
+    Copy-in remains authoritative for content, quota and digest checks. A
+    copy_in_allow match cannot substitute for a tracked acceptance file.
+    """
+    if not paths:
+        return None
+    try:
+        tracked = set(_tracked_selection(src, ()))
+        root_fd = os.open(src, _DIR_FLAGS)
+        try:
+            for rel in paths:
+                eligible = (rel in tracked and _valid_rel(rel)
+                            and not _excluded_selection(rel.split("/"), DEFAULT_EXCLUDES))
+                fd = _open_selected_file(root_fd, rel) if eligible else None
+                if fd is None:
+                    return f"verify_only requires a tracked regular file without symlinks: {rel}"
+                os.close(fd)
+        finally:
+            os.close(root_fd)
+    except (OSError, StagingError):
+        return "verify_only: cannot inspect the worktree's tracked files"
+    return None
+
+
 def _collect_selected(
-    src: Path, rels: Sequence[str], patterns: Sequence[str], quota: int
+    src: Path,
+    rels: Sequence[str],
+    patterns: Sequence[str],
+    quota: int,
+    *,
+    secret_repo: str | None = None,
+    secret_allowed: frozenset[tuple[str, str, str]] = frozenset(),
 ) -> list[_Item]:
     root = os.path.realpath(src)
     try:
@@ -437,12 +839,8 @@ def _collect_selected(
         for rel in sorted(set(rels)):
             if not _valid_rel(rel):
                 continue
-            name = rel.rsplit("/", 1)[-1]
             parts = rel.split("/")
-            if _own_entry_name(name) or any(
-                _excluded("/".join(parts[: index + 1]), parts[index], patterns)
-                for index in range(len(parts))
-            ):
+            if _excluded_selection(parts, patterns):
                 continue
             try:
                 parent_fd = _open_parent(root_fd, parts, create=False)
@@ -489,7 +887,10 @@ def _collect_selected(
                 remaining = quota - total
                 if finfo.st_size > remaining:
                     raise QuotaExceeded(f"staging quota exceeded at {rel}")
-                digest, size = _scan_fd(fd, rel, remaining)
+                digest, size = _scan_fd(
+                    fd, rel, remaining,
+                    secret_repo=secret_repo, secret_allowed=secret_allowed,
+                )
             finally:
                 os.close(fd)
             total += size
@@ -511,6 +912,8 @@ def copy_in(
     quota_bytes: int = DEFAULT_QUOTA_BYTES,
     tracked_only: bool = True,
     allow: Sequence[str] = (),
+    secret_allow_file: str | Path | None = None,
+    secret_allow_write_roots: Sequence[str | Path] = (),
 ) -> Manifest:
     if not src.is_dir() or not dst.is_dir():
         raise StagingError("src and dst must be existing directories")
@@ -521,6 +924,23 @@ def copy_in(
     except OSError as exc:
         raise StagingError("cannot inspect dst") from exc
     patterns = tuple(DEFAULT_EXCLUDES) + tuple(exclude)
+    secret_repo: str | None = None
+    secret_allowed: frozenset[tuple[str, str, str]] = frozenset()
+    if secret_allow_file is not None:
+        secret_allowed = load_secret_allowlist(
+            secret_allow_file, workspace=src, write_roots=secret_allow_write_roots
+        )
+        if secret_allowed:
+            try:
+                secret_repo = _git_repo_top(src)
+            except (StagingError, OSError, ValueError) as exc:
+                warnings.warn(
+                    f"secret_allow_file {secret_allow_file}: cannot determine the "
+                    f"repository for {src}: {exc}; using strict secret scan",
+                    UserWarning,
+                    stacklevel=2,
+                )
+                secret_allowed = frozenset()
     try:
         if tracked_only:
             selected = [
@@ -530,9 +950,15 @@ def copy_in(
                     for part in rel.split("/")
                 )
             ]
-            items = _collect_selected(src, selected, patterns, quota_bytes)
+            items = _collect_selected(
+                src, selected, patterns, quota_bytes,
+                secret_repo=secret_repo, secret_allowed=secret_allowed,
+            )
         else:
-            items = _collect(src, patterns, quota_bytes)
+            items = _collect(
+                src, patterns, quota_bytes,
+                secret_repo=secret_repo, secret_allowed=secret_allowed,
+            )
         _copy_items(items, dst)
     except BaseException:
         _clear_dir(dst)
@@ -617,6 +1043,37 @@ def _hash_fd(fd: int) -> tuple[str, int]:
     return digest.hexdigest(), total
 
 
+def _has_secret(data: bytes) -> bool:
+    return any(pattern.search(data) for pattern in _SECRET_PATTERNS)
+
+
+def _report_name(rel: str) -> str:
+    """A refused path as reported: secret-shaped parts of the name are masked."""
+    data = rel.encode("utf-8", "surrogateescape")
+    for pattern in _SECRET_PATTERNS:
+        data = pattern.sub(b"[REDACTED]", data)
+    return data.decode("utf-8", "replace")
+
+
+def _hash_scan_fd(fd: int) -> tuple[str, int, bool]:
+    """Like _hash_fd, plus whether a secret pattern occurs (across chunk edges too)."""
+    digest = hashlib.sha256()
+    total = 0
+    tail = b""
+    hit = False
+    while True:
+        chunk = os.read(fd, _SCAN_CHUNK_BYTES)
+        if not chunk:
+            break
+        total += len(chunk)
+        digest.update(chunk)
+        probe = tail + chunk
+        if not hit and any(pattern.search(probe) for pattern in _SECRET_PATTERNS):
+            hit = True
+        tail = probe[-_SCAN_OVERLAP_BYTES:]
+    return digest.hexdigest(), total, hit
+
+
 def _scan_staged(staged: Path, max_file_bytes: int) -> tuple[dict[str, _Item], dict[str, str]]:
     found: dict[str, _Item] = {}
     refused: dict[str, str] = {}
@@ -640,6 +1097,9 @@ def _scan_staged(staged: Path, max_file_bytes: int) -> tuple[dict[str, _Item], d
             if not _is_valid_utf8_str(entry.name):
                 refused[rel] = "name is not valid UTF-8"
                 continue
+            if _has_secret(entry.name.encode("utf-8")):
+                refused[rel] = _COPY_OUT_SECRET
+                continue
             if stat.S_ISDIR(info.st_mode):
                 pending.append((entry.path, rel))
                 continue
@@ -653,6 +1113,9 @@ def _scan_staged(staged: Path, max_file_bytes: int) -> tuple[dict[str, _Item], d
                     refused[rel] = "symlink target is not valid UTF-8"
                     continue
                 encoded = target.encode("utf-8")
+                if _has_secret(encoded):
+                    refused[rel] = _COPY_OUT_SECRET
+                    continue
                 digest = hashlib.sha256(encoded).hexdigest()
                 found[rel] = _Item(
                     rel, entry.path, "symlink", info.st_mode,
@@ -672,9 +1135,14 @@ def _scan_staged(staged: Path, max_file_bytes: int) -> tuple[dict[str, _Item], d
                     if not stat.S_ISREG(os.fstat(fd).st_mode):
                         refused[rel] = "entry is not a regular file"
                         continue
-                    digest, size = _hash_fd(fd)
+                    digest, size, secret = _hash_scan_fd(fd)
                 finally:
                     os.close(fd)
+                if secret:
+                    # A worker-written credential (v2.1 token-copy lanes) never reaches
+                    # the host; the reason names no value.
+                    refused[rel] = _COPY_OUT_SECRET
+                    continue
                 found[rel] = _Item(
                     rel, entry.path, "file", info.st_mode, digest, size
                 )
@@ -742,11 +1210,9 @@ def _stage_write(root_fd: int, item: _Item, parts: Sequence[str]) -> tuple[int, 
                 dir_fd=parent_fd,
             )
             try:
-                while True:
-                    chunk = os.read(source_fd, 1 << 20)
-                    if not chunk:
-                        break
-                    _write_all(temp_fd, chunk)
+                _copy_fd_checked(
+                    source_fd, temp_fd, item.sha256, item.rel
+                )
                 os.fchmod(temp_fd, stat.S_IMODE(item.mode) & 0o777)
             finally:
                 os.close(temp_fd)
@@ -1265,6 +1731,33 @@ def copy_out(
     refused: Mapping[str, str] | Sequence[str] | None = None,
     max_file_bytes: int = DEFAULT_MAX_FILE_BYTES,
 ) -> CopyOutReport:
+    """Copy staged changes back; every refused name in the report is secret-masked."""
+    report = _copy_out(
+        staged,
+        dst,
+        baseline,
+        allowed_write_paths=allowed_write_paths,
+        allow_agent_files=allow_agent_files,
+        refused=refused,
+        max_file_bytes=max_file_bytes,
+    )
+    masked: dict[str, str] = {}
+    for rel, reason in report.refused.items():
+        masked.setdefault(_report_name(rel), reason)
+    report.refused = masked
+    return report
+
+
+def _copy_out(
+    staged: Path,
+    dst: Path,
+    baseline: Manifest,
+    *,
+    allowed_write_paths: Sequence[str],
+    allow_agent_files: bool = False,
+    refused: Mapping[str, str] | Sequence[str] | None = None,
+    max_file_bytes: int = DEFAULT_MAX_FILE_BYTES,
+) -> CopyOutReport:
     report = CopyOutReport()
     provided_refused: dict[str, str] = {}
     if refused is not None:
@@ -1280,7 +1773,7 @@ def copy_out(
         report.refused.setdefault(rel, reason)
     current, scan_refused = _scan_staged(staged, max_file_bytes)
     for rel, reason in scan_refused.items():
-        report.refused[rel] = reason
+        report.refused[_report_name(rel)] = reason
     refused_prefixes = set(scan_refused) | set(provided_refused)
     refused_folded = {_casefolded_name(name) for name in refused_prefixes}
 
@@ -1356,6 +1849,8 @@ def copy_out(
                                     refused = "report file exceeds its size cap"
                                 else:
                                     data = b"".join(chunks)
+                            if refused is None and data is not None and _has_secret(data):
+                                refused = _COPY_OUT_SECRET
                             if refused is not None:
                                 report.refused[rel] = refused
                             elif data is not None:
@@ -1746,6 +2241,8 @@ def copy_out(
                 if old_rel is not None:
                     report.applied.append(old_rel)
                 report.applied.append(rel)
+                if current[rel].kind == "file":
+                    report.delivered_sha256[rel] = current[rel].sha256
             finally:
                 if held is not None:
                     os.close(held.parent_fd)

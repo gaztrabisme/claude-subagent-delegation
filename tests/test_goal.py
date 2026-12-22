@@ -141,7 +141,8 @@ def test_goal_mcp_prose_rows_use_configured_reviewer(tmp_path: Path, monkeypatch
         state = COMPLETED
         lane = "glm"
 
-        def detail(self):
+        def live_view(self, *, detail=False):
+            assert detail
             return {"run_id": self.run_id, "agent_id": self.agent_id, "state": self.state}
 
     class FakeAgent:
@@ -156,6 +157,10 @@ def test_goal_mcp_prose_rows_use_configured_reviewer(tmp_path: Path, monkeypatch
             return FakeRun()
 
     class FakeRegistry:
+        def find_agent(self, agent_id):
+            assert agent_id == FakeRun.agent_id
+            return None
+
         def select_provider(self, _provider, _fallback):
             return settings.providers["glm"]
 
@@ -173,6 +178,7 @@ def test_goal_mcp_prose_rows_use_configured_reviewer(tmp_path: Path, monkeypatch
     ))
 
     assert result["state"] == COMPLETED
+    assert result["resumable"] is False
     assert seen["goal"].rows[0].kind == "prose"
     assert callable(seen["goal_reviewer"])
 

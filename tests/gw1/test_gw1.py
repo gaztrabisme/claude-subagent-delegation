@@ -95,7 +95,7 @@ class Rig:
         class _Run:
             run_id, agent_id, state, lane = "r", "a", "completed", "glm"
 
-            def detail(self):
+            def live_view(self, *, detail=False):
                 return {"run_id": "r", "agent_id": "a", "state": "completed"}
 
         self.monkeypatch.setattr("subagent.runs.Agent.delegate", lambda self, *a, **k: _Run())

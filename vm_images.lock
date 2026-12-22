@@ -1,5 +1,7 @@
 {
   "subagent-agy:v1": "sha256:1228b42c68b7f2d6ff44c72f0d8119ca52cf3d63b0fa2b38908f455e0fe06768",
   "subagent-claude:v1": "sha256:ba6a8552bf3ab4c1e2f5c51d043b513b6d7e3eec29bdd37fbbec8cc8c82b589c",
+  "subagent-codex:v1": "sha256:c0dda42dbac451d1f9476b2ad51ca59381c7952d7cc16c4bb54c2e2b1d18bfd5",
+  "subagent-dsh:v1": "sha256:7c91af355cef520b414102dece4011f8f79bdd46d967b08badda1d2c3cc97662",
   "subagent-verify-py:v1": "sha256:ccf50c0c8bc4aa9b0b51871e20f830039181a7ff32384b608d890cc5e23f64b0"
 }

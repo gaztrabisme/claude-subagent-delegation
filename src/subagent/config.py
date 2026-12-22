@@ -21,6 +21,7 @@ import logging
 import math
 import os
 import pwd
+import re
 import shlex
 import stat
 import sys
@@ -269,8 +270,19 @@ def kernel_path(path: str | Path) -> Path:
     """The path the kernel, and so Seatbelt, sees: symlinks, `/tmp`, firmlinks
     (`/System/Volumes/Data/...`) and letter case resolved. For a path that does not
     exist yet, its nearest existing ancestor is resolved and the rest appended."""
+    # Python 3.13+ no longer raises on a symlink loop in a non-strict resolve(), so probe
+    # strictly first: ELOOP (3.13+) or RuntimeError (3.11/3.12) is a loop on any version.
+    expanded = Path(path).expanduser()
     try:
-        p = Path(path).expanduser().resolve()
+        expanded.resolve(strict=True)
+    except RuntimeError as exc:
+        raise ValueError(f"{path}: cannot be resolved ({exc}); remove the symlink loop") from exc
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            msg = f"{path}: cannot be resolved ({exc}); remove the symlink loop"
+            raise ValueError(msg) from exc
+    try:
+        p = expanded.resolve()
     except (OSError, RuntimeError) as exc:  # a symlink loop, or an unreadable parent
         raise ValueError(f"{path}: cannot be resolved ({exc}); remove the symlink loop") from exc
     rest: list[str] = []
@@ -347,6 +359,24 @@ def owner_layers_inside(workspace: str | Path, write_roots: Sequence[str | Path]
         if any(_inside(c, r) for c in (spelling, real) for r in roots):
             found.extend(s for s in (str(spelling), str(real)) if s not in found)
     return found
+
+
+def path_inside_roots(path: str | Path, roots: Sequence[str | Path]) -> bool:
+    """Whether *path* lies inside any root by spelling or kernel path (fail closed)."""
+    if not roots:
+        return False
+    try:
+        candidates = (Path(path).expanduser().absolute(), kernel_path(path))
+    except (OSError, ValueError):
+        return True
+    checked: list[Path] = []
+    for root in roots:
+        spelling = Path(root).expanduser().absolute()
+        try:
+            checked.extend((spelling, kernel_path(root)))
+        except (OSError, ValueError):
+            checked.append(spelling)
+    return any(_inside(candidate, root) for candidate in candidates for root in checked)
 
 
 def check_single_link(paths: Sequence[str | Path]) -> None:
@@ -586,6 +616,16 @@ def _path(raw: str | None, default: Path) -> Path:
 def _health(table: Mapping[str, Any]) -> HealthSpec:
     spec = _table(table, "health")
     kind = _str(spec, "kind", "none") or "none"
+    start = _str(spec, "start_command", None)
+    seconds = _num(spec, "cold_load_seconds", 0.0, positive=False) or 0.0
+    if start is not None:
+        if (kind != "llamacpp" or not _bool(table, "local", False)
+                or not table.get("base_url") or not seconds):
+            raise ConfigError("health.start_command requires local llama.cpp, a fixed "
+                              "base_url and positive cold_load_seconds")
+        if not Path(start).expanduser().is_absolute() or "\0" in start:
+            raise ConfigError("health.start_command must name one absolute executable")
+        start = str(Path(start).expanduser())
     return HealthSpec(
         kind=kind,
         url=_str(spec, "url", None),
@@ -593,7 +633,9 @@ def _health(table: Mapping[str, Any]) -> HealthSpec:
         resolve_cmd=_strings(spec, "resolve_cmd"),
         warm=_bool(spec, "warm", False),
         warm_path=_str(spec, "warm_path", "/v1/models") or "/v1/models",
-        cold_load_seconds=_num(spec, "cold_load_seconds", 0.0, positive=False) or 0.0,
+        cold_load_seconds=seconds,
+        start_command=start,
+        require_model=_bool(spec, "require_model", False),
     )
 
 
@@ -656,8 +698,9 @@ _PROVIDER_KEYS = frozenset({
     "idle_timeout", "no_progress_steps", "no_progress_seconds",
     "slot_release_grace_seconds", "adapter", "binary", "experimental", "health",
     "probe", "pricing", "thinking", "deny_read", "network_allow", "monthly_usd_cap",
-    "isolation", "verify_image", "worker_image",
+    "isolation", "verify_image", "worker_image", "roles", "family", "profile",
 })
+_ROLE_NAME_RE = re.compile(r"^[a-z][a-z0-9-]{0,39}$")
 
 
 def _driver_needs_key(driver: str) -> bool:
@@ -690,11 +733,11 @@ def _provider(name: str, table: Mapping[str, Any], core: Mapping[str, Any],
             f"provider {name!r} isolation must be 'host' or 'container'"
         )
     if isolation == "container" and driver not in (
-        DRIVER_CLAUDE, DRIVER_DSH, "antigravity"
+        DRIVER_CLAUDE, DRIVER_DSH, "antigravity", "codex"
     ):
         raise ConfigError(
             f"provider {name!r} isolation = 'container' requires driver "
-            "'claude', 'antigravity' or 'dsh'"
+            "'claude', 'antigravity', 'codex' or 'dsh'"
         )
     if isolation == "container" and driver == "antigravity":
         model = table.get("model")
@@ -702,6 +745,23 @@ def _provider(name: str, table: Mapping[str, Any], core: Mapping[str, Any],
             raise ConfigError(
                 f"provider {name!r} needs a model: the default agy model is refused "
                 "on the free tier"
+            )
+    if isolation == "container" and driver == DRIVER_DSH:
+        model = table.get("model")
+        if not isinstance(model, str) or not model.strip():
+            raise ConfigError(
+                f"provider {name!r} needs a model: a contained dsh lane writes it into "
+                "the in-image model patch"
+            )
+        if re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", model) is None:
+            raise ConfigError(
+                f"provider {name!r} model must be a plain name ([A-Za-z0-9][A-Za-z0-9._-]*) "
+                "in a contained dsh lane"
+            )
+        if table.get("auth") == "login":
+            raise ConfigError(
+                f"provider {name!r}: auth = 'login' cannot run in the container lane "
+                "(the VM holds no account login); use api_key_env"
             )
     worker_image = table.get("worker_image")
     if worker_image is not None:
@@ -762,7 +822,48 @@ def _provider(name: str, table: Mapping[str, Any], core: Mapping[str, Any],
         table.get("monthly_usd_cap"), f"provider {name}: monthly_usd_cap",
         warnings if warnings is not None else [],
     )
+    roles_value = table.get("roles")
+    roles: tuple[str, ...] | None = None
+    if roles_value is not None:
+        if not isinstance(roles_value, list):
+            raise ConfigError(
+                f"provider {name!r} roles must be a list of role names, got {roles_value!r}"
+            )
+        for item in roles_value:
+            if not isinstance(item, str) or not _ROLE_NAME_RE.fullmatch(item):
+                raise ConfigError(
+                    f"provider {name!r} role {item!r} must match "
+                    f"{_ROLE_NAME_RE.pattern}"
+                )
+        roles = tuple(roles_value)
+    family_value = table.get("family")
+    if family_value is not None and (
+        not isinstance(family_value, str) or not _ROLE_NAME_RE.fullmatch(family_value)
+    ):
+        raise ConfigError(
+            f"provider {name!r} family {family_value!r} must match {_ROLE_NAME_RE.pattern}"
+        )
+    profile_value = table.get("profile")
+    if profile_value is not None:
+        if not isinstance(profile_value, str) or not profile_value.strip():
+            raise ConfigError(f"provider {name!r} profile must be a nonempty path")
+        expanded_profile = Path(profile_value).expanduser()
+        if not expanded_profile.is_absolute():
+            raise ConfigError(
+                f"provider {name!r} profile {profile_value!r} must be an absolute path"
+            )
+        profile_value = str(expanded_profile)
+        if warnings is not None and not expanded_profile.exists():
+            warnings.append(
+                f"provider {name}: profile {profile_value} does not exist"
+            )
     extra = {k: v for k, v in table.items() if k not in _PROVIDER_KEYS}
+    if roles is not None:
+        extra["roles"] = roles
+    if family_value is not None:
+        extra["family"] = family_value
+    if profile_value is not None:
+        extra["profile"] = profile_value
     if isolation is not None:
         extra["isolation"] = isolation
     if verify_image is not None:
@@ -832,6 +933,7 @@ class LoopSettings:
     parallel_tool_calls: bool = False
     no_narration: bool = False
     delegate_test_writer: bool = False
+    whole_suite: bool = False
     auto_max_rounds: int = 4
     auto_review: bool = True
     auto_review_cycles: int = 2
@@ -875,6 +977,7 @@ def _loop_settings(loop: Mapping[str, Any]) -> LoopSettings:
         parallel_tool_calls=_knob_bool(loop, "parallel_tool_calls"),
         no_narration=_knob_bool(loop, "no_narration"),
         delegate_test_writer=_knob_bool(loop, "delegate_test_writer"),
+        whole_suite=_knob_bool(loop, "whole_suite"),
         auto_max_rounds=int(_int(loop, "auto_max_rounds", 4)),
         auto_review=_bool(loop, "auto_review", True),
         auto_review_cycles=int(_int(loop, "auto_review_cycles", 2)),
@@ -953,6 +1056,7 @@ class Settings:
     default_provider: str = ""
     providers: dict[str, ProviderConfig] = field(default_factory=dict)
     fallback_chain: tuple[str, ...] = ()
+    routing: dict[str, tuple[str, ...]] = field(default_factory=dict)
     pricing: Mapping[str, Any] = field(default_factory=dict)
     loop: LoopSettings = field(default_factory=LoopSettings)
     vm: Any = field(default_factory=_default_vm)
@@ -1213,6 +1317,32 @@ class Settings:
         return candidate.resolve()
 
 
+def _routing(
+    table: Mapping[str, Any], providers: Mapping[str, ProviderConfig]
+) -> dict[str, tuple[str, ...]]:
+    """Parse and validate the `[routing]` role -> provider preference table."""
+    out: dict[str, tuple[str, ...]] = {}
+    for role, order in table.items():
+        if not isinstance(role, str) or not _ROLE_NAME_RE.fullmatch(role):
+            raise ConfigError(
+                f"[routing] role {role!r} must match {_ROLE_NAME_RE.pattern}"
+            )
+        if not isinstance(order, list) or not all(isinstance(name, str) for name in order):
+            raise ConfigError(f"[routing].{role} must be a list of provider names")
+        for name in order:
+            cfg = providers.get(name)
+            if cfg is None:
+                raise ConfigError(
+                    f"[routing].{role} names {name!r}, which is not a declared provider"
+                )
+            if role not in (cfg.extra.get("roles") or ()):
+                raise ConfigError(
+                    f"[routing].{role} names {name!r}, which does not declare role {role!r}"
+                )
+        out[role] = tuple(order)
+    return out
+
+
 def _validate(settings: Settings, loop: LoopSettings) -> None:
     """Every config error that is about more than one table."""
     known = set(settings.providers)
@@ -1291,6 +1421,7 @@ def load_paths(
     envelope = _table(data, "envelope")
     vm_table = _table(data, "vm")
     provider_tables = _table(data, "providers")
+    routing_table = _table(data, "routing")
 
     from .vm import VmConfig, VmConfigError
 
@@ -1378,6 +1509,7 @@ def load_paths(
         or (next(iter(providers)) if providers else ""),
         providers=providers,
         fallback_chain=_strings(fallback, "chain"),
+        routing=_routing(routing_table, providers),
         pricing=pricing,
         loop=_loop_settings(loop),
         vm=vm_settings,

@@ -4,7 +4,8 @@ Criterion: a provider with no `isolation` key resolves to the container lane; th
 runs only on an explicit opt-in, `isolation = "host"`, set on that named provider in an owner
 config layer (user config, SUBAGENT_CONFIG, or the file passed as `extra`), never in the project
 layer `<project>/.subagent/config.toml`; the codex and grok drivers are refused unless
-containerised, and nothing spawns them on the host.
+containerised, and nothing spawns them on the host. v2.1: codex has a container lane, taken only
+with an explicit `isolation = "container"` (tests/v21_login); grok has none.
 
 Seams (public):
 - `subagent.config.load(project_root=..., extra=...)` and `Settings.provider(name)`
@@ -174,6 +175,8 @@ def _fake_bin(tmp_path: Path, name: str) -> str:
 @pytest.mark.parametrize("driver", ["codex", "grok"])
 def test_codex_and_grok_are_refused_and_never_spawned(tmp_path, spawns, driver, isolation):
     assert base.uncontained_refusal(driver), f"{driver} must stay refused (CG-1)"
+    if driver == "codex" and isolation == "container":
+        pytest.skip("v2.1: explicit codex container lane is accepted (tests/v21_login)")
     table = {"driver": driver, "binary": _fake_bin(tmp_path, driver)}
     if isolation is not None:
         table["isolation"] = isolation

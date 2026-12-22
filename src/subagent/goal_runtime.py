@@ -9,9 +9,18 @@ from typing import Any
 
 from .config import Settings
 from .goal import Goal, GoalError, GoalRow
-from .verify import run_verification
+from .verify import is_noop_verification, run_verification
 
 GoalReviewer = Callable[[list[GoalRow]], Mapping[int, bool | None]]
+
+
+def goal_passed(goal: Goal | None, rows: list[dict[str, Any]] | None) -> bool:
+    """Missing, pending and failed rows all prevent goal acceptance."""
+    if goal is None:
+        return True
+    return len(rows or ()) == len(goal.rows) and all(
+        row.get("passed") is True for row in rows or ()
+    )
 
 
 def pending_uat(goal: Goal) -> list[dict[str, Any]]:
@@ -43,6 +52,10 @@ def evaluate_goal(
     for row, record in zip(goal.rows, result, strict=True):
         if row.kind == "prose":
             prose.append(row)
+            continue
+        if is_noop_verification(row.command):
+            record["passed"] = False
+            record["output_tail"] = "Blocked before execution: no-op check"
             continue
         remaining = None if budget is None else max(0.0, budget - (time.monotonic() - started))
         checked = run_verification(row.command or "", Path(workspace), settings, budget=remaining)

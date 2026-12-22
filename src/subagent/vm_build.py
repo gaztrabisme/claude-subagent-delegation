@@ -43,6 +43,12 @@ IMAGES = (
     # EXPERIMENTAL (S276): opt-in with `--only agy`, never part of the default run.
     ImageSpec("agy", "subagent-agy:v1", "Containerfile.agy", "claude", True,
               default=False, extra_files=("subagent-agy",)),
+    # v2.1 login lane: opt-in with `--only codex`.
+    ImageSpec("codex", "subagent-codex:v1", "Containerfile.codex", "claude", True,
+              default=False, extra_files=("subagent-codex",)),
+    # EXPERIMENTAL: opt-in with `--only dsh`. DeepSeek Harness from npm on node:24-slim.
+    ImageSpec("dsh", "subagent-dsh:v1", "Containerfile.dsh", "dsh", True, default=False,
+              extra_files=("subagent-dsh", "dsh-package.json", "dsh-package-lock.json")),
 )
 
 
@@ -66,7 +72,16 @@ _AGY_VERSION_RE = re.compile(r"[0-9]+\.[0-9]+\.[0-9]+")
 _AGY_SHA512_RE = re.compile(r"[0-9a-f]{128}")
 _AGY_URL_PREFIX = "https://storage.googleapis.com/antigravity-public/antigravity-cli/"
 _AGY_URL_TAIL = r"-[0-9]+/linux-arm/cli_linux_arm64\.tar\.gz"
+_CODEX_VERSION_RE = re.compile(r"[0-9]+\.[0-9]+\.[0-9]+")
+_CODEX_SHA256_RE = re.compile(r"[0-9a-f]{64}")
+_CODEX_URL = ("https://github.com/openai/codex/releases/download/rust-v{version}/"
+              "codex-aarch64-unknown-linux-musl.tar.gz")
 _PYTEST_RE = re.compile(r"(?P<major>[0-9]+)\.[0-9]+\.[0-9]+")
+_DSH_VERSION_RE = re.compile(r"[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z]+(?:\.[0-9A-Za-z]+)*)?")
+_SHA512_INTEGRITY_RE = re.compile(r"sha512-[A-Za-z0-9+/]{86}==")
+_NPM_REGISTRY = "https://registry.npmjs.org/"
+_DSH_PACKAGE = "@deepseek-ai/dsh"
+_DSH_LOCK_KEY = "node_modules/" + _DSH_PACKAGE
 
 
 def _split_base(ref: object) -> tuple[str, str]:
@@ -80,6 +95,8 @@ def _check_values(values: dict) -> None:
     _split_base(values["BASE_IMAGE"])
     if "AGY_VERSION" in values:
         _check_agy(values)
+    if "CODEX_VERSION" in values:
+        _check_codex(values)
     for key in _VERSION_KEYS:
         if key == "PYTEST_VERSION" and key not in values:
             continue  # only a Containerfile that declares the ARG needs the pin
@@ -103,6 +120,80 @@ def _check_agy(values: dict) -> None:
     digest = values.get("AGY_SHA512")
     if not isinstance(digest, str) or _AGY_SHA512_RE.fullmatch(digest) is None:
         raise BuildError("AGY_SHA512 must be 128 lower-case hex characters")
+
+
+def _check_codex(values: dict) -> None:
+    version = values.get("CODEX_VERSION")
+    if not isinstance(version, str) or _CODEX_VERSION_RE.fullmatch(version) is None:
+        raise BuildError(f"CODEX_VERSION must be an exact X.Y.Z version: {version!r}")
+    url = values.get("CODEX_URL")
+    if url != _CODEX_URL.format(version=version):
+        raise BuildError(
+            f"CODEX_URL must be the pinned version's linux arm64 musl tarball: {url!r}")
+    digest = values.get("CODEX_SHA256")
+    if not isinstance(digest, str) or _CODEX_SHA256_RE.fullmatch(digest) is None:
+        raise BuildError("CODEX_SHA256 must be 64 lower-case hex characters")
+def _check_dsh_pin(values: dict) -> None:
+    version = values.get("DSH_VERSION")
+    if not isinstance(version, str) or _DSH_VERSION_RE.fullmatch(version) is None:
+        raise BuildError(f"DSH_VERSION must be an exact npm version: {version!r}")
+    integrity = values.get("DSH_INTEGRITY")
+    if not isinstance(integrity, str) or _SHA512_INTEGRITY_RE.fullmatch(integrity) is None:
+        raise BuildError("DSH_INTEGRITY must be one npm sha512 integrity value")
+
+
+def _read_json_object(path: Path) -> dict:
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise BuildError(f"cannot read {path.name}: {exc}") from exc
+    if not isinstance(data, dict):
+        raise BuildError(f"{path.name} is not a JSON object")
+    return data
+
+
+def _check_dsh_npm(values: dict, images_dir: Path) -> None:
+    """The lockfile and package.json the image installs from agree with the [dsh] pin, and
+    every locked package comes from the npm registry pinned by one sha512 integrity."""
+    version, integrity = values["DSH_VERSION"], values["DSH_INTEGRITY"]
+    lock = _read_json_object(images_dir / "dsh-package-lock.json")
+    if lock.get("lockfileVersion") not in (2, 3):
+        raise BuildError("dsh-package-lock.json must be an npm lockfile v2 or v3")
+    packages = lock.get("packages")
+    if not isinstance(packages, dict):
+        raise BuildError("dsh-package-lock.json has no packages map")
+    dsh = packages.get(_DSH_LOCK_KEY)
+    if not isinstance(dsh, dict):
+        raise BuildError(f"dsh-package-lock.json does not lock {_DSH_PACKAGE}")
+    tarball = f"{_NPM_REGISTRY}{_DSH_PACKAGE}/-/dsh-{version}.tgz"
+    if (dsh.get("version"), dsh.get("integrity"), dsh.get("resolved")) != (
+            version, integrity, tarball):
+        raise BuildError(f"the locked {_DSH_PACKAGE} is not the pinned version and integrity")
+    for name, entry in packages.items():
+        if name == "":
+            continue
+        if not isinstance(name, str) or not name.startswith("node_modules/") \
+                or not isinstance(entry, dict) or entry.get("link"):
+            raise BuildError(f"locked package {name!r} is not a registry package")
+        resolved = entry.get("resolved")
+        if not isinstance(resolved, str) or not resolved.startswith(_NPM_REGISTRY):
+            raise BuildError(f"locked package {name!r} is not resolved on {_NPM_REGISTRY}")
+        found = entry.get("integrity")
+        if not isinstance(found, str) or _SHA512_INTEGRITY_RE.fullmatch(found) is None:
+            raise BuildError(f"locked package {name!r} has no sha512 integrity")
+    root = packages.get("")
+    if not isinstance(root, dict):
+        raise BuildError("dsh-package-lock.json has no root package")
+    deps = root.get("dependencies")
+    if not isinstance(deps, dict) or set(deps) != {_DSH_PACKAGE} or "scripts" in root:
+        raise BuildError(f"the lockfile root must depend on {_DSH_PACKAGE} only")
+    package = _read_json_object(images_dir / "dsh-package.json")
+    if {"scripts", "devDependencies", "optionalDependencies", "overrides"} & set(package):
+        raise BuildError("dsh-package.json may hold dependencies only")
+    if package.get("dependencies") != deps:
+        raise BuildError("dsh-package.json dependencies differ from the lockfile root")
+    if deps[_DSH_PACKAGE] not in (version, "^" + version):
+        raise BuildError(f"dsh-package.json asks for {deps[_DSH_PACKAGE]!r}, not {version!r}")
 
 
 def _logical_lines(text: str) -> list[str]:
@@ -171,6 +262,13 @@ def _pin_values(pins: dict, spec: ImageSpec) -> dict[str, str]:
             values["AGY_VERSION"] = pins["agy"]["version"]
             values["AGY_URL"] = pins["agy"]["url"]
             values["AGY_SHA512"] = pins["agy"]["sha512"]
+        if spec.name == "codex":
+            values["CODEX_VERSION"] = pins["codex"]["version"]
+            values["CODEX_URL"] = pins["codex"]["url"]
+            values["CODEX_SHA256"] = pins["codex"]["sha256"]
+        if spec.name == "dsh":
+            values["DSH_VERSION"] = pins["dsh"]["version"]
+            values["DSH_INTEGRITY"] = pins["dsh"]["integrity"]
     except (KeyError, TypeError) as exc:
         raise BuildError(f"pins.toml is missing {exc}") from exc
     return values
@@ -213,6 +311,9 @@ def build_images(images_dir: Path, lock_path: Path, only: str | None = None) -> 
         if unknown:
             raise BuildError(f"{spec.containerfile} declares unpinned ARG {unknown[0]}")
         _check_values(values)
+        if spec.name == "dsh":
+            _check_dsh_pin(values)
+            _check_dsh_npm(values, images_dir)
         plans.append((spec, {a: values[a] for a in declared}))
     for _, args in plans:  # refuse the whole run before any build starts
         name, pinned = _split_base(args["BASE_IMAGE"])

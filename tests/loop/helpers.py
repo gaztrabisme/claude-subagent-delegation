@@ -72,6 +72,7 @@ class Sandbox(unittest.TestCase):
             "auto_review_cycles": 2,
             "count_tests": True,
             "keep_checkpoints": 20,
+            "whole_suite": True,  # S0 3b: these tests exercise loop mechanics on the detected suite
             "tiers": {"normal": {"model": "claude-sonnet-5"}, "hard": {"model": "claude-opus-5"}},
             "review": {"model": "gpt-5.6-sol"},
             "review_hard": {"model": "gpt-5.6-sol"},

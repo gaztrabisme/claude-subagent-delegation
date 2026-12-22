@@ -1,0 +1,28 @@
+#!/bin/sh
+# Entry script for the codex worker image (v2.1, login-spike shape C1).
+# Writes a fresh CODEX_HOME holding only a custom provider: its base URL is the slot gateway
+# and its key is the per-slot placeholder token, both from the backend's environment. There is
+# no auth.json here; the host proxy adds the owner's login to each request.
+set -eu
+umask 077
+: "${HOME:?HOME is not set}"
+: "${SUBAGENT_CODEX_BASE_URL:?SUBAGENT_CODEX_BASE_URL is not set}"
+: "${SUBAGENT_CODEX_KEY:?SUBAGENT_CODEX_KEY is not set}"
+case "${SUBAGENT_CODEX_BASE_URL}" in
+  http://[0-9]*:[0-9]*) ;;
+  *) echo "subagent-codex: unexpected base URL" >&2; exit 2 ;;
+esac
+CODEX_HOME="${HOME}/.codex"
+export CODEX_HOME
+mkdir -p "${CODEX_HOME}"
+tmp="${CODEX_HOME}/config.toml.$$"
+{
+  printf 'model_provider = "subagent"\n'
+  printf '[model_providers.subagent]\n'
+  printf 'name = "subagent"\n'
+  printf 'base_url = "%s/backend-api/codex"\n' "${SUBAGENT_CODEX_BASE_URL}"
+  printf 'wire_api = "responses"\n'
+  printf 'env_key = "SUBAGENT_CODEX_KEY"\n'
+} > "${tmp}"
+mv -f "${tmp}" "${CODEX_HOME}/config.toml"
+exec codex "$@"

@@ -10,7 +10,8 @@ from tests.conftest import make_settings
 
 from .conftest import LANE, NODE_TAG, agy_provider, container_provider, dsh_provider
 
-FIELDS = ("argv", "env", "route", "env_role", "parse_events", "image")
+FIELDS = ("argv", "env", "route", "env_role", "parse_events", "image",
+          "needs_key", "proxy", "mounts")  # v2.1 login lanes add the last three
 
 
 def _cfg(tmp_path, table, name=LANE):
@@ -28,7 +29,7 @@ def test_harness_has_exactly_the_six_fields():
 def test_container_drivers_are_exactly_claude_antigravity_and_dsh():
     from subagent.container_driver import CONTAINER_DRIVERS
 
-    assert set(CONTAINER_DRIVERS) == {"claude", "antigravity", "dsh"}
+    assert set(CONTAINER_DRIVERS) == {"claude", "antigravity", "dsh", "codex"}  # v2.1
 
 
 def test_the_claude_entry_is_the_p3_driver_unchanged(tmp_path):

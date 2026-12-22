@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import dataclasses
 import json
 import subprocess
 import threading
@@ -62,6 +63,8 @@ def _init_project(tmp_path: Path) -> tuple[Path, list[dict]]:
 
 def _run_parallel_with_worker(root: Path, tasks: list[dict], worker_cls, monkeypatch) -> dict:
     settings = make_settings(root)
+    # S0 3b: no whole-suite default; these tests cover loop mechanics with an explicit check.
+    settings = dataclasses.replace(settings, loop=dataclasses.replace(settings.loop, test_cmd="true"))
     state_dir(root)
     cp = checkpoint.create(root, "before parallel")
     log = root / ".subagent" / "logs" / "parallel.log"

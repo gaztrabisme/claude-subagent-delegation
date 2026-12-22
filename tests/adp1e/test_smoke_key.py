@@ -9,7 +9,7 @@ fakes and a fake CLI (as tests/omlx_pin)."""
 from __future__ import annotations
 
 from ..omlx_pin._support import forbid_real_omlx, write_fake_cli
-from ._support import GPUBOX_KEY, DUMMY_KEY, RecordingServer, run_smoke
+from ._support import DUMMY_KEY, GPUBOX_KEY, RecordingServer, run_smoke
 
 
 def _auth_values(request: dict) -> list[str]:

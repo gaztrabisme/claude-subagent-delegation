@@ -1,24 +1,31 @@
 # subagent
 
-`subagent` hands implementation work to a configured AI coding worker, runs the project's
-checks, asks a different model family to review the tests and changes, and reports the result
-with per-provider usage and cost. The orchestrator writes the plan and test outline; the worker
-implements in rounds. Failed checks and high-severity review findings go back to the worker for
-another round.
+`subagent` lets a coding agent delegate work to a model on another provider or a local server.
+The caller selects a worker and a verification command. The MCP server runs the check after
+the worker exits and reports evidence, usage and cost. The CLI automation loop adds rounds of
+feedback and optional cross-family review.
 
-A goal file adds user acceptance checks to that loop. The runner checks executable rows against
-the final workspace and sends prose rows to the configured reviewer. A tool-call guard classifies
-worker actions on drivers that support it; checkpoints and the test runner provide additional
-protection during the delegation loop.
+**[Quickstart — use Codex to delegate to DeepSeek](docs/codex-deepseek.md)** on macOS with a
+separate offline Python verifier. Codex is the caller here. It needs no Codex worker account.
 
-## Version 2.0: workers are contained by default
+For direct MCP calls, check `verified` before accepting a change. A turn can be `completed`
+with `verified=false`, for example when `verification="true"` was the only check. Inspect
+`verification`, goal rows in `uat`, and the files actually returned in `applied_files` and
+`refused_files`. To request a second opinion, call [review](docs/independent-review.md)
+with the run ID and a container reviewer from a different model family.
+The completion file carries the same `verified` flag. In trace records, use `extra.verified`
+for the overall outcome. `verification_passed` covers the primary command alone, and the
+legacy `end_status` can still be `ACCEPTED` for a no-op command.
+
+## Workers are contained by default
 
 From 2.0, every worker runs in a container lane (Apple `container`, one Linux VM per run)
 unless the owner's own config sets `isolation = "host"` for that provider. A project-level
 `.subagent/config.toml` can never choose the host or widen what a worker sees.
 
-- **What the worker gets:** only the workspace's `git ls-files`, plus any paths the owner lists in
-  `[vm] copy_in_allow`. Untracked, ignored and nested-repository files, `.git/`, `.subagent/` and
+- **Worker inputs** come from `git ls-files` plus non-ignored files selected by the owner's
+  `[vm].copy_in_allow`. The owner can withhold tracked checks from the worker with
+  `[vm].verify_only`. Nested repositories, `.git/`, `.subagent/` and
   the default secret names (`.env`, `*.pem`, `*.key`, `id_rsa*`, `credentials.json`, `.netrc`) never
   reach it. A path with a symlinked parent folder is refused.
 - **Where results land:** a container run copies results back only into a linked git worktree of a
@@ -28,9 +35,10 @@ unless the owner's own config sets `isolation = "host"` for that provider. A pro
 - **Keys and network:** the provider key stays in a host-side proxy; the worker holds a per-run
   token and can reach only that proxy. A provider's `strip_sampling` adapter is applied in the proxy,
   so a worker cannot send generation parameters past it.
-- **Lanes that need the host:** drivers without a base URL (Antigravity, `auth = "login"`) and
-  DeepSeek Harness do not run in the container yet; they need an explicit `isolation = "host"` in
-  the owner's config. Codex and Grok are refused.
+- **Worker support** depends on the driver. DeepSeek Harness accepts API keys in a container.
+  Codex workers require explicit `isolation = "container"`. See the
+  [contained login examples](examples/config.login-lanes.toml) for Codex and Antigravity.
+  Grok workers are refused. Claude and DeepSeek account login require an explicit host lane.
 - **Removed:** the durable workflow engine and its command and MCP tools (unused since v1).
 
 ## Install
@@ -39,7 +47,7 @@ Python 3.11 or later and `uv` are required. From a checkout of this repository, 
 and MCP server:
 
 ```sh
-uv tool install --editable .
+uv tool install .
 ```
 
 Run `subagent init` to create a starter configuration. From the project where you want to use the
@@ -50,21 +58,28 @@ subagent init
 subagent install --for claude
 ```
 
-`--for` accepts `claude`, `codex`, `gemini`, or `copilot`. The installer adds the `/delegate`
+For `claude`, `codex`, `gemini`, or `copilot`, the installer adds the `/delegate`
 skill, native `/plan` and `/goal` prompts, and a project-scoped MCP registration named
 `subagent`. Run it from the project root or pass `--target-dir DIR`. `--timeout SECONDS` sets the
-MCP timeout; `--force` replaces installer-managed files and the `subagent` registration while
-preserving unrelated configuration. Install the matching harness separately and sign in to it as
-usual.
+MCP timeout. `--force` replaces installer-managed files and the `subagent` registration while
+preserving unrelated configuration. For Codex, repeat `--env-var NAME` to forward selected
+environment variables to the MCP server. Only names are written. Install and sign in to the
+matching harness separately.
+
+For a standalone stdio registration use `subagent install --for generic`. See
+[Gemini, Copilot and generic MCP clients](docs/mcp-clients.md) for connection checks
+and [routing and recovery](docs/routing-and-recovery.md) for provider selection and retries.
+
+Operators managing a shared installation can [qualify, pin and roll back a release](docs/production-release.md).
 
 ## Configure providers
 
 A provider is a worker configuration: a driver plus a model endpoint or CLI login. There are no
-built-in worker accounts; `subagent init` starts from the examples in this checkout and detects
+built-in worker accounts. `subagent init` starts from the packaged examples and detects
 installed `claude`, `codex`, and `grok` CLIs by checking whether their
 executables are on `PATH`. Detection does not launch a CLI or contact a service. The wizard lets
-you choose detected CLIs and example providers. `--yes` writes without prompts and includes all
-detected CLIs; `--from EXAMPLE` selects a seed, `--path PATH` changes the config destination, and
+you choose detected CLIs and example providers. `--yes` alone writes the full example plus detected
+CLIs. `--from EXAMPLE --yes` writes only that preset. `--path PATH` changes the config destination, and
 `--force` overwrites an existing destination.
 
 The `delegate` tool's `model` argument selects any model the provider serves; `model` in config
@@ -105,6 +120,7 @@ For an opt-in Claude Code login worker, configure a Claude provider with `auth =
 [providers.claude]
 driver = "claude"
 auth = "login"
+isolation = "host"
 
 [providers.claude.pricing]
 kind = "flat_plan"
@@ -115,7 +131,13 @@ history and quota; select it with `subagent use claude`. See [Limitations](#limi
 
 ### DeepSeek Harness
 
-The experimental `dsh` driver runs DeepSeek Harness in headless JSON mode. Install the DSH CLI
+Use `subagent init --from deepseek-container --yes` for an API-key worker with an offline
+Python verifier. The container image includes DSH. This mode uses the container boundary and
+the host-side API proxy. Each call starts a new session. For another attempt, submit a new
+`delegate` with the full task and feedback.
+
+For an **explicit host lane**, the experimental `dsh` driver runs DeepSeek Harness in
+headless JSON mode. Install the DSH CLI
 and set `binary` if it is not named `dsh` on `PATH`. The driver writes prompts to stdin, resumes
 the returned DSH session id, translates DSH events for subagent's run and usage tracking, and
 installs the packaged bridge from `integrations/dsh-guard/` on every run.
@@ -131,6 +153,7 @@ Configure API-key authentication with a key variable that the driver maps to `DE
 ```toml
 [providers.deepseek]
 driver = "dsh"
+isolation = "host"
 vendor = "deepseek"
 api_key_env = "DEEPSEEK_API_KEY"
 experimental = true
@@ -143,6 +166,7 @@ authentication, use `auth = "login"` without `api_key_env`:
 ```toml
 [providers.deepseek-login]
 driver = "dsh"
+isolation = "host"
 vendor = "deepseek"
 auth = "login"
 max_agents = 1
@@ -182,7 +206,9 @@ subagent doctor
 ```
 
 `subagent doctor --provider NAME` checks one provider; `--prompt` also runs a small provider turn,
-`--no-probe` checks config and binaries only, and `--json` returns structured results.
+`--no-probe` checks local setup, and `--json` returns structured results. For container
+workers check the selected provider's `setup_ready` and `setup_reason`. The live service,
+image digests and isolation checks are tested at dispatch.
 
 When the keys are set for the MCP server by a sourced file rather than by your shell, name that
 file in `SUBAGENT_ENV_FILE`; `doctor` reads it before checking providers, defaulting to
@@ -210,6 +236,8 @@ from a terminal as well:
 subagent run --plan .subagent/PLAN.md --goal GOAL.md --auto --wait 540
 ```
 
+`subagent run --verification "pytest -q tests/test_task.py"` uses that task's own check command to decide pass/fail, ahead of `[loop].test_cmd` and the detected suite.
+
 Run `uv run subagent --help` for the command list. The installed harness integration is the
 usual path; individual loop commands are available for manual workflows.
 
@@ -220,7 +248,7 @@ usual path; individual loop commands are available for manual workflows.
 `deny_read=[str(session_folder)]` for its `~/.autoresearch/<session>/` scoring scripts
 and validation data. Children never call autoresearch.
 
-On macOS, every `claude`, `codex`, `dsh`, and `antigravity` child and its
+On macOS, host-lane `claude`, `dsh`, and `antigravity` children and their
 descendants run inside `sandbox-exec`. Writes are confined to the workspace,
 that agent's state, temporary files, and the driver's runtime directories; the
 approval socket directory is write-denied, and an agent cannot read another
@@ -251,14 +279,11 @@ network_allow = ["auth.example.com", "*.assets.example.net"]
 The profile confines writes to the workspace, the agent's own state and the
 driver's runtime directories. Explicit write denies override those allows for
 protected Git state, the approval socket directory and installed guard code.
-Codex uses `danger-full-access` only inside this outer profile, so its own
-workspace mode cannot weaken the Seatbelt network and filesystem rules. The
-shared guard also denies file-tool writes to the workspace's `.git` for every
-driver.
+The shared guard also denies file-tool writes to the workspace's `.git`.
 
 The `deny_read` option remains path isolation: reads outside those paths remain
 allowed. Paths are resolved when the child starts; copies of excluded data at
-other paths are not covered by that exclusion. These four drivers also get the
+other paths are not covered by that exclusion. These host drivers also get the
 macOS write and egress profiles described above.
 Providers can also set `deny_read = ["~/.autoresearch"]` in their TOML table;
 provider and per-call restrictions are merged and kept across continuations and
@@ -288,7 +313,10 @@ writes. Validate a block or file before running it with:
 subagent doctor --goal GOAL.md
 ```
 
-Command rows run on the server after the final worker round, in the selected workspace. The guard
+For direct MCP calls and single-worker CLI runs on container workers, the server runs command
+rows offline on the worker volume. Prose rows stay pending and prevent verified acceptance.
+Use executable checks for
+unattended container runs. The guard
 uses the existing verification command classifier and adds no goal-specific allowlist. It can
 allow safe read-only commands such as `cat`, `grep`, `rg`, and `test`; read-only Git commands such
 as `git status` and `git diff`; test/build runners such as `pytest`, `tox`, `nose2`, `unittest`,
@@ -298,8 +326,8 @@ arbitrary interpreter snippets are not generally allowed. Only an `ALLOW` verdic
 command. A denied or escalated check is blocked without calling a supervisor, recorded as failed,
 and leaves the run `completed_unverified`; a command passes only on exit code zero. Timeouts and
 execution errors fail the check. The result
-includes each UAT row and a bounded output tail. Prose rows go to the configured cross-family
-reviewer; without a reviewer verdict they remain pending. Prose review does not replace command
+includes each UAT row and a bounded output tail. Where supported, prose rows go to the configured
+reviewer. Without a reviewer verdict they remain pending. Prose review does not replace command
 checks. A goal with only prose has no server-side goal check, which `doctor --goal` reports.
 
 ## Configuration and usage records
@@ -319,6 +347,7 @@ The main loop settings live in `[loop]`:
   `--test-outline FILE` to
   `[loop.test_writer].provider` and reviews the generated tests before execution. It requires a
   configured test writer and `[loop].review_tests = true`; the outline flag is still the trigger.
+- `whole_suite` defaults to `false`; setting it to `true` lets a round fall back to the detected whole-suite command when neither `--verification` nor `test_cmd` is given.
 
 `[core].compact_window` and `[providers.NAME].compact_window` are token counts for Claude context
 compaction. The default is 1,000,000 tokens; a provider value overrides the core value. Provider
@@ -459,14 +488,11 @@ Details, per-run numbers, methodology and how to add tasks: [docs/benchmark.md](
 
   | Driver | Tool-call protection |
   |---|---|
-  | Claude (`claude`) | PreToolUse hook with the subagent classifier. |
-  | Codex (`codex`) | Classifier hook inside the macOS filesystem and egress profile; Codex uses full access only inside that outer boundary. |
-  | Grok (`grok`) | Built-in sandbox by default; uses Grok's native hook path when configured. |
-  | DeepSeek Harness (`dsh`) | Packaged pre-execute bridge to the subagent approval hook; fails closed. |
-  | Antigravity (`antigravity`) | No installed approval hook; runs under the server's macOS filesystem and egress profile, with its CLI sandbox as an inner layer; experimental. |
-
-  With `[guard].supervisor = "off"`, Codex's hook is disabled but its macOS
-  filesystem and egress profile remains.
+  | Claude (`claude`) | Container isolation by default. Host mode uses a PreToolUse hook. |
+  | Codex (`codex`) | Explicit container worker only. Follow-ups start a fresh thread. |
+  | Grok (`grok`) | Worker dispatch is refused. |
+  | DeepSeek Harness (`dsh`) | Container isolation with an API key. Host mode uses a pre-execute approval bridge. |
+  | Antigravity (`antigravity`) | Experimental. The contained login worker can read its dedicated login token. |
 
 - **Windows is unsupported.**
 - **Claude login uses the owner's account.** The opt-in Claude provider setting `auth = "login"`

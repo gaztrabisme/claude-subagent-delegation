@@ -56,6 +56,10 @@ If the command fails, its output is not valid JSON, `loop_auto` is missing, or i
    set `test_cmd` / `test_globs` (`[loop]` table) in the user config or a `$SUBAGENT_CONFIG` file
    outside the workspace; the project's `.subagent/config.toml` may not set them. Install
    the test framework first if needed (e.g. `npm install`).
+   **Workspace:** when the config has a `[vm]` table, the workspace must be a linked worktree
+   (`git worktree add`) of a repository listed in `[vm].package_repos`. A main checkout or any
+   other repository is refused before work starts (`worktree_is_main_checkout`,
+   `worktree_not_registered`); this happened twice on 2026-12-20.
 2. **Plan**: write `.subagent/PLAN.md`: goal, files, public interfaces (signatures, types),
    behavior, edge cases, constraints. Be concrete: the worker cannot ask questions.
    For parallel work also write one plan per part plus `.subagent/parallel.json`:

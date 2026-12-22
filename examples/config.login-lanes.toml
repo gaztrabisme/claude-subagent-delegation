@@ -1,0 +1,20 @@
+# v2.1 contained login lanes (src/subagent/login_lanes.py). Layer these on the owner config.
+
+# Codex on the owner's ChatGPT login (login spike shape C1). The worker container has no
+# auth.json; the host proxy reads ~/.codex/auth.json (or $CODEX_HOME/auth.json) per request and
+# allows only POST /backend-api/codex/responses to chatgpt.com. The host codex CLI keeps the
+# token fresh; the proxy never refreshes. Image: `subagent vm build-images --only codex`.
+[providers.codex]
+driver = "codex"
+isolation = "container"   # required: the default and "host" stay refused (CG-1)
+model = "gpt-6-luna"
+
+# Gemini through agy on the owner's Google login (token copy). Log in once with
+# scripts/agy_login_prep.sh; each run mounts the volume read-only and copies it into the tmpfs
+# HOME. Egress: cloudcode-pa.googleapis.com and oauth2.googleapis.com only.
+[providers.gemini]
+driver = "antigravity"
+vendor = "gemini"
+login_volume = "subagent-login-gemini"
+isolation = "container"
+model = "gemini-4-hydrogen"

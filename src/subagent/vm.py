@@ -78,6 +78,7 @@ _ROUTE_ENV = frozenset({
     "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY",
     "GOOGLE_GEMINI_BASE_URL", "GEMINI_API_KEY",
     "DEEPSEEK_BASE_URL", "DEEPSEEK_API_KEY",
+    "SUBAGENT_CODEX_BASE_URL", "SUBAGENT_CODEX_KEY", "SUBAGENT_SLOT_TOKEN",
 })
 # Worker env roles: role -> (base-URL name, token name). The caller picks a
 # role, never a value; the backend fills both from the slot.
@@ -85,7 +86,14 @@ ENV_ROLES = {
     "anthropic": ("ANTHROPIC_BASE_URL", "ANTHROPIC_AUTH_TOKEN"),
     "gemini": ("GOOGLE_GEMINI_BASE_URL", "GEMINI_API_KEY"),
     "deepseek": ("DEEPSEEK_BASE_URL", "DEEPSEEK_API_KEY"),
+    # v2.1 login lanes (login_lanes.py). codex: the C1 provider's base URL and placeholder
+    # key (the slot token). gemini-login: agy's CONNECT proxy; the slot token is unused there.
+    "codex": ("SUBAGENT_CODEX_BASE_URL", "SUBAGENT_CODEX_KEY"),
+    "gemini-login": ("HTTPS_PROXY", "SUBAGENT_SLOT_TOKEN"),
 }
+# A login volume mounted read-only into a worker (login_lanes.AGY_LOGIN_MOUNT).
+_LOGIN_VOLUME_RE = re.compile(r"subagent-login-[a-z0-9][a-z0-9-]{0,40}")
+_LOGIN_MOUNT_RE = re.compile(r"/run/subagent-login(?:-[a-z0-9-]{1,40})?")
 _CLI_ENV_NAMES = ("PATH", "HOME", "LANG", "TERM", "TMPDIR")
 _SIZE_RE = re.compile(r"^([0-9]+)([MG])$")
 _DIGEST_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
@@ -287,6 +295,11 @@ class VmConfig:
     # are resolved, existing repository top levels (never linked worktrees or
     # subdirectories); owner-only, like the rest of [vm].
     package_repos: tuple[str, ...] = ()
+    # Owner-reviewed allowlist for secret-shaped files in staging (SV-103).
+    # Absent means today's strict scan.
+    secret_allow_file: Path | None = None
+    # Exact tracked files withheld from workers and restored for offline verification.
+    verify_only: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
         if type(self.slots) is not int or not 1 <= self.slots <= 32:
@@ -362,6 +375,31 @@ class VmConfig:
             if not isinstance(item, str) or not item.strip():
                 raise VmConfigError("copy_in_allow entries must be nonempty strings")
         object.__setattr__(self, "copy_in_allow", tuple(allow))
+        if not isinstance(self.verify_only, (list, tuple)):
+            raise VmConfigError("verify_only must be a list of relative file paths")
+        for rel in self.verify_only:
+            if (
+                not isinstance(rel, str) or not staging._valid_rel(rel)
+                or not rel.isprintable() or rel.startswith("~") or rel.strip() != rel
+                or any(c in rel for c in "*?[]\\:")
+                or any(part.casefold() in (".git", ".subagent") for part in rel.split("/"))
+            ):
+                raise VmConfigError("verify_only requires exact safe relative files, no globs")
+        object.__setattr__(self, "verify_only", tuple(dict.fromkeys(self.verify_only)))
+        allow_file = self.secret_allow_file
+        if allow_file is not None:
+            if isinstance(allow_file, (str, os.PathLike)):
+                raw_file = os.fspath(allow_file)
+                if not isinstance(raw_file, str) or "\0" in raw_file:
+                    raise VmConfigError("secret_allow_file must be an absolute path")
+                expanded = Path(raw_file).expanduser()
+            else:
+                raise VmConfigError("secret_allow_file must be an absolute path")
+            if not expanded.is_absolute():
+                raise VmConfigError(
+                    "secret_allow_file must be an absolute path (after expanding ~)"
+                )
+            object.__setattr__(self, "secret_allow_file", expanded)
 
     @classmethod
     def from_table(cls, table: Mapping[str, Any]) -> VmConfig:
@@ -403,6 +441,20 @@ class DestroyFailed(IsolationError):
 
 class ImageLockError(IsolationError):
     """`vm_images.lock` is missing, unreadable or malformed."""
+
+
+def _checked_login_mounts(mounts: object) -> list[tuple[str, str]]:
+    """Only named login volumes, only at their fixed read-only path; anything else refuses."""
+    out: list[tuple[str, str]] = []
+    for item in list(mounts or ()):  # type: ignore[call-overload]
+        if (
+            not isinstance(item, tuple) or len(item) != 2
+            or not isinstance(item[0], str) or not _LOGIN_VOLUME_RE.fullmatch(item[0])
+            or not isinstance(item[1], str) or not _LOGIN_MOUNT_RE.fullmatch(item[1])
+        ):
+            raise SpawnRefused("mount_refused", f"refusing mount {item!r}")
+        out.append(item)
+    return out
 
 
 def load_image_lock(path: Path) -> dict[str, str]:
@@ -598,6 +650,7 @@ class IsolationBackend(Protocol):
     def run(
         self, vm: VmSlot, argv: Sequence[str], *, env: Mapping[str, str] | None = None,
         timeout: float | None = None, env_role: str = "anthropic",
+        mounts: Sequence[tuple[str, str]] = (),
     ) -> RunResult: ...
 
     def verify(
@@ -749,6 +802,57 @@ def _member_digest(
     except (OSError, tarfile.TarError):
         return None
     return digest.hexdigest()
+
+
+def _archive_workspace_state(archive_path: Path) -> dict[str, tuple[str, str]] | None:
+    """Map regular files and symlinks in a volume tar to (kind, sha256)."""
+    state: dict[str, tuple[str, str]] = {}
+    try:
+        with tarfile.open(archive_path, mode="r:*") as archive:
+            for member in archive:
+                normalised, parts = _split_member_name(member.name)
+                if normalised is None:
+                    return None
+                if not parts or member.isdir():
+                    continue
+                if any(part in (".git", ".subagent") for part in parts):
+                    continue
+                if member.isreg():
+                    digest = _member_digest(archive, member)
+                    if digest is None:
+                        return None
+                    state[normalised] = ("file", digest)
+                elif member.issym():
+                    encoded = (member.linkname or "").encode("utf-8", "surrogateescape")
+                    state[normalised] = (
+                        "symlink", hashlib.sha256(encoded).hexdigest()
+                    )
+                else:
+                    state[normalised] = ("other", "")
+    except (OSError, tarfile.TarError):
+        return None
+    return state
+
+
+def _changed_workspace_files(
+    baseline: staging.Manifest | None,
+    current: dict[str, tuple[str, str]] | None,
+    withheld: Sequence[str] = (),
+) -> int | None:
+    if baseline is None or current is None:
+        return None
+    changed = 0
+    for rel in baseline.keys() | current.keys():
+        if any(part in (".git", ".subagent") for part in rel.split("/")):
+            continue
+        expected = baseline.entries.get(rel)
+        actual = current.get(rel)
+        if actual is None and rel in withheld:
+            continue
+        if (expected is None or actual is None
+                or expected.kind != actual[0] or expected.sha256 != actual[1]):
+            changed += 1
+    return changed
 
 
 def _staged_matches_baseline(target: Path, expected: object) -> bool:
@@ -999,6 +1103,9 @@ class AppleContainerBackend:
         self.worktrees = worktrees
         self._active_process: subprocess.Popen[bytes] | None = None
         self._active_name: str | None = None
+        # Absolute wall-clock deadline shared by setup, worker, verifier and copy-out.
+        # Cleanup is outside this budget so cancellation can always release a slot.
+        self.run_deadline: float | None = None
         # Set by cancel(): a container operation that has not spawned yet must
         # not start, and one already running is killed by _active_process.
         self._cancelled = threading.Event()
@@ -1104,23 +1211,25 @@ class AppleContainerBackend:
             try:
                 while True:
                     remaining = deadline - time.monotonic()
+                    if self._cancelled.is_set():
+                        failure = IsolationError("cancelled", "container transfer was cancelled")
+                        break
+                    if self.run_deadline is not None:
+                        remaining = min(remaining, self.run_deadline - time.time())
                     if remaining <= 0:
                         failure = IsolationError(
                             "timeout", f"container command timed out after {timeout} seconds"
                         )
                         break
                     try:
-                        ready, _, _ = select.select([descriptor], [], [], remaining)
+                        ready, _, _ = select.select([descriptor], [], [], min(remaining, 0.25))
                     except (OSError, ValueError) as exc:
                         failure = IsolationError(
                             "cli_failed", f"cannot read container output: {exc}"
                         )
                         break
                     if not ready:
-                        failure = IsolationError(
-                            "timeout", f"container command timed out after {timeout} seconds"
-                        )
-                        break
+                        continue
                     try:
                         chunk = os.read(descriptor, 1 << 16)
                     except OSError as exc:
@@ -1495,6 +1604,8 @@ class AppleContainerBackend:
     def _check_cancelled(self) -> None:
         if self._cancelled.is_set():
             raise IsolationError("cancelled", "container operation was cancelled")
+        if self.run_deadline is not None and time.time() >= self.run_deadline:
+            raise IsolationError("timeout", "container run deadline expired")
 
     def _gate_call(
         self, vm: VmSlot, *, network: bool, canary: bool, http: bool = False
@@ -1709,6 +1820,7 @@ class AppleContainerBackend:
         network: str,
         command: Sequence[str],
         env: Mapping[str, str],
+        mounts: Sequence[tuple[str, str]] = (),
     ) -> list[str]:
         argv = [
             "run", "--rm", "--name", name, "--network", network,
@@ -1718,6 +1830,8 @@ class AppleContainerBackend:
             "--read-only", "--cap-drop", "ALL", "--tmpfs", "/tmp",
             "-v", f"{vm.volume}:/workspace", "-w", "/workspace",
         ]
+        for volume, target in mounts:
+            argv.extend(["--mount", f"type=volume,source={volume},target={target},readonly"])
         for key, value in env.items():
             argv.extend(["-e", f"{key}={value}"])
         argv.append(vm.image_tag)
@@ -1728,6 +1842,10 @@ class AppleContainerBackend:
         self, vm: VmSlot, name: str, argv: Sequence[str], timeout: float | None
     ) -> RunResult:
         self._check_cancelled()
+        if self.run_deadline is not None:
+            # The spawn gate itself may have consumed most of the caller's budget.
+            remaining = max(0.0, self.run_deadline - time.time())
+            timeout = min(timeout, remaining) if timeout is not None else remaining
         path = self._cli_path()
         try:
             process = subprocess.Popen(
@@ -1742,6 +1860,9 @@ class AppleContainerBackend:
         self._active_process, self._active_name = process, name
         timed_out = False
         try:
+            # cancel() may have run while Popen was returning, before publication.
+            if self._cancelled.is_set():
+                self.cancel()
             out, err = process.communicate(timeout=timeout)
         except subprocess.TimeoutExpired:
             timed_out = True
@@ -1750,6 +1871,7 @@ class AppleContainerBackend:
             try:
                 out, err = process.communicate(timeout=5)
             except subprocess.TimeoutExpired:
+                self._reap(process)
                 out, err = b"", b""
         finally:
             self._active_process, self._active_name = None, None
@@ -1769,7 +1891,7 @@ class AppleContainerBackend:
     def _stop_by_name(self, name: str) -> None:
         for verb in ("kill", "stop"):
             try:
-                code, _, _ = self._run_cli([verb, name])
+                code, _, _ = self._run_cli([verb, name], timeout=min(2.0, self.config.cli_timeout))
             except Exception:  # noqa: BLE001 - cleanup never masks the timeout
                 continue
             if code == 0:
@@ -1778,6 +1900,7 @@ class AppleContainerBackend:
     def run(
         self, vm: VmSlot, argv: Sequence[str], *, env: Mapping[str, str] | None = None,
         timeout: float | None = None, env_role: str = "anthropic",
+        mounts: Sequence[tuple[str, str]] = (),
     ) -> RunResult:
         started = time.monotonic()
         self._check_cancelled()
@@ -1786,6 +1909,7 @@ class AppleContainerBackend:
             if not isinstance(env_role, str) or env_role not in ENV_ROLES:
                 raise SpawnRefused("env_refused", f"unknown env role {env_role!r}")
             self._check_env(caller)
+            mounts = _checked_login_mounts(mounts)
         except SpawnRefused as exc:
             self._trace(
                 "run", vm.slot, outcome="refused", reason=exc.reason,
@@ -1804,7 +1928,7 @@ class AppleContainerBackend:
             token_name: vm.slot_token,
             **caller,
         }
-        full = self._worker_argv(vm, name, vm.network, argv, entries)
+        full = self._worker_argv(vm, name, vm.network, argv, entries, mounts)
         try:
             result = self._execute(vm, name, full, timeout)
         except IsolationError as exc:
@@ -2049,7 +2173,24 @@ class AppleContainerBackend:
                 stage,
                 tracked_only=True,
                 allow=self.config.copy_in_allow,
+                secret_allow_file=self.config.secret_allow_file,
+                secret_allow_write_roots=(vm.worktree,),
             )
+            if self.config.verify_only:
+                # copy_in_allow can also select untracked files. A private check
+                # must always be tracked, even when those globs overlap it.
+                tracked = (
+                    set(staging._tracked_selection(vm.worktree, ()))
+                    if self.config.copy_in_allow else manifest.keys()
+                )
+                for rel in self.config.verify_only:
+                    entry = manifest.get(rel)
+                    if rel not in tracked or entry is None or entry.kind != "file":
+                        raise SpawnRefused(
+                            "protected_unrestorable", f"verify_only needs a tracked file: {rel}"
+                        )
+                    # Retain its digest and copy-out protection in the baseline.
+                    (stage / rel).unlink()
             gate = self._gate(vm, network=False, canary=False)
             self._check_cancelled()
             try:
@@ -2111,6 +2252,7 @@ class AppleContainerBackend:
         allow_agent_files: bool = False,
         protected: Sequence[str] = (),
     ) -> staging.CopyOutReport:
+        protected = (*protected, *self.config.verify_only)
         started = time.monotonic()
         self._check_cancelled()
 
@@ -2237,6 +2379,41 @@ class AppleContainerBackend:
         )
         return report
 
+    def workspace_changed_files(self, vm: VmSlot) -> int | None:
+        """Count files changed in the slot volume since copy_in; None if unknown."""
+        if vm.baseline is None:
+            return None
+        helper = _xfer_name(vm.slot)
+        stage_root: Path | None = None
+        try:
+            stage_root = self._temp_dir()
+            archive = stage_root / "snapshot.tar"
+            self._gate(vm, network=False, canary=False)
+            self._check_cancelled()
+            try:
+                self._start_helper(vm, helper)
+                code, err = self._run_cli_to_file(
+                    ["exec", "-u", "0", helper, "tar", "-cf", "-", "-C", "/workspace", "."],
+                    archive,
+                    cap=self.config.copy_out_max_bytes,
+                )
+                if code != 0:
+                    raise IsolationError(
+                        "copy_out_failed", _decode(err).strip() or f"exit {code}"
+                    )
+            finally:
+                self._remove_container(helper)
+            return _changed_workspace_files(
+                vm.baseline, _archive_workspace_state(archive), self.config.verify_only
+            )
+        except IsolationError as exc:
+            if exc.reason == "cancelled":
+                raise
+            return None
+        finally:
+            if stage_root is not None:
+                shutil.rmtree(stage_root, ignore_errors=True)
+
     # --- verification against the host's locked files (P3 r2) -------------
 
     def restore_protected(
@@ -2254,11 +2431,13 @@ class AppleContainerBackend:
         copy (REVIEW-P3-claude-r2 BLOCKING 1).
 
         A baseline protected path that the host deleted since copy_in is
-        skipped. One that still exists but cannot be copied safely (a symlink,
-        a directory, a path outside the worktree) fails closed with
+        skipped unless the owner requires it via verify_only. One that still
+        exists but cannot be copied safely (a symlink, a directory, a path
+        outside the worktree) fails closed with
         ``protected_unrestorable``: verification must not silently run with
         fewer locked tests.
         """
+        protected = (*protected, *self.config.verify_only)
         if not protected:
             return
         self._check_cancelled()
@@ -2267,7 +2446,16 @@ class AppleContainerBackend:
         try:
             stage = stage_root / "protected"
             stage.mkdir()
-            self._stage_protected(vm.worktree, stage, vm.baseline, protected)
+            self._stage_protected(
+                vm.worktree, stage, vm.baseline, protected, self.config.verify_only
+            )
+            for rel in self.config.verify_only:
+                if vm.baseline is None or not _staged_matches_baseline(
+                    stage / rel, vm.baseline.get(rel)
+                ):
+                    raise IsolationError(
+                        "protected_unrestorable", f"missing or changed verify_only file: {rel}"
+                    )
             archive = stage_root / "volume.tar"
             self._gate(vm, network=False, canary=False)
             self._check_cancelled()
@@ -2319,6 +2507,7 @@ class AppleContainerBackend:
         stage: Path,
         baseline: staging.Manifest | None,
         protected: Sequence[str],
+        verify_only: Sequence[str] = (),
     ) -> None:
         """Collect the host's protected regular files, failing closed otherwise."""
         if baseline is None:
@@ -2346,6 +2535,10 @@ class AppleContainerBackend:
                 raise IsolationError(
                     "protected_unrestorable", f"cannot resolve {rel}: {exc}"
                 ) from exc
+            if rel in verify_only and resolved != candidate:
+                raise IsolationError(
+                    "protected_unrestorable", f"{rel} has a symlinked parent"
+                )
             if resolved != root and root not in resolved.parents:
                 raise IsolationError(
                     "protected_unrestorable",

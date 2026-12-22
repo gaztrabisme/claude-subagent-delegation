@@ -1,0 +1,33 @@
+# subagent-codex:v1 - codex worker image (v2.1 login lane, shape C1).
+# Built only by `subagent vm build-images --only codex`. The musl release tarball is fetched from
+# the pinned GitHub release URL and checked against the pinned sha256 before it is unpacked; no
+# installer script runs. The image holds no login: the host proxy injects it per request.
+# python3 is for the egress canary (subagent-canary), which runs before every worker.
+ARG BASE_IMAGE
+ARG CODEX_VERSION
+ARG CODEX_URL
+ARG CODEX_SHA256
+FROM ${BASE_IMAGE}
+ARG CODEX_VERSION
+ARG CODEX_URL
+ARG CODEX_SHA256
+USER root
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends python3 ca-certificates curl git \
+    && apt-get clean \
+    && find /var/lib/apt/lists -type f -delete
+RUN curl --fail --silent --show-error --location --output /tmp/codex.tar.gz "${CODEX_URL}" \
+    && printf '%s  %s\n' "${CODEX_SHA256}" /tmp/codex.tar.gz | sha256sum --check - \
+    && tar -xzf /tmp/codex.tar.gz -C /tmp codex-aarch64-unknown-linux-musl \
+    && mv /tmp/codex-aarch64-unknown-linux-musl /usr/local/bin/codex \
+    && chmod 0755 /usr/local/bin/codex \
+    && printf '%s\n' "${CODEX_VERSION}" > /usr/local/share/codex-version \
+    && rm -f /tmp/codex.tar.gz
+RUN userdel -r node \
+    && groupadd -g 1000 worker \
+    && useradd -u 1000 -g 1000 -m -d /home/worker -s /bin/sh worker
+COPY subagent-codex /usr/local/bin/subagent-codex
+COPY subagent-canary /usr/local/bin/subagent-canary
+RUN chmod 0755 /usr/local/bin/subagent-codex /usr/local/bin/subagent-canary
+WORKDIR /workspace
+USER 1000:1000

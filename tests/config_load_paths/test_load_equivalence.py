@@ -8,7 +8,6 @@ from __future__ import annotations
 
 import dataclasses
 import importlib.util
-import subprocess
 import sys
 from pathlib import Path
 
@@ -19,7 +18,6 @@ from subagent import config
 from tests.conftest import default_providers, write_config
 
 REPO = Path(__file__).resolve().parents[2]
-BASE_COMMIT = "16fa308"
 EXAMPLES = sorted((REPO / "examples").glob("config.*.toml"))
 # SV-95: a project layer may set only project-safe keys.
 PROJECT_TABLE = {"core": {"summary_tokens": 2}}
@@ -27,8 +25,7 @@ PROJECT_TABLE = {"core": {"summary_tokens": 2}}
 
 @pytest.fixture(scope="module")
 def base_config(tmp_path_factory):
-    src = subprocess.run(["git", "show", f"{BASE_COMMIT}:src/subagent/config.py"], cwd=REPO,
-                         capture_output=True, text=True, check=True).stdout
+    src = Path(__file__).with_name("config_base.py.txt").read_text(encoding="utf-8")
     # The baseline predates DRV-1 (cefbbe8): it imports DRIVER_OMP, which no longer exists. Give it the
     # removed constant locally so the baseline code runs unchanged; no kept driver is affected.
     imp, anchor = "    DRIVER_OMP,\n", "from . import adapter\n"
@@ -48,7 +45,7 @@ def base_config(tmp_path_factory):
 # run_id (FLK-2), stream_cut_backoff and stream_cut_retries (8f10763), vm (P2 b84839f); allow_unguarded was
 # removed by DRV-1 (4a019e8). They are excluded from the field-by-field comparison; the test below pins
 # that these are the only fields in which the two Settings types differ, so any other drift still fails.
-ADDED_SINCE_BASE = {"run_id", "stream_cut_backoff", "stream_cut_retries", "vm"}
+ADDED_SINCE_BASE = {"routing", "run_id", "stream_cut_backoff", "stream_cut_retries", "vm"}
 REMOVED_SINCE_BASE = {"allow_unguarded"}
 
 
@@ -66,6 +63,15 @@ def _base_view(settings) -> dict:
     for name in ADDED_SINCE_BASE | REMOVED_SINCE_BASE:
         view["fields"].pop(name, None)
     view["repr_providers"] = repr(_norm(settings.providers))
+    # S0 3b added [loop].whole_suite (default False) after the baseline.
+    if isinstance(view["fields"].get("loop"), dict):
+        view["fields"]["loop"].pop("whole_suite", None)
+    # v2.1 roles drift, compared normalised on both sides: provider `profile` is expanded at load (see _norm),
+    # extra keys may be inserted in another order, and a missing profile file now adds one load warning.
+    view["fields"]["providers"] = _norm(settings.providers)
+    view["fields"]["warnings"] = tuple(
+        w for w in view["fields"].get("warnings", ()) if not (": profile " in w and w.endswith(" does not exist"))
+    )
     return view
 
 
@@ -101,7 +107,16 @@ def _as_data(node, path=""):
 
 
 def _norm(providers):
-    return {name: _as_data(cfg) for name, cfg in providers.items()}
+    data = {name: _as_data(cfg) for name, cfg in providers.items()}
+    # v2.1 roles: a provider's `profile` is now expanded to an absolute path at load (the baseline kept the raw
+    # `~/...` text in extra). Compare it expanded on both sides; any other difference still fails.
+    for cfg in data.values():
+        extra = cfg.get("extra") if isinstance(cfg, dict) else None
+        if isinstance(extra, dict) and isinstance(extra.get("profile"), str):
+            extra["profile"] = str(Path(extra["profile"]).expanduser())
+        if isinstance(extra, dict):
+            cfg["extra"] = dict(sorted(extra.items()))
+    return data
 
 
 def test_settings_fields_differ_from_the_baseline_only_by_the_known_drift(base_config, tmp_path, monkeypatch):

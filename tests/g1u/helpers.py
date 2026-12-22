@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import dataclasses
 import json
 import os
 import subprocess
@@ -96,6 +97,8 @@ def parallel_work(tmp_path, monkeypatch, credits: dict[str, Any]) -> dict:
 
     root, tasks = make_repo(tmp_path)
     settings = make_settings(root)
+    # S0 3b: no whole-suite default; these tests cover loop mechanics with an explicit check.
+    settings = dataclasses.replace(settings, loop=dataclasses.replace(settings.loop, test_cmd="true"))
     state_dir(root)
     cp = checkpoint.create(root, "before parallel")
     log = root / ".subagent" / "logs" / "parallel.log"
@@ -113,6 +116,8 @@ def single_round(tmp_path, monkeypatch, credits: Any) -> dict:
     """Run the real `loop.run_round` over one fake worker."""
     root, _ = make_repo(tmp_path)
     settings = make_settings(root)
+    # S0 3b: no whole-suite default; these tests cover loop mechanics with an explicit check.
+    settings = dataclasses.replace(settings, loop=dataclasses.replace(settings.loop, test_cmd="true"))
     server = SimpleNamespace(settings=settings, registry=SimpleNamespace(agents=lambda: []))
     monkeypatch.setattr(loop, "Worker", worker_class({"build it": credits}))
     args = round_args(plan=str(root / ".subagent" / "plans" / "single.md"))

@@ -1,0 +1,23 @@
+# DeepSeek Harness in a container with a separate offline Python verifier.
+# Register trusted repositories and the image lock under [vm] in the owner config.
+[core]
+default_provider = "deepseek"
+
+[providers.deepseek]
+driver = "dsh"
+vendor = "deepseek"
+isolation = "container"
+model = "deepseek-flash"
+base_url = "https://api.deepseek.com/anthropic"
+api_key_env = "DEEPSEEK_API_KEY"
+network_allow = ["api.deepseek.com"]
+verify_image = "subagent-verify-py:v1"
+experimental = true
+
+[providers.deepseek.pricing]
+# Example Flash peak rates in USD per million tokens. Adjust for your plan.
+kind = "per_token"
+input = 0.30
+output = 1.20
+cache_read = 0.006
+offpeak_multiplier = 0.5

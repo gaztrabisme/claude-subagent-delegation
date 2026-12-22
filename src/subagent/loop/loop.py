@@ -45,10 +45,17 @@ from pathlib import Path
 from types import SimpleNamespace
 
 from ..amounts import checked_sum, read_amount, read_part
+from ..container_driver import is_container_lane
 from ..goal import GoalError, GoalRow, parse_goal
-from ..goal_runtime import GoalReviewer, evaluate_goal, goal_error_messages, pending_uat
+from ..goal_runtime import (
+    GoalReviewer,
+    evaluate_goal,
+    goal_error_messages,
+    goal_passed,
+    pending_uat,
+)
 from ..secrets import redact_secrets
-from ..verify import run_verification
+from ..verify import is_noop_verification, run_verification
 from . import checkpoint, session
 from .common import (
     STATE_DIR,
@@ -62,13 +69,17 @@ from .common import (
     walk_files,
     write_json,
 )
-from .detect import detect, feedback_output
+from .detect import detect, feedback_output, task_check
 from .events import END_MARKER, LiveLog, LogSink, follow, open_live_view
 from .testguard import TestGuard, protected_hash
 
 # How to re-run this runner: as a module, so its relative imports resolve.
 RUNNER = [sys.executable, "-m", "subagent.cli"]
 STATUS_EXIT = {"done": 0, "completed_unverified": 1, "running": 3, "started": 0}
+NO_CHECK_MESSAGE = (
+    "no check command was given: pass --verification CMD, set [loop].test_cmd, "
+    "or set [loop].whole_suite = true to use the detected suite"
+)
 
 # A failed run with no work done walks to the next candidate on these endings.
 FALLBACK_REASONS = {"no_lane", "refused", "auth", "cli_error"}
@@ -101,7 +112,7 @@ def resolve_tier(settings, tier, explicit_provider=None, explicit_model=None):
 
 def build_prompt(
     plan, feedback, info, protected_files, parallel=None,
-    parallel_tool_calls=False, no_narration=False,
+    parallel_tool_calls=False, no_narration=False, *, check: str | None = None,
 ):
     shown = protected_files[:50]
     more = f"\n  ... and {len(protected_files) - 50} more" if len(protected_files) > 50 else ""
@@ -110,17 +121,29 @@ def build_prompt(
         if feedback
         else ""
     )
-    test_cmd = (
-        info["test_cmd"] or "(none detected - verify by reasoning and any checks you can run)"
-    )
+    # The worker is told exactly the check the engine runs (the `task_check` result),
+    # never the raw detected command in info["test_cmd"].
+    if check:
+        check_line = f"The check command is: `{check}`"
+        check_advice = "Run it yourself and keep iterating until it passes."
+        done_line = 'Use "done" only if the check command passes.'
+    else:
+        check_line = "No check command was given."
+        check_advice = "Verify your work by reasoning and any checks you can run."
+        done_line = (
+            'Use "done" only if you verified the work by reasoning and any checks you '
+            "could run."
+        )
     parallel_block = ""
     if parallel:
         others = (
             "\n".join(f"   - {t['name']}: {', '.join(t['files'])}" for t in parallel["others"])
             or "   (none)"
         )
-        own_tests = (
-            parallel.get("test_cmd") or f"`{test_cmd}` (other parts may still fail in your copy)"
+        own_tests = parallel.get("test_cmd") or (
+            f"`{check}` (other parts may still fail in your copy)"
+            if check
+            else "no check command was given (other parts may still fail in your copy)"
         )
         parallel_block = f"""
 ## Parallel work
@@ -153,8 +176,8 @@ answer questions during this run.
 {plan}
 {feedback_block}{parallel_block}{tool_call_block}{narration_block}
 ## Rules
-1. Implement the plan. The test command is: `{test_cmd}`
-   Run it yourself and keep iterating until it passes.
+1. Implement the plan. {check_line}
+   {check_advice}
 2. Test files are READ-ONLY and owned by the reviewer. Do NOT modify, delete, rename, skip,
    or add test files or test configuration. Protected globs: \
 {", ".join(info["test_globs"]) or "(none)"}
@@ -169,7 +192,7 @@ Protected files
 4. Do not game the tests (no hardcoding expected outputs, no special-casing test inputs).
 5. When you finish, write `.subagent/result.json` containing exactly:
    {{"status": "done" | "failed" | "needs_test_change", "summary": "<one or two sentences>"}}
-   Use "done" only if the tests for your work pass.
+   {done_line}
 """
 
 
@@ -194,6 +217,7 @@ class Worker:
         self.settings = server.settings
         self.root = root
         self.test_cmd = test_cmd or ""
+        self.goal = None
         self.guard = guard
         self.live = live
         self.override_envelope = override_envelope
@@ -228,8 +252,15 @@ class Worker:
             on_event=self._on_event(), agent_id=_new_loop_agent_id(),
             override_envelope=self.override_envelope,
         )
-        agent.guard_context.update(self._guard_context())
+        self._prepare_agent(agent)
         return agent
+
+    def _prepare_agent(self, agent):
+        agent.guard_context.update(self._guard_context())
+        if self.goal is not None and is_container_lane(agent.cfg):
+            # Run these rows before the offline volume is destroyed. The host
+            # must not execute them a second time against the copied files.
+            agent.goal = self.goal
 
     def _guard_context(self):
         protected = list(self.guard.protected) if self.guard is not None else []
@@ -266,12 +297,18 @@ class Worker:
 
     def follow_up(self, record, prompt, source_chars=None):
         """Continue the recorded agent session (--continue, autopilot rounds 2+)."""
+        provider = self.settings.providers.get(record.get("provider"))
+        if provider is not None and is_container_lane(provider):
+            raise ValueError(
+                f"Container provider {provider.name!r} cannot resume. "
+                "Start a new run with context instead of --continue."
+            )
         self.model = record.get("model")
         if self.live is not None:
             self.live.write(f"=== model: {self.model or 'default'}")
         # adopt validates the recorded id first; only then is it the loop's own.
         self.agent = self.registry.adopt(record, workspace=self.root, on_event=self._on_event())
-        self.agent.guard_context.update(self._guard_context())
+        self._prepare_agent(self.agent)
         self.run = self.agent.follow_up(
             prompt, verification=self.test_cmd, pre_verify=self._release,
             on_event=self._on_event(), distill=False, source_chars=source_chars,
@@ -397,7 +434,9 @@ writes its full log."""
     return tests
 
 
-def _status(violations, timed_out, failed, report, tests):
+def _status(violations, timed_out, failed, report, tests, *, cancelled=False):
+    if cancelled:
+        return "cancelled"
     if violations:
         return "violated_tests"
     if timed_out:
@@ -628,7 +667,7 @@ def _delegation_reviews(review, blocks):
 
 
 def _delegation_record(*, mode, status, stopped_because, changed_files, wall_seconds,
-                       rounds, reviews, test_writer, blocks, setup=None, uat=None):
+                       rounds, reviews, test_writer, blocks, setup=None, uat=None, verified=None):
     """The schema-3 `delegation` record for one whole loop run.
 
     `blocks` are the implementation and code-review runs; `setup` the
@@ -655,7 +694,7 @@ def _delegation_record(*, mode, status, stopped_because, changed_files, wall_sec
         "cost_total": _cost_sum([b.get("cost") for b in every]),
         "wall_seconds": wall_seconds,
         "changed_files": changed_files,
-        "verified_pass": status == "done",
+        "verified_pass": status == "done" and verified is not False,
     }
     if uat is not None:
         record["uat"] = uat
@@ -711,14 +750,17 @@ def goal_reviewer(root, server, tier="normal") -> GoalReviewer | None:
 def _apply_goal(result, goal, root, server, budget=None, tier="normal"):
     if goal is None:
         return result
-    reviewer = (
-        goal_reviewer(root, server, tier)
-        if any(row.kind == "prose" for row in goal.rows)
-        else None
-    )
-    uat = evaluate_goal(goal, root, server.settings, reviewer=reviewer, budget=budget)
-    result["uat"] = uat
-    failed = any(row["kind"] == "command" and row["passed"] is not True for row in uat)
+    if result.get("status") == "cancelled":
+        result.setdefault("uat", pending_uat(goal))
+        return result
+    if "uat" not in result:
+        reviewer = (
+            goal_reviewer(root, server, tier)
+            if any(row.kind == "prose" for row in goal.rows)
+            else None
+        )
+        result["uat"] = evaluate_goal(goal, root, server.settings, reviewer=reviewer, budget=budget)
+    failed = not goal_passed(goal, result["uat"])
     goal_changed = bool(
         goal.path
         and any(row.get("file") == goal.path for row in result.get("violations", []))
@@ -728,12 +770,26 @@ def _apply_goal(result, goal, root, server, budget=None, tier="normal"):
     return result
 
 
+def _verified(result):
+    """A completed no-check turn is useful, but cannot prove an implementation."""
+    tests = result.get("tests") or {}
+    rows = result.get("uat") or []
+    return (
+        result.get("status") == "done" and tests.get("passed") is True
+        and all(row.get("passed") is True for row in rows)
+        and (not is_noop_verification(tests.get("cmd"))
+             or any(row.get("kind") == "command" and not is_noop_verification(row.get("command"))
+                    for row in rows))
+    )
+
+
 # ---------------------------------------------------------------- run: one round
 
 def run_round(root, server, args, live_view=True, goal=None):
     settings = server.settings
     state = state_dir(root)
     info = detect(root, settings.loop)
+    check = task_check(settings.loop, getattr(args, "verification", None), info["test_cmd"])
     plan = Path(args.plan).read_text()
     feedback = _feedback(args)
     test_output = getattr(args, "test_output", "") or ""
@@ -766,11 +822,13 @@ def run_round(root, server, args, live_view=True, goal=None):
         plan, feedback, info, guard.protected,
         parallel_tool_calls=settings.loop.parallel_tool_calls,
         no_narration=settings.loop.no_narration,
+        check=check,
     )
     source_chars = _prompt_source_chars(prompt, plan, test_output)
     started = time.time()
-    worker = Worker(server, root, info["test_cmd"], guard, live,
+    worker = Worker(server, root, check or "", guard, live,
                     getattr(args, "override_envelope", None))
+    worker.goal = goal
     try:
         if args.continue_session and record.get("agent_id"):
             worker.follow_up(record, prompt, source_chars)
@@ -802,13 +860,24 @@ def run_round(root, server, args, live_view=True, goal=None):
     report = read_json(state / "result.json") or {}
     timed_out = run is not None and run.state == "failed" and run.finish_reason == "timeout"
     failed = run is not None and run.state == "failed" and not timed_out
-    status = _status(violations, timed_out, failed, report, tests)
+    status = _status(violations, timed_out, failed, report, tests,
+                     cancelled=run is not None and run.state == "cancelled")
+    if check is None:
+        if status == "done":
+            status = "completed_unverified"
+        sink.write(f"=== runner: {NO_CHECK_MESSAGE}")
+    elif status == "done" and (
+        (tests is None and not is_noop_verification(check))
+        or (run is not None and run.state == "completed_unverified")
+    ):
+        status = "completed_unverified"
     result = {
         "status": status,
         "summary": report.get("summary"),
         "worker_reported": report.get("status"),
         "changed_files": changed,
         "tests": _tests_summary(tests),
+        "error": NO_CHECK_MESSAGE if check is None else None,
         "tier": args.tier,
         "model": worker.model,
         "seconds": round(time.time() - started),
@@ -818,6 +887,8 @@ def run_round(root, server, args, live_view=True, goal=None):
         "_goal_budget": max(0.0, run.deadline - time.time())
         if run is not None and run.deadline is not None else None,
     }
+    if goal is not None and run is not None and run.guard == "container":
+        result["uat"] = run.uat or pending_uat(goal)
     run_credits, credits_rejected = _run_credits(run)
     if run_credits is not None:
         result["worker_credits"] = run_credits
@@ -905,6 +976,7 @@ def _parallel_work(
 ):
     settings = server.settings
     state = root / STATE_DIR
+    check = task_check(settings.loop, getattr(args, "verification", None), info["test_cmd"])
     workers = []
     started = time.time()
     test_output = getattr(args, "test_output", "") or ""
@@ -955,6 +1027,7 @@ def _parallel_work(
                  "others": others, "test_cmd": task.get("test_cmd")},
                 parallel_tool_calls=settings.loop.parallel_tool_calls,
                 no_narration=settings.loop.no_narration,
+                check=task.get("test_cmd") or check,
             )
             w["prompt"] = prompt
             task_test_output = test_output if not task.get("feedback") else ""
@@ -1008,7 +1081,8 @@ def _parallel_work(
                 changed = run.pre_verify_result.get("changed_files", [])
             else:
                 violations, changed = w["guard"].release()
-            owned = [f for f in changed if matches(f, task["files"])]
+            cancelled = run is not None and run.state == "cancelled"
+            owned = [] if cancelled else [f for f in changed if matches(f, task["files"])]
             out_of_scope = [f for f in changed if f not in owned]
             conflicts = [f for f in owned if f in applied]
             for rel in owned:
@@ -1030,7 +1104,7 @@ def _parallel_work(
             entry_credits, entry_credits_rejected = _run_credits(run)
             entry = {
                 "name": task["name"],
-                "status": _status(violations, timed_out, failed, report, None),
+                "status": _status(violations, timed_out, failed, report, None, cancelled=cancelled),
                 "summary": report.get("summary"),
                 "error": w["error"],
                 "model": w["model"],
@@ -1048,18 +1122,22 @@ def _parallel_work(
             if w["session_record"] is not None:
                 record["parallel"][task["name"]] = w["session_record"]
 
+        statuses = {r["status"] for r in results}
         tests = None
-        if info["test_cmd"]:
-            sink.write("=== runner: running the full test suite on the merged result")
-            verification = run_verification(info["test_cmd"], root, settings)
+        if check and "cancelled" not in statuses:
+            sink.write("=== runner: running the task check on the merged result")
+            verification = run_verification(check, root, settings)
             tests = _tests_from_verification(
                 verification, state, settings.loop.test_output_cap
             )
+        elif not check:
+            sink.write(f"=== runner: {NO_CHECK_MESSAGE}")
         count_problem = (_check_test_counts(record, protected_hash(root, info["test_globs"]), tests)
                          if settings.loop.count_tests else None)
 
-        statuses = {r["status"] for r in results}
-        if all_violations or count_problem:
+        if "cancelled" in statuses:
+            status = "cancelled"
+        elif all_violations or count_problem:
             status = "violated_tests"
         elif "needs_test_change" in statuses:
             status = "needs_test_change"
@@ -1068,7 +1146,7 @@ def _parallel_work(
         elif tests is not None:
             status = "done" if tests["passed"] else "tests_failed"
         else:
-            status = "done" if statuses == {"done"} else "partial"
+            status = "completed_unverified" if statuses == {"done"} else "partial"
         credits = [r["worker_credits"] for r in results if "worker_credits" in r]
         credits_unknown = _credits_invalid(results)
         credits_total = None if credits_unknown else _credits_total(credits)
@@ -1076,6 +1154,7 @@ def _parallel_work(
             "status": status,
             "tasks": results,
             "tests": _tests_summary(tests),
+            "error": NO_CHECK_MESSAGE if check is None else None,
             "seconds": round(time.time() - started),
             "checkpoint": cp["id"],
             "log": str(log.relative_to(root)),
@@ -1430,6 +1509,8 @@ def _brief_writer(writer):
 
 # Statuses the autopilot cannot handle itself: they need Claude (test ownership) or a setup fix.
 AUTO_HAND_BACK = {
+    "cancelled",
+    "completed_unverified",
     "needs_test_change",
     "backend_error",
     "runner_error",
@@ -1592,6 +1673,11 @@ Claude only
                 "If a test is wrong, use .subagent/test_change_request.md."
             )
         else:  # tests_failed, failed, no_report, timeout, partial
+            if settings.vm.verify_only:
+                # A pytest failure can quote the hidden assertions and expected
+                # answers. Keep diagnostics with the caller, never in a retry.
+                stop = "private_verification"
+                break
             failed_in_row += 1
             output = (last.get("tests") or {}).get("output_tail")
             test_output = output or ""
@@ -1613,10 +1699,15 @@ Claude only
             plan=fix_plan,
             feedback=feedback,
             feedback_file=None,
-            continue_session=True,
+            continue_session=not any(
+                b.get("provider") in settings.providers
+                and is_container_lane(settings.providers[b["provider"]])
+                for b in (last.get("_runs") or [])
+            ),
             tier=tier,
             model=args.model,
             provider=args.provider,
+            verification=getattr(args, "verification", None),
             test_output=test_output,
         )
         rounds.append(
@@ -1692,6 +1783,8 @@ Claude only
         if last.get(key):
             result[key] = last[key]
     if goal is not None:
+        if "uat" in last:
+            result["uat"] = last["uat"]
         violations = list(result.get("violations") or [])
         for round_result in rounds:
             for violation in round_result.get("violations") or []:
@@ -1700,6 +1793,7 @@ Claude only
         if violations:
             result["violations"] = violations
         _apply_goal(result, goal, root, server, budget=settings.verify_timeout, tier=tier)
+    result["verified"] = _verified(result)
     all_blocks = [b for r in rounds for b in (r.get("_runs") or [])]
     all_blocks += [b for rev in reviews for b in (rev.get("_runs") or [])]
     _write_delegation(server, _delegation_record(
@@ -1717,6 +1811,7 @@ Claude only
         blocks=all_blocks,
         setup=extras["blocks"],
         uat=result.get("uat"),
+        verified=result["verified"],
     ))
     return {k: v for k, v in result.items() if v is not None}
 
@@ -1843,6 +1938,7 @@ def cmd_run(root, server, args, raw):
                     result, goal, root, server,
                     budget=server.settings.verify_timeout, tier=args.tier,
                 )
+            result["verified"] = _verified(result)
             _write_delegation(server, _delegation_record(
                 mode=mode,
                 status=result.get("status"),
@@ -1854,6 +1950,7 @@ def cmd_run(root, server, args, raw):
                 test_writer=None,
                 blocks=blocks,
                 uat=result.get("uat"),
+                verified=result["verified"],
             ))
     except Exception as exc:  # the result file must always be written, or `wait` reports a crash
         result = {"status": "runner_error", "error": f"{type(exc).__name__}: {exc}"}
@@ -1903,9 +2000,11 @@ def cmd_detect(root, server, args):
 
 def cmd_test(root, server, args):
     info = detect(root, server.settings.loop)
-    if not info["test_cmd"]:
-        return {"passed": False, "error": "no test command detected; set test_cmd in [loop]"}, 2
-    verification = run_verification(info["test_cmd"], root, server.settings)
+    check = task_check(server.settings.loop, getattr(args, "verification", None),
+                       info["test_cmd"])
+    if not check:
+        return {"passed": False, "error": NO_CHECK_MESSAGE}, 2
+    verification = run_verification(check, root, server.settings)
     result = {"passed": verification.passed, "exit_code": verification.exit_code,
               "cmd": verification.command, "counts": verification.counts}
     log_path = state_dir(root) / "logs" / f"test-{_stamp()}.log"

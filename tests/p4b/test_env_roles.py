@@ -82,7 +82,7 @@ def test_role_values_follow_the_slot(make_backend, fake, worktree):
     assert env["GEMINI_API_KEY"] == "another-slot-token-0123456789"
 
 
-@pytest.mark.parametrize("role", ["", "openai", "ANTHROPIC", "Gemini", "codex", "anthropic ",
+@pytest.mark.parametrize("role", ["", "openai", "ANTHROPIC", "Gemini", "Codex", "anthropic ",
                                   None, 1, ("anthropic",)])
 def test_an_unknown_role_is_refused_before_any_container_starts(backend, vm, fake, role):
     with pytest.raises(SpawnRefused) as err:

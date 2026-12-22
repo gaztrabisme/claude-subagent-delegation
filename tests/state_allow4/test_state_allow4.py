@@ -79,7 +79,7 @@ def _delegate_tool_context(env) -> dict:
     class _Run:
         run_id, agent_id, state, lane = "r", "a", "completed", "glm"
 
-        def detail(self):
+        def live_view(self, *, detail=False):
             return {"run_id": "r", "agent_id": "a", "state": "completed"}
 
     def fake_delegate(self, *args, **kwargs):

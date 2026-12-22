@@ -16,8 +16,8 @@ import socket
 import ssl
 import threading
 import time
-from collections.abc import Callable, Collection, Sequence
-from dataclasses import dataclass
+from collections.abc import Callable, Collection, Mapping, Sequence
+from dataclasses import dataclass, field
 from typing import Any
 from urllib.parse import parse_qsl, unquote, urlsplit
 
@@ -279,9 +279,11 @@ def _extract_sse_line_usage(raw_line: bytes) -> int | None:
         return None
     usage = payload.get("usage")
     if usage is None:
-        message = payload.get("message")
-        if isinstance(message, dict):
-            usage = message.get("usage")
+        for key in ("message", "response"):  # Anthropic message_start; Responses completed
+            inner = payload.get(key)
+            if isinstance(inner, dict) and inner.get("usage") is not None:
+                usage = inner.get("usage")
+                break
     return _usage_tokens(usage)
 
 
@@ -310,6 +312,24 @@ def _source_allowed(proxy: BridgeProxy, peer: str) -> bool:
     return False
 
 
+_HEADER_NAME_RE = re.compile(r"[A-Za-z0-9-]{1,64}")
+_HEADER_VALUE_RE = re.compile(r"[\x21-\x7e](?:[\x20-\x7e]{0,16382}[\x21-\x7e])?")
+
+
+def _checked_headers(headers: Mapping[str, str]) -> dict[str, str]:
+    """A header provider's result: plain names and printable one-line values only."""
+    out: dict[str, str] = {}
+    for name, value in dict(headers).items():
+        if not isinstance(name, str) or not _HEADER_NAME_RE.fullmatch(name):
+            raise ValueError("bad header name")
+        if not isinstance(value, str) or not _HEADER_VALUE_RE.fullmatch(value):
+            raise ValueError("bad header value")
+        out[name] = value
+    if not out:
+        raise ValueError("no headers")
+    return out
+
+
 def _bearer_matches(value: str | None, token: str) -> bool:
     """Whether ``Authorization: Bearer <token>`` carries exactly the slot token."""
     if value is None:
@@ -329,6 +349,12 @@ class Route:
     local: bool = False
     default_max_tokens: int | None = None
     adapter: str | None = None
+    # Called once per request, in the proxy process, for headers whose values must not
+    # live on the route object (a login token re-read from the owner's file). It may
+    # raise: the request is then answered 502 and nothing is forwarded.
+    header_provider: Callable[[], Mapping[str, str]] | None = field(
+        default=None, compare=False, repr=False
+    )
 
 
 class _AdapterState:
@@ -690,6 +716,7 @@ class _BridgeHandler(http.server.BaseHTTPRequestHandler):
     def _handle(self) -> None:
         proxy = self.server.proxy
         proxy._bump("requests_total")
+        self._dynamic_headers: dict[str, str] = {}
 
         tokens = self.headers.get_all("X-Slot-Token") or []
         auths = self.headers.get_all("Authorization") or []
@@ -842,6 +869,17 @@ class _BridgeHandler(http.server.BaseHTTPRequestHandler):
             self._deny(proxy, 400)
             return
 
+        if route.header_provider is not None:
+            try:
+                dynamic = _checked_headers(route.header_provider())
+            except Exception as exc:  # noqa: BLE001 - never forward without the headers
+                # The type name only: a message could quote what was read.
+                _log.warning("route %s: header provider failed (%s)",
+                             route.name, type(exc).__name__)
+                self._send_502()
+                return
+            self._dynamic_headers = dynamic
+
         if not proxy._try_reserve(declared):
             self.close_connection = True
             self.send_error(429)
@@ -890,7 +928,7 @@ class _BridgeHandler(http.server.BaseHTTPRequestHandler):
             return 0
 
     def _filtered_request_headers(self, route: Route, authority: str) -> dict[str, str]:
-        inject = route.inject_headers
+        inject = {**route.inject_headers, **getattr(self, "_dynamic_headers", {})}
         strip = {
             "host",
             "content-length",
@@ -1171,12 +1209,13 @@ class _BridgeHandler(http.server.BaseHTTPRequestHandler):
                 seen.add(val)
                 values.append(val)
 
-        for route in proxy.routes:
-            for secret in route.inject_headers.values():
-                _add(secret)
-                parts = secret.strip().split(None, 1)
-                if len(parts) == 2:
-                    _add(parts[1].strip())
+        injected = [v for route in proxy.routes for v in route.inject_headers.values()]
+        injected.extend(getattr(self, "_dynamic_headers", {}).values())
+        for secret in injected:
+            _add(secret)
+            parts = secret.strip().split(None, 1)
+            if len(parts) == 2:
+                _add(parts[1].strip())
         _add(proxy.slot_token)
         return sorted(values, key=len, reverse=True)
 

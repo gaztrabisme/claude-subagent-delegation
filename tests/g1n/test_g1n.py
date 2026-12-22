@@ -6,6 +6,9 @@ from pathlib import Path
 
 import pytest
 
+if not (Path(__file__).resolve().parents[2] / "scripts/owner_dashboard.py").is_file():
+    pytest.skip("Private owner dashboard omitted from the public export", allow_module_level=True)
+
 from tests.g1f._helpers import overhead, row, scorecard, write_json
 from tests.owner_dash_g7._helpers import by_id, load, ok_run, regs, run, warnings
 

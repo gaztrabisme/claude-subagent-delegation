@@ -109,6 +109,17 @@ def _detect_make(root):
 DETECTORS = [_detect_js, _detect_python, _detect_go, _detect_rust, _detect_make]
 
 
+def task_check(cfg, verification, detected_cmd):
+    """The command deciding a `subagent run` round: task check, explicit config, or opt-in suite."""
+    if verification and verification.strip():
+        return verification
+    if cfg.test_cmd:
+        return cfg.test_cmd
+    if cfg.whole_suite and detected_cmd:
+        return detected_cmd
+    return None
+
+
 def detect(root, cfg):
     info = {"framework": None, "test_cmd": None, "test_globs": []}
     for detector in DETECTORS:

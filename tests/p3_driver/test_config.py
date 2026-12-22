@@ -40,7 +40,8 @@ def test_unknown_isolation_values_are_refused_at_load(tmp_path, value):
 
 
 def test_container_isolation_is_only_for_the_claude_driver(tmp_path):
-    table = {"driver": "codex", "isolation": "container", "binary": "/nonexistent/x"}
+    # v2.1: codex has a container lane too (tests/v21_login); grok still has none.
+    table = {"driver": "grok", "isolation": "container", "binary": "/nonexistent/x"}
     with pytest.raises(ConfigError, match="isolation"):
         make_settings(tmp_path, providers={LANE: table})
 

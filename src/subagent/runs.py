@@ -31,7 +31,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
 
-from . import adapter, envelope, health, providers, router
+from . import adapter, envelope, health, login_lanes, providers, roles, router
 from .config import (
     APPROVAL_HOOK,
     Settings,
@@ -42,7 +42,7 @@ from .config import (
 from .container_driver import is_container_lane
 from .egress import EgressProxy
 from .goal import Goal
-from .goal_runtime import GoalReviewer, evaluate_goal, pending_uat
+from .goal_runtime import GoalReviewer, evaluate_goal, goal_passed, pending_uat
 from .guard.classify import _git_metadata_roots, protect, provider_guard_context
 from .lane_state import LaneState
 from .lane_status import LaneStatusStore, codex_usage
@@ -82,11 +82,13 @@ from .sandbox import (
     wrap_argv,
 )
 from .secrets import redact_secrets
+from .statuses import EndStatus, apply_worker_raise, parse_worker_raise
+from .statuses import classify as classify_end_status
 from .telemetry.cost import Pricing, price_run
 from .telemetry.sampler import Telemetry, open_metrics, summarize
 from .telemetry.source_usage import INPUT_SOURCES, make_source_usage
 from .telemetry.trace import Trace, open_trace
-from .verify import VerificationResult, run_verification
+from .verify import VerificationResult, is_noop_verification, run_verification
 
 WORKING = "working"
 COMPLETED = "completed"
@@ -782,6 +784,163 @@ def _round(value: float | None) -> float | None:
     return round(value, 3) if value is not None else None
 
 
+_SNAPSHOT_MAX_ENTRIES = 20000
+_SNAPSHOT_HASH_MAX_BYTES = 1 << 20
+
+
+def _file_sha256(path: str, size: int) -> str | None:
+    if size > _SNAPSHOT_HASH_MAX_BYTES:
+        return None
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    digest = hashlib.sha256()
+    fd = os.open(path, flags)
+    try:
+        while True:
+            chunk = os.read(fd, 1 << 20)
+            if not chunk:
+                break
+            digest.update(chunk)
+    finally:
+        os.close(fd)
+    return digest.hexdigest()
+
+
+def _snapshot_workspace(root: Path) -> dict[str, tuple[int, int, str | None]] | None:
+    """Map each owned workspace file to (size, mtime_ns, sha256); None if unknown."""
+    def _raise(exc: OSError) -> None:
+        raise exc
+
+    try:
+        if not stat.S_ISDIR(os.stat(root).st_mode):
+            return None
+        out: dict[str, tuple[int, int, str | None]] = {}
+        for dirpath, dirnames, filenames in os.walk(
+            root, onerror=_raise, followlinks=False
+        ):
+            dirnames[:] = [name for name in dirnames if name not in (".git", ".subagent")]
+            for name in filenames:
+                if name in (".git", ".subagent"):
+                    continue
+                if len(out) >= _SNAPSHOT_MAX_ENTRIES:
+                    return None
+                path = os.path.join(dirpath, name)
+                info = os.lstat(path)
+                digest = (
+                    _file_sha256(path, info.st_size)
+                    if stat.S_ISREG(info.st_mode) else None
+                )
+                out[os.path.relpath(path, root)] = (
+                    info.st_size, info.st_mtime_ns, digest
+                )
+        return out
+    except OSError:
+        return None
+
+
+def _changed_file_count(
+    before: dict[str, tuple[int, int, str | None]] | None,
+    after: dict[str, tuple[int, int, str | None]] | None,
+) -> int | None:
+    if before is None or after is None:
+        return None
+    changed = sum(
+        1 for rel in before.keys() | after.keys() if before.get(rel) != after.get(rel)
+    )
+    if changed > 0:
+        return changed
+    if any(before[rel][2] is None for rel in before.keys() & after.keys()):
+        return None
+    return 0
+
+
+_WORKER_RAISE_MAX_BYTES = 64 * 1024
+
+
+def read_worker_raise(root: Path) -> dict[str, Any] | None:
+    """Read `.subagent/result.json` without following symlinks; never raises."""
+    dir_fd = None
+    fd = None
+    try:
+        dir_flags = (
+            os.O_RDONLY
+            | getattr(os, "O_NOFOLLOW", 0)
+            | getattr(os, "O_DIRECTORY", 0)
+        )
+        dir_fd = os.open(Path(root) / ".subagent", dir_flags)
+        file_flags = (
+            os.O_RDONLY
+            | getattr(os, "O_NOFOLLOW", 0)
+            | getattr(os, "O_NONBLOCK", 0)
+        )
+        fd = os.open("result.json", file_flags, dir_fd=dir_fd)
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode):
+            return None
+        if info.st_size > _WORKER_RAISE_MAX_BYTES:
+            return None
+        chunks: list[bytes] = []
+        total = 0
+        while total <= _WORKER_RAISE_MAX_BYTES:
+            want = min(8192, _WORKER_RAISE_MAX_BYTES + 1 - total)
+            chunk = os.read(fd, want)
+            if not chunk:
+                break
+            chunks.append(chunk)
+            total += len(chunk)
+        if total > _WORKER_RAISE_MAX_BYTES:
+            return None
+        obj = json.loads(b"".join(chunks))
+        if not isinstance(obj, dict):
+            return None
+        return parse_worker_raise(obj)
+    except Exception:  # noqa: BLE001 - any unreadable or malformed file is no raise
+        return None
+    finally:
+        with contextlib.suppress(OSError):
+            if fd is not None:
+                os.close(fd)
+        with contextlib.suppress(OSError):
+            if dir_fd is not None:
+                os.close(dir_fd)
+
+
+def _classify_run(run: Run) -> EndStatus:
+    verification = run.verification_result
+    blocked = False
+    command = run.verification
+    output = None
+    if verification is not None:
+        passed, exit_code = verification.passed, verification.exit_code
+        blocked = bool(verification.blocked)
+        command = verification.command
+        output = verification.output
+    else:
+        native = (run.native_outcome or {}).get("verification")
+        if isinstance(native, dict):
+            passed, exit_code = native.get("passed"), native.get("exit_code")
+            blocked = bool(native.get("blocked"))
+            output = native.get("output_tail")
+        else:
+            passed = exit_code = None
+    # The primary command can pass while a required goal failed or was never checked.
+    if run.state == COMPLETED_UNVERIFIED and passed is True:
+        passed = False
+    engine = classify_end_status(
+        state=run.state,
+        finish_reason=run.finish_reason,
+        verification_passed=passed,
+        verification_exit_code=exit_code,
+        changed_files=run.changed_files,
+        verification_blocked=blocked,
+        steps_used=run.usage.steps,
+        step_limit=run.step_limit,
+        verification_command=command,
+        verification_output=output,
+    )
+    run.engine_status = engine
+    return apply_worker_raise(engine, run.worker_raise)
+
+
 class _DoneEvent(threading.Event):
     """Signal terminal state immediately, with a tiny bounded status flush grace."""
 
@@ -864,6 +1023,7 @@ class Run:
     # write). A later finish pass must not write a second one.
     trace_written: bool = False
     done_file_written: bool = False
+    pending_fd: int | None = field(default=None, init=False, repr=False, compare=False)
     # Set under the dispatch lock when a finisher gives the run its outcome. From then on no
     # worker write reaches the run (see __setattr__ and the guarded mutators).
     finalized: bool = False
@@ -880,6 +1040,8 @@ class Run:
     attempted_lane: str | None = field(default=None, repr=False)
     fallback: str | None = None
     provider: str | None = None
+    # The role-routing decision that selected this run's lane, when any.
+    lane_pick: dict[str, Any] | None = None
     # The driver ("claude" / "codex") and guard ("hook" / "sandbox+hook") of
     # the lane the run is on; a routed run takes the values of the lane that ran.
     driver: str | None = None
@@ -916,9 +1078,58 @@ class Run:
     # Known lengths for source-tagged prompt text; absent metadata means the
     # entire submitted prompt is treated as harness text.
     source_chars: dict[str, int] | None = None
+    # Workspace snapshot at worker start (S0 step 1): rel path -> size, mtime_ns.
+    workspace_before: dict[str, tuple[int, int, str | None]] | None = field(
+        default=None, repr=False, compare=False
+    )
+    _workspace_start_seen: bool = field(default=False, repr=False, compare=False)
+    _workspace_end_seen: bool = field(default=False, repr=False, compare=False)
+    # Number of files the worker changed; None when not measured.
+    changed_files: int | None = None
+    # Closed ending status, assigned once when the run is finalized.
+    end_status: EndStatus | None = None
+    # Parsed worker raise (untrusted evidence) and the deterministic status it
+    # may replace (S0 step 2b).
+    worker_raise: dict[str, Any] | None = None
+    engine_status: EndStatus | None = None
+    applied_files: list[str] | None = field(default=None, kw_only=True)
+    delivered_sha256: dict[str, str] = field(default_factory=dict, repr=False, kw_only=True)
+    delivered_workspace: Path | None = field(default=None, repr=False, kw_only=True)
+    delivered_model: str | None = field(default=None, kw_only=True)
+    refused_files: dict[str, str] | None = field(default=None, kw_only=True)
+
+    @property
+    def verified(self) -> bool:
+        """A completed turn may have used the explicit no-check sentinel."""
+        if self.state != COMPLETED:
+            return False
+        check = self.verification_result
+        if check is None or not check.passed or check.exit_code != 0 or check.blocked:
+            return False
+        if not goal_passed(self.goal, self.uat):
+            return False
+        return not is_noop_verification(check.command) or any(
+            row["kind"] == "command" and row["passed"] is True
+            and not is_noop_verification(row["command"]) for row in self.uat or ()
+        )
 
     def __post_init__(self) -> None:
         self.done = _DoneEvent(self.status_ready)
+
+    def live_view(self, *, detail: bool = False) -> dict[str, Any]:
+        """Publish an outcome only after cleanup, trace and done publication.
+
+        A worker can set a provisional terminal state before cleanup. A timeout
+        in await during that window must not invite the client to cancel it.
+        Read the event first so a concurrent finish cannot bless an older view.
+        """
+        finished = self.done.is_set()
+        out = self.detail() if detail else self.summary()
+        if not finished and out["state"] in TERMINAL_STATES:
+            out.update(state=WORKING, phase="finalizing", finish_reason=None)
+            for key in ("verified", "cost", "applied_files", "refused_files"):
+                out.pop(key, None)
+        return out
 
     def __setattr__(self, name: str, value: Any) -> None:
         # The fence: once finalized, a worker still unwinding cannot change the run.
@@ -978,14 +1189,24 @@ class Run:
 
     def detail(self) -> dict[str, Any]:
         out = self.summary()
+        if self.state in TERMINAL_STATES:
+            out["verified"] = self.verified
+            out["cost"] = self.cost
+            if self.applied_files is not None:
+                out["applied_files"] = self.applied_files
+                out["refused_files"] = self.refused_files
         if self.native_outcome is not None:
             summary = out.copy()
             # Preserve extensions, but outer identity and cancellation state
             # belong to this registry, not to a service snapshot.
             out.update(copy.deepcopy(self.native_outcome))
             for key in ("run_id", "agent_id", "state", "phase", "lane", "provider",
-                        "driver", "fallback", "finish_reason", "usage"):
-                out[key] = summary[key]
+                        "driver", "fallback", "finish_reason", "usage", "verified",
+                        "applied_files", "refused_files"):
+                if key in summary:
+                    out[key] = summary[key]
+                else:
+                    out.pop(key, None)
             if self.hops:
                 out["hops"] = list(self.hops)
             if self.cold_load and "cold_load" not in out:
@@ -1071,6 +1292,7 @@ class Agent:
         on_close: Callable[[str], None] | None = None,
         adapter_owner: Any = None,
         worktrees: Any = None,
+        lane_pick: dict[str, Any] | None = None,
     ):
         # Holder of the adapter relays this agent takes; released by its Registry.
         self.adapter_owner = adapter_owner
@@ -1087,6 +1309,7 @@ class Agent:
         self.deny_read = normalize_paths([*self.cfg.deny_read, *(deny_read or [])])
         check_platform(self.deny_read)
         self.fallback = fallback
+        self.lane_pick = lane_pick
         self.driver = providers.for_driver(self.cfg.driver)
         # Provider name -> its boot result (None when it can run) and session.
         # Two provider configs may share a driver while carrying different
@@ -1104,6 +1327,7 @@ class Agent:
         self.goal = goal
         self.goal_reviewer = goal_reviewer
         self.delegate_options = delegate_options or {}
+        self.review_inputs: dict[str, str] | None = None
         # Agents released to make room for this one's first run (S65); written
         # once, on that run's trace record.
         self._released_agents = list(released_agents or [])
@@ -1165,7 +1389,7 @@ class Agent:
 
     @property
     def busy(self) -> bool:
-        return any(r.state == WORKING for r in self._runs.values())
+        return any(not r.done.is_set() for r in self._runs.values())
 
     def grant_report_files(self) -> None:
         """Let a delegate worker (no goal, no loop role) write exactly its two report files.
@@ -1219,6 +1443,7 @@ class Agent:
             lane=self.cfg.name,
             fallback=self.fallback,
             provider=self.cfg.vendor,
+            lane_pick=self.lane_pick,
             driver=self.driver.name,
             native_usage=capabilities(self.driver).native_usage,
             guard=self.driver.guard(self.settings, self.cfg),
@@ -1246,6 +1471,9 @@ class Agent:
             # refused submit must keep them for the caller's retry.
             self._released_agents = []
             run.continues = len(self._order)
+            from .recovery import mark_pending
+
+            run.pending_fd = mark_pending(self.settings.session_root, run.run_id)
             self._runs[run.run_id] = run
             self._order.append(run.run_id)
             self._queue.append(run)
@@ -1307,7 +1535,9 @@ class Agent:
         return min(run.step_limit, cfg.max_steps)
 
     @staticmethod
-    def validate_caps(timeout: float | None, max_steps: int | None) -> None:
+    def validate_caps(
+        timeout: float | None, max_steps: int | None, *, driver: str | None = None
+    ) -> None:
         """Refuse non-positive and NaN caps before an agent is created.
 
         A NaN cap compares false with every bound, so it would slip through
@@ -1319,19 +1549,28 @@ class Agent:
                 continue
             try:
                 number = float(value)
-            except (TypeError, ValueError):
+            except (TypeError, ValueError, OverflowError):
                 raise RegistryError(f"{name} must be a number, got {value!r}") from None
             if math.isnan(number):
                 raise RegistryError(f"{name} must be a finite number, got {value!r}")
             too_small = number < 1 if name == "max_steps" else number <= 0
             if too_small:
                 raise RegistryError(f"{name} must be positive, got {value!r}")
+            if isinstance(value, bool) or (
+                name == "max_steps" and math.isfinite(number) and not number.is_integer()
+            ):
+                raise RegistryError(f"{name} has an invalid value: {value!r}")
+        if max_steps is not None and driver not in (None, "claude"):
+            raise RegistryError(
+                f"max_steps is unsupported by driver {driver!r}. "
+                "Use timeout or select a claude driver with --max-turns support."
+            )
 
     def _run_caps(
         self, timeout: float | None, max_steps: int | None
     ) -> tuple[float | None, int | None, dict[str, Any] | None]:
         """Validate per-run caps and clamp them to this agent's provider limits."""
-        self.validate_caps(timeout, max_steps)
+        self.validate_caps(timeout, max_steps, driver=self.cfg.driver)
         caps: dict[str, Any] = {}
         time_limit: float | None = None
         step_limit: int | None = None
@@ -1362,6 +1601,8 @@ class Agent:
         the work was done. Judged against the original acceptance check, a
         completed continue means the task passes.
         """
+        if self.review_inputs is not None:
+            raise RegistryError("a read-only review cannot be continued")
         if (capabilities(self.driver).native_verification and self.runs()
                 and not self.busy and self.session_id is None):
             raise RegistryError("native agent was never admitted; delegate a new task")
@@ -1432,7 +1673,7 @@ class Agent:
             "state": state,
             "age_seconds": round(_now() - self.created_at, 1),
             "usage": self.usage().as_dict(),
-            "runs": [r.summary() for r in self.runs()],
+            "runs": [r.live_view() for r in self.runs()],
         }
 
     def try_release(self) -> bool:
@@ -1446,9 +1687,7 @@ class Agent:
         with self._wake:
             if self._closed or self._closing:
                 return False
-            if self._queue or any(
-                run.state not in TERMINAL_STATES for run in self._runs.values()
-            ):
+            if self._queue or self.busy:
                 return False
             self._closing = True
             self._wake.notify_all()
@@ -1456,6 +1695,14 @@ class Agent:
 
     # How long close() waits for a cooperating worker to finish its own run before fencing it.
     CLOSE_GRACE = 2.0
+    CLOSE_DRAIN = 8.0
+    # Container cleanup can involve multiple CLI calls even after the worker
+    # exits. A stdio client may disconnect as soon as cancel returns.
+    CONTAINER_CLOSE_DRAIN = 75.0
+
+    @property
+    def cleanup_pending(self) -> bool:
+        return self._closing and is_container_lane(self.cfg) and self._thread.is_alive()
 
     def close(self, reason: str = "cancelled by caller", kind: str = KILL_CANCEL) -> None:
         with self._wake:
@@ -1487,7 +1734,10 @@ class Agent:
             if run.pre_verify_result is None:
                 self._run_pre_verify(run)
             self._finish_for_close(run, reason)
-        self._thread.join(timeout=max(0.0, 8 - self.CLOSE_GRACE))
+        drain = self.CONTAINER_CLOSE_DRAIN if is_container_lane(self.cfg) else self.CLOSE_DRAIN
+        self._thread.join(timeout=max(0.0, drain - self.CLOSE_GRACE))
+        if self.cleanup_pending:
+            log.warning("container cleanup still pending for %s", self.agent_id)
         self._closed = True
         if self._closed:
             self._stop_egress_proxy()
@@ -1724,6 +1974,7 @@ class Agent:
                     log.warning("run %s crashed: %s", run.run_id, message)
                     self._cancel_provider("provider run crashed", "error", run)
                     self._run_pre_verify(run)
+                    self._end_workspace_snapshot(run)
                     if not self._closing:
                         run.state = FAILED
                         run.error = message
@@ -1731,6 +1982,7 @@ class Agent:
                     self._finish(run)
                     continue
                 self._run_pre_verify(run)
+                self._end_workspace_snapshot(run)
                 log.warning("run %s crashed", run.run_id, exc_info=True)
                 run.state = FAILED
                 run.error = redact_secrets(
@@ -1958,6 +2210,7 @@ class Agent:
         run.deadline = run.started_at + limit
         run.phase = PHASE_RUNNING
         self.last_activity = _now()
+        self._start_workspace_snapshot(run)
         if (not run.route and run.continues and capabilities(self.driver).native_verification
                 and self.session_id is None):
             # A queued predecessor may have refused after follow_up was called.
@@ -1965,6 +2218,7 @@ class Agent:
             run.error = "native agent was never admitted; delegate a new task"
             run.state = FAILED
             run.finish_reason = "error"
+            self._end_workspace_snapshot(run)
             self._finish(run)
             return
         if run.pre_run is not None:
@@ -1976,6 +2230,7 @@ class Agent:
         if run.route:
             if not self._route(run):
                 self._run_pre_verify(run)
+                self._end_workspace_snapshot(run)
                 self._finish(run)
                 return
         else:
@@ -1988,6 +2243,7 @@ class Agent:
                 run.error = self._missing_key(self.cfg)
                 run.finish_reason = "auth"
                 self._run_pre_verify(run)
+                self._end_workspace_snapshot(run)
                 self._finish(run)
                 return
             self._set_active_lane(self.cfg.name)
@@ -1998,6 +2254,7 @@ class Agent:
         # including service work that outlived the CLI. Exceptions reach the
         # worker's cleanup, which cancels native work before releasing it.
         self._run_pre_verify(run)
+        self._end_workspace_snapshot(run)
         if capabilities(self.driver).native_verification:
             if (run.native_outcome is None and run.state == WORKING
                     and not self._closing and not run.trip):
@@ -2052,10 +2309,7 @@ class Agent:
         if run.trip:
             self._finish(run)
             return
-        goal_failed = any(
-            row["kind"] == "command" and row["passed"] is not True
-            for row in (run.uat or [])
-        )
+        goal_failed = not goal_passed(run.goal, run.uat)
         goal_changed = bool(
             run.goal is not None
             and run.goal.path
@@ -2089,12 +2343,65 @@ class Agent:
     def _remaining_seconds(run: Run) -> float | None:
         return None if run.deadline is None else max(0.0, run.deadline - _now())
 
+    def _container_stopped(self, run: Run) -> bool:
+        """Fence each new phase even when no registry reaper is running."""
+        if self._closing or run.trip or run.state in TERMINAL_STATES:
+            return True
+        if run.timeout_expired(_now()):
+            run.trip = (KILL_TIMEOUT, "container run deadline expired")
+            return True
+        return False
+
     def _verification_timeout(self, run: Run) -> float:
         """The same cap the host verifier uses: verify_timeout or the budget."""
         remaining = self._remaining_seconds(run)
-        if remaining is None or remaining <= 0:
+        if remaining is None:
             return self.settings.verify_timeout
         return max(0.0, min(self.settings.verify_timeout, remaining))
+
+    def _verify_container_goal(self, run: Run, backend, vm, verify_tag: str,
+                               protected: list[str]) -> None:
+        """Check the caller's goal on the same volume and offline image as the main check.
+
+        A host reviewer cannot see this volume. Leave prose pending rather than
+        reviewing the pre-run checkout or executing any of the checks on the host.
+        """
+        from .guard.classify import ALLOW, classify_verification
+        from .verify import OUTPUT_TAIL_CHARS
+
+        if run.goal is None:
+            return
+        run.uat = pending_uat(run.goal)
+        for row in run.uat:
+            if self._container_stopped(run):
+                return
+            if row["kind"] == "prose":
+                row["output_tail"] = "Pending review: container goals support command checks only."
+                continue
+            command = row["command"]
+            verdict = classify_verification(command, self.workspace, context=self.guard_context)
+            if verdict.action != ALLOW or is_noop_verification(command):
+                reason = verdict.reason if verdict.action != ALLOW else "no-op check"
+                row["passed"] = False
+                row["output_tail"] = f"Blocked before execution: {reason}"[-OUTPUT_TAIL_CHARS:]
+                continue
+            # An earlier test runner can modify files in the shared volume.
+            backend.restore_protected(vm, protected)
+            if self._container_stopped(run):
+                row["output_tail"] = "Run deadline expired before the check could start."
+                return
+            checked = backend.verify(
+                dataclasses.replace(vm, image_tag=verify_tag),
+                ["sh", "-c", command],
+                timeout=self._verification_timeout(run),
+            )
+            row["passed"] = checked.exit_code == 0 and not checked.timed_out
+            output = (checked.stdout + checked.stderr).strip()
+            if checked.timed_out:
+                output += "\nVerification timed out."
+            row["output_tail"] = redact_secrets(output, self.settings.leaked_keys)[
+                -OUTPUT_TAIL_CHARS:
+            ]
 
     def _execute_container(self, run: Run) -> None:
         """One container-lane run: gate, worker, offline verify, registered copy_out.
@@ -2102,9 +2409,9 @@ class Agent:
         Failure anywhere is a failed run. There is no host fallback: a container
         lane whose backend or spawn gate refuses is never run on the host.
         """
-        from . import container_driver
+        from . import container_driver, readiness
         from .loop.detect import detect as detect_tests
-        from .vm import AppleContainerBackend, IsolationError, WorktreeRegistry
+        from .vm import AppleContainerBackend, IsolationError, SpawnRefused, WorktreeRegistry
 
         cfg = self.cfg
         run.lane = cfg.name
@@ -2148,10 +2455,19 @@ class Agent:
                 return
             registry = WorktreeRegistry()
             registry.register(self.workspace)
-        if not cfg.base_url:
+        if cfg.driver == "dsh" and cfg.extra.get("auth") == "login":
+            fail(
+                "dsh_login_in_container",
+                f"provider {cfg.name!r}: auth = 'login' cannot run in the container lane; "
+                "use api_key_env",
+            )
+            return
+        # v2.1 login lanes hold no key of their own (login_lanes.py).
+        needs_key = login_lanes.needs_upstream_key(cfg)
+        if needs_key and not cfg.base_url:
             fail("no_base_url", "container lanes need a provider base URL")
             return
-        if not cfg.api_key():
+        if needs_key and not cfg.api_key():
             if run.done.is_set():
                 return
             run.state = FAILED
@@ -2161,20 +2477,54 @@ class Agent:
             self._finish(run)
             return
 
-        backend = AppleContainerBackend(
-            self.settings.vm, trace=self.trace, worktrees=registry
-        )
+        vm_config = self.settings.vm
+        if self.review_inputs:
+            # Include newly delivered files even before the builder stages them in git.
+            vm_config = dataclasses.replace(
+                vm_config, copy_in_allow=(*vm_config.copy_in_allow, *self.review_inputs)
+            )
+        backend = AppleContainerBackend(vm_config, trace=self.trace, worktrees=registry)
+        backend.run_deadline = run.deadline
         token = secrets.token_hex(16)
         vm = None
         proxy = None
         try:
+            if self._container_stopped(run):
+                return
+            gate = readiness.container_admission(
+                cfg, self.workspace, self.model,
+                remaining=lambda: self._remaining_seconds(run),
+                cancelled=lambda: self._container_stopped(run),
+            )
+            if self._container_stopped(run):
+                return
+            if not gate.ok:
+                run.state = FAILED
+                run.error = f"health_failed: {gate.message}"
+                run.finish_reason = "refused"
+                return
+            if gate.base_url and gate.base_url != cfg.base_url:
+                cfg = dataclasses.replace(cfg, base_url=gate.base_url)
+            run.cold_load = gate.cold_load
             harness = container_driver.harness_for(cfg)
+            # Build the host-side command, env and route before any slot resource exists,
+            # so a harness refusal (a dsh resume, a bad model) starts no container.
+            route = harness.route(cfg) if harness.proxy is None else None
+            argv = harness.argv(
+                cfg, self.settings, run.prompt, self.model,
+                resume=self.session_id,
+                max_steps=self._step_limit_for(run, cfg),
+            )
+            env = harness.env(cfg, self.settings)
+            mounts = harness.mounts(cfg) if harness.mounts is not None else []
             worker_tag = harness.image(cfg, self.settings.vm)
             verify_tag = container_driver.verify_image_tag(cfg, self.settings.vm)
             backend.check_image_tag(self.workspace, worker_tag)
             if verify_tag != worker_tag:
                 backend.check_image_tag(self.workspace, verify_tag)
             for slot in range(1, self.settings.vm.slots + 1):
+                if self._container_stopped(run):
+                    return
                 try:
                     vm = backend.create(
                         slot, self.workspace, slot_token=token, image_tag=worker_tag
@@ -2189,31 +2539,38 @@ class Agent:
             # Hold the slot for the whole lifetime (copy_in, worker, verify,
             # copy_out) so close() reaches every phase, not only the worker.
             with self._dispatch_lock:
-                if self._closing:
+                if self._container_stopped(run):
                     return
                 self._current = container_driver.ContainerRun(backend)
             backend.check_spawn(vm)
+            if self._container_stopped(run):
+                return
             backend.copy_in(vm)
-            if self._closing:
+            if self.review_inputs is not None:
+                baseline = vm.baseline or {}
+                if any(path not in baseline or baseline[path].kind != "file"
+                       or baseline[path].sha256 != digest
+                       for path, digest in self.review_inputs.items()):
+                    raise IsolationError("review_input_changed", "delivered files changed")
+            if self._container_stopped(run):
                 return
-            route = harness.route(cfg)
-            proxy = backend.bridge_proxy(
-                vm, [route], **container_driver.proxy_kwargs(harness.env_role)
-            )
+            if harness.proxy is not None:
+                proxy = harness.proxy(backend, vm, cfg)
+            else:
+                proxy = backend.bridge_proxy(
+                    vm, [route], **container_driver.proxy_kwargs(harness.env_role)
+                )
             proxy.start()
-            if self._closing:
+            if self._container_stopped(run):
                 return
-            argv = harness.argv(
-                cfg, self.settings, run.prompt, self.model,
-                resume=self.session_id,
-                max_steps=self._step_limit_for(run, cfg),
-            )
-            env = harness.env(cfg, self.settings)
             self._sample_begin(run)
             try:
+                # Once handed to the container, a worker may change files
+                # even if it exits before returning its first event.
+                run.worked = True
                 result = backend.run(
                     vm, argv, env=env, timeout=self._remaining_seconds(run),
-                    env_role=harness.env_role,
+                    env_role=harness.env_role, **({"mounts": mounts} if mounts else {}),
                 )
             finally:
                 self._sample_end(run)
@@ -2228,9 +2585,22 @@ class Agent:
                 self._ingest(run, event)
             self._account(run, meter)
             run.result_text = run.final_response
-            if self._closing or run.trip or run.state in TERMINAL_STATES:
+            if result.timed_out and not run.trip:
+                run.trip = (KILL_TIMEOUT, "container worker timed out")
+            if self._container_stopped(run):
                 return
 
+            run.changed_files = backend.workspace_changed_files(vm)
+            run._workspace_end_seen = True
+            if self.review_inputs is not None:
+                # Discard the entire volume. The host validates the answer separately.
+                if result.exit_code or run.changed_files != 0 or not run.final_response:
+                    run.state = FAILED
+                    run.error = "review worker failed, changed files or returned no answer"
+                    run.finish_reason = "error"
+                else:
+                    run.state = COMPLETED
+                return
             run.phase = PHASE_VERIFYING
             protected: list[str] = []
             try:
@@ -2238,32 +2608,57 @@ class Agent:
                 protected = list(dict.fromkeys(profile.get("test_globs") or ()))
             except Exception:  # noqa: BLE001 - protection falls back to config
                 protected = list(self.settings.loop.extra_protected)
-            command = run.verification or self.delegate_verification or ""
+            if run.goal is not None and run.goal.path:
+                from glob import escape
+
+                protected.append(escape(run.goal.path))
+            # follow_up already resolved an omitted check. An explicit skip must survive.
+            command = run.verification or ""
             if command:
                 # Verification is against the locked files as they are on the
                 # host, never the worker's copies (r1 finding 1).
                 backend.restore_protected(vm, protected)
-                if self._closing or run.trip or run.state in TERMINAL_STATES:
+                if self._container_stopped(run):
                     return
                 started = time.time()
-                checked = backend.verify(
-                    dataclasses.replace(vm, image_tag=verify_tag),
-                    ["sh", "-c", command],
-                    timeout=self._verification_timeout(run),
-                )
-                output = (checked.stdout + checked.stderr).strip()
-                passed = checked.exit_code == 0
+                try:
+                    checked = backend.verify(
+                        dataclasses.replace(vm, image_tag=verify_tag),
+                        ["sh", "-c", command],
+                        timeout=self._verification_timeout(run),
+                    )
+                except SpawnRefused as exc:
+                    run.verification_result = VerificationResult(
+                        command,
+                        False,
+                        f"refused: {exc.reason}",
+                        None,
+                        "",
+                        None,
+                        time.time() - started,
+                        blocked=True,
+                    )
+                    raise
+                # The worker may have left a login token in /workspace (v2.1 token-copy
+                # lanes); the verification output is redacted before it is kept.
+                output = redact_secrets(
+                    (checked.stdout + checked.stderr).strip(), self.settings.leaked_keys)
+                passed = checked.exit_code == 0 and not checked.timed_out
                 from .loop.detect import parse_test_counts
 
                 run.verification_result = VerificationResult(
                     command,
                     passed,
-                    "exit 0" if passed else f"exited {checked.exit_code}",
+                    "timed out" if checked.timed_out else (
+                        "exit 0" if passed else f"exited {checked.exit_code}"
+                    ),
                     checked.exit_code,
                     output,
                     parse_test_counts(output) if output else None,
                     time.time() - started,
                 )
+                if run.goal is not None:
+                    self._verify_container_goal(run, backend, vm, verify_tag, protected)
             else:
                 run.verification_result = VerificationResult(
                     "", False, "no verification command was given"
@@ -2271,16 +2666,41 @@ class Agent:
 
             # A cancel before this point must never write the worker's files to
             # the host (r1 note 3 / r2 requirement 3).
-            if self._closing or run.trip or run.state in TERMINAL_STATES:
+            if self._container_stopped(run):
                 return
-            backend.copy_out(vm, allowed_write_paths=["**"], protected=protected)
-            if run.state == WORKING:
+            report = backend.copy_out(vm, allowed_write_paths=["**"], protected=protected)
+            if report is not None:
+                run.applied_files = report.applied
+                run.delivered_sha256 = report.delivered_sha256
+                run.delivered_workspace = self.workspace
+                run.delivered_model = self.model
+                run.refused_files = report.refused
+                # Runtime metadata is intentionally local to the worker. For a
+                # refused project file the tested and delivered trees differ.
+                if any(path.split("/", 1)[0].casefold() not in {".subagent", ".running"}
+                       for path in report.refused):
+                    run.verification_note = (
+                        "Copy-out refused project changes. Inspect refused_files before retrying."
+                    )
+                    # An explicitly unchecked turn already has verified=False.
+                    if run.state == WORKING and (run.goal or not is_noop_verification(command)):
+                        run.state = COMPLETED_UNVERIFIED
+            if run.goal is not None:
+                self._run_pre_verify(run)
+            if not self._container_stopped(run):
+                guard = run.pre_verify_result or {}
+                accepted = run.goal is None or (
+                    not guard.get("error") and not guard.get("violations")
+                    and goal_passed(run.goal, run.uat)
+                )
                 run.state = (
-                    COMPLETED if run.verification_result.passed
+                    COMPLETED if run.verification_result.passed and accepted
                     else COMPLETED_UNVERIFIED
                 )
         except IsolationError as exc:
             if not run.done.is_set():
+                if exc.reason == "timeout" and not run.trip:
+                    run.trip = (KILL_TIMEOUT, str(exc))
                 run.state = FAILED
                 run.error = str(exc)
                 run.finish_reason = "error"
@@ -2293,19 +2713,46 @@ class Agent:
                 )
                 run.finish_reason = "error"
         finally:
+            cleanup_failures = []
             if vm is not None:
                 try:
                     backend.destroy(vm)
-                except Exception:  # noqa: BLE001 - destruction never masks the outcome
+                except Exception:  # noqa: BLE001 - always stop the proxy too
+                    cleanup_failures.append("container slot")
                     log.warning("container destroy failed for %s", run.run_id, exc_info=True)
             if proxy is not None:
-                with contextlib.suppress(Exception):
+                try:
                     proxy.stop()
+                except Exception:  # noqa: BLE001 - finish the run even if cleanup failed
+                    cleanup_failures.append("proxy")
+                    log.warning("proxy stop failed for %s", run.run_id, exc_info=True)
+            if cleanup_failures and not run.done.is_set():
+                detail = "Cleanup failed for " + " and ".join(cleanup_failures)
+                run.error_detail = f"{run.error_detail}. {detail}" if run.error_detail else detail
+                if run.state in (COMPLETED, COMPLETED_UNVERIFIED):
+                    run.state, run.finish_reason, run.error = FAILED, "error", detail
             self._current = None
             self._set_active_lane(None)
             self._run_pre_verify(run)
             if not run.done.is_set():
                 self._finish(run)
+
+    def _start_workspace_snapshot(self, run: Run) -> None:
+        if run._workspace_start_seen:
+            return
+        run._workspace_start_seen = True
+        if is_container_lane(self.cfg):
+            return
+        run.workspace_before = _snapshot_workspace(self.workspace)
+
+    def _end_workspace_snapshot(self, run: Run) -> None:
+        if run._workspace_end_seen:
+            return
+        run._workspace_end_seen = True
+        if is_container_lane(self.cfg):
+            return
+        after = _snapshot_workspace(self.workspace)
+        run.changed_files = _changed_file_count(run.workspace_before, after)
 
     def _run_pre_verify(self, run: Run) -> None:
         """Call the run's pre_verify hook once and store its return.
@@ -2448,6 +2895,11 @@ class Agent:
             driver = providers.for_driver(cfg.driver)
             hop = router.Hop(index, cfg.name, cfg.vendor, model, router.HOP_UNAVAILABLE,
                              driver=driver.name, guard=driver.guard(self.settings, cfg))
+            if run.step_limit is not None and cfg.driver != "claude":
+                hop.code = "unsupported_max_steps"
+                hop.message = f"driver {cfg.driver!r} cannot enforce max_steps"
+                self._hop(run, hop)
+                continue
             if is_container_lane(cfg) != primary_container:
                 hop.outcome = router.HOP_SKIPPED_ISOLATION
                 hop.code = "isolation_boundary"
@@ -3207,6 +3659,11 @@ class Agent:
             run.error = redact_secrets(run.error, self.settings.leaked_keys)
         if run.error_detail:
             run.error_detail = redact_secrets(run.error_detail, self.settings.leaked_keys)
+        if run.uat is not None and not run.native_verification:
+            run.uat = _redact_obj(run.uat, self.settings.leaked_keys)
+        if run.worker_raise is None and not is_container_lane(self.cfg):
+            run.worker_raise = read_worker_raise(self.workspace)
+        run.end_status = _classify_run(run)
         run.phase = PHASE_DONE
         run.finished_at = _now()
         try:
@@ -3232,10 +3689,13 @@ class Agent:
 
     def _write_done_file(self, run: Run) -> None:
         """Write the run's public view once, atomically, to its completion file."""
+        from .recovery import finish_pending
+
         if run.done_file_written:
             return
         run.done_file_written = True
         tmp: Path | None = None
+        written = False
         try:
             path = done_file_path(self.settings.session_root, run.run_id)
             path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -3245,10 +3705,13 @@ class Agent:
             with os.fdopen(fd, "w", encoding="utf-8") as handle:
                 handle.write(json.dumps(run.detail(), default=str))
             os.replace(tmp, path)
+            written = True
             tmp = None
         except Exception:  # noqa: BLE001 - the completion file must never fail a run
             log.warning("done file write failed for %s", run.run_id, exc_info=True)
         finally:
+            finish_pending(self.settings.session_root, run.run_id, run.pending_fd, written)
+            run.pending_fd = None
             if tmp is not None:
                 with contextlib.suppress(OSError):
                     tmp.unlink()
@@ -3370,14 +3833,9 @@ class Registry:
         linked worktree of a repository listed in ``package_repos`` (as git
         itself lists it), never into one the run itself selected (r3 item 5).
         """
-        from .vm import WorktreeRegistry
+        from .readiness import configured_worktrees
 
-        worktrees = WorktreeRegistry()
-        for path in settings.vm.package_worktrees:
-            worktrees.register(path)
-        for path in settings.vm.package_repos:
-            worktrees.register_repo(path)
-        kwargs["worktrees"] = worktrees
+        kwargs["worktrees"] = configured_worktrees(settings.vm)
         return cls(settings, **kwargs)
 
     # Longest sleep of the reaper: a run past its run_timeout or idle_timeout is
@@ -3561,6 +4019,46 @@ class Registry:
             except Exception:  # noqa: BLE001
                 log.warning("reaper pass failed", exc_info=True)
 
+    def pick_lane(
+        self, role: str | None, exclude_family: str | None = None, *,
+        require: list[str] | None = None, prefer: str = "configured", workspace: Path | None = None,
+    ) -> roles.LanePick:
+        """Pick an open, contained lane for `role`, with this registry's live counts."""
+        from . import readiness
+
+        live_by_lane: dict[str, int] = {}
+        for agent in self.agents():
+            if not agent.closed:
+                live_by_lane[agent.cfg.name] = live_by_lane.get(agent.cfg.name, 0) + 1
+        snapshot = self.lane_status.snapshot(
+            self.settings, live_by_lane=live_by_lane, count_runs=False,
+        )
+
+        setup = (readiness.container_setup(self.settings, workspace, self.worktrees)
+                 if workspace is not None else {})
+
+        def check(cfg: ProviderConfig) -> str | None:
+            try:
+                self.select_provider(cfg.name, "none")
+            except RegistryError as exc:
+                return str(exc)
+            if reason := setup.get(cfg.name, {}).get("setup_reason"):
+                return reason
+            if workspace is not None and cfg.health.kind != "none":
+                gate = health.check(cfg)
+                if not gate.ok and not (gate.unreachable and cfg.health.start_command):
+                    return f"health check failed: {gate.message}"
+            return None
+
+        try:
+            pick = roles.pick_lane(
+                self.settings, snapshot, role,
+                exclude_family=exclude_family, check=check, require=require, prefer=prefer,
+            )
+        except roles.RouteError as exc:
+            raise RegistryError(str(exc)) from exc
+        return pick
+
     def select_provider(
         self, provider: str | None, fallback: str | None = "full"
     ) -> ProviderConfig:
@@ -3582,7 +4080,12 @@ class Registry:
         reason = chosen.unavailable()
         if reason is not None:
             raise RegistryError(reason)
-        if chosen.driver in (DRIVER_CODEX, DRIVER_GROK) and is_container_lane(chosen):
+        # Grok has no container lane; codex has one only with explicit isolation =
+        # "container" (login_lanes.is_codex_lane), never by default.
+        if is_container_lane(chosen) and (
+            chosen.driver == DRIVER_GROK
+            or (chosen.driver == DRIVER_CODEX and not login_lanes.is_codex_lane(chosen))
+        ):
             raise RegistryError(
                 uncontained_refusal(chosen.driver)
                 or f"the {chosen.driver} driver is refused until it runs in a container lane"
@@ -3605,6 +4108,7 @@ class Registry:
         deny_read: list[str] | None = None,
         provider_explicit: bool | None = None,
         override_envelope: str | None = None,
+        lane_pick: dict[str, Any] | None = None,
     ) -> Agent:
         # An explicit deny_read cannot be honoured off macOS: say so first, as before.
         check_platform(normalize_paths(deny_read or []))
@@ -3640,6 +4144,7 @@ class Registry:
                         trace=self.trace,
                         cfg=chosen,
                         fallback=fallback or "full",
+                        lane_pick=lane_pick,
                         chain=self.settings.chain(chosen.name, fallback or "full"),
                         lane_state=self.lane_state,
                         lane_status=self.lane_status,
@@ -3868,6 +4373,8 @@ class Registry:
         for agent in self.agents():
             if not agent.closed:
                 agent.close("server shutting down", kind=KILL_SHUTDOWN)
+            elif agent.cleanup_pending:
+                agent._thread.join(timeout=agent.CONTAINER_CLOSE_DRAIN)
         self.telemetry.shutdown()
         # Only the relays this registry took, and only when it was their last holder.
         adapter.release(self._adapter_owner)

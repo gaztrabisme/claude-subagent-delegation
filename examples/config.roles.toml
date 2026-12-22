@@ -1,0 +1,68 @@
+# Lane roles, families and profiles (v2.1). A delegate call may name a role instead of a
+# provider: delegate(role = "reviewer", exclude_family = "qwen") picks the first lane in the
+# [routing] order that declares the role, runs contained (isolation is not "host"), is open
+# in `subagent lanes` with a free slot, and is not of the excluded family. No such lane: the
+# call is refused; it never falls back to another lane. `subagent lanes --json` shows each
+# lane's roles and family and a `role_coverage` block naming roles with no open lane.
+#
+# `profile` names a markdown file; its `## Worker brief` section (under 1500 characters) is
+# sent to the worker ahead of every brief on that lane. The paths below are examples.
+
+[core]
+default_provider = "omlx"
+
+[routing]
+builder = ["omlx", "deepseek"]
+reviewer = ["gemini", "deepseek", "omlx"]
+security-attacker = ["unbound"]
+
+[providers.omlx]
+driver = "claude"
+base_url = "http://127.0.0.1:8000"
+model = "Qwen3.6-35B-A3B-OptiQ-4bit-REAP-19B"
+api_key_env = "OMLX_API_KEY"
+vendor = "omlx"
+local = true
+adapter = "strip_sampling"
+send_sampling = false
+max_agents = 1
+roles = ["builder", "reviewer"]
+family = "qwen"
+profile = "~/lane-profiles/omlx.md"
+
+[providers.unbound]
+driver = "claude"
+base_url = "http://127.0.0.1:8000"
+model = "Qwen4-Unbound"
+api_key_env = "OMLX_API_KEY"
+vendor = "omlx"
+local = true
+adapter = "strip_sampling"
+send_sampling = false
+max_agents = 1
+roles = ["security-attacker"]
+family = "qwen"
+profile = "~/lane-profiles/unbound.md"
+
+[providers.deepseek]
+driver = "dsh"
+auth = "login"
+model = "deepseek-flash"
+vendor = "deepseek"
+network_allow = ["api.deepseek.com"]
+max_agents = 1
+roles = ["builder", "reviewer"]
+family = "deepseek"
+profile = "~/lane-profiles/deepseek.md"
+
+[providers.gemini]
+driver = "antigravity"
+vendor = "gemini"
+model = "Gemini 3.6 Flash (Low)"
+base_url = "https://generativelanguage.googleapis.com"
+api_key_env = "GEMINI_API_KEY"
+isolation = "container"
+experimental = true
+roles = ["reviewer"]
+family = "google"
+profile = "~/lane-profiles/gemini.md"

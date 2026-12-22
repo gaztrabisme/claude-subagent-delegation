@@ -9,6 +9,8 @@ import sys
 from pathlib import Path
 from typing import Any
 
+import pytest
+
 from tests.t12._helpers import CUR, PREV, entry, make_repo, out, pad, repos_file
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -58,6 +60,7 @@ def _overhead(reason: str | None, tripped: Any = None) -> dict[str, Any]:
 # ---- 1. dashboard without --overhead -------------------------------------------------
 
 
+@pytest.mark.skipif(not (Path(__file__).resolve().parents[2] / "scripts/owner_dashboard.py").is_file(), reason="Private owner dashboard omitted from the public export")
 def test_no_overhead_flag_displays_generic_no_reading_yet(tmp_path: Path) -> None:
     data, _ = _dash(tmp_path, None)
     r = _row(data, "t12trip")
@@ -67,6 +70,7 @@ def test_no_overhead_flag_displays_generic_no_reading_yet(tmp_path: Path) -> Non
     assert r["note"] == "no --overhead given"
 
 
+@pytest.mark.skipif(not (Path(__file__).resolve().parents[2] / "scripts/owner_dashboard.py").is_file(), reason="Private owner dashboard omitted from the public export")
 def test_reason_is_display_only_when_report_carries_it(tmp_path: Path) -> None:
     reason = "no reading: repo zed unreadable"
     data, warns = _dash(tmp_path, _overhead(reason))

@@ -167,6 +167,8 @@ def _strings(node) -> list[str]:
 def test_re4_init_off_macos_never_succeeds_silently(tmp_path, monkeypatch, capsys, plat, example) -> None:
     """RE4: `subagent init --yes --from <hook driver>` off macOS exits non-zero naming RR-17 and the platform, or writes a config whose hook provider tables carry an RR-17 refusal text."""
     monkeypatch.setattr(sys, "platform", plat)
+    # Python 3.13+ shutil.which calls _winapi when sys.platform is win32; macOS has no _winapi.
+    monkeypatch.setattr("subagent.commands.init.shutil.which", lambda *_a, **_k: None)
     dest = tmp_path / f"{example}.toml"
     rc = main(["init", "--yes", "--from", example, "--path", str(dest)])
     out = capsys.readouterr()

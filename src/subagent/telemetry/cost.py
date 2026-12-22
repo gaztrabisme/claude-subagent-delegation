@@ -396,6 +396,14 @@ def _source_of(path: Path) -> str:
     return path.parent.name
 
 
+def recorded_verdict(record: Mapping[str, Any], legacy: bool | None) -> bool | None:
+    """Prefer the overall acceptance verdict to a legacy primary command result."""
+    extra = record.get("extra")
+    if isinstance(extra, Mapping) and "verified" in extra:
+        return extra["verified"] is True
+    return legacy
+
+
 def read_traces(paths: list[Path]) -> list[dict]:
     runs = []
     for path in paths:
@@ -433,8 +441,8 @@ def read_traces(paths: list[Path]) -> list[dict]:
                         "state": r.get("state"),
                         "finish_reason": r.get("finish_reason"),
                         "elapsed_seconds": r.get("elapsed_seconds"),
-                        "verification_passed": (
-                            ver.get("passed") if isinstance(ver, dict) else None
+                        "verification_passed": recorded_verdict(
+                            r, ver.get("passed") if isinstance(ver, dict) else None
                         ),
                         "error": r.get("error"),
                         **{k: 0 if v is None else int(v) for k, v in counts.items()},

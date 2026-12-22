@@ -28,11 +28,16 @@ def _show_result(result: installer.InstallResult) -> None:
         f"MCP registration: {result.registration} "
         "(server: subagent, command: subagent-mcp)"
     )
-    print(f"Timeout: {result.timeout_seconds:g} seconds")
+    if result.harness == "generic":
+        print("Configure timeouts in your MCP client.")
+    else:
+        print(f"Timeout: {result.timeout_seconds:g} seconds")
 
 
 def run(args: argparse.Namespace) -> int:
     target = installer.resolve_target(args.target_dir, args.root)
+    if args.for_harness == "generic" and args.timeout is not None:
+        args._install_parser.error("--timeout is client-specific and unavailable for generic")
     try:
         settings = config.load(project_root=target)
     except config.ConfigError as exc:
@@ -46,7 +51,7 @@ def run(args: argparse.Namespace) -> int:
         args._install_parser.error("Copilot requires a timeout of at least 60 seconds")
     try:
         result = installer.install(
-            args.for_harness, target, timeout, force=args.force
+            args.for_harness, target, timeout, force=args.force, env_vars=tuple(args.env_var)
         )
     except installer.InstallError as exc:
         print(str(exc), file=sys.stderr)
@@ -61,6 +66,10 @@ def register(subparsers: argparse._SubParsersAction) -> None:
         "--for", dest="for_harness", choices=installer.HARNESS_NAMES, required=True
     )
     parser.add_argument("--target-dir", metavar="DIR")
+    parser.add_argument(
+        "--env-var", action="append", default=[], metavar="NAME",
+        help="let Codex forward this environment variable to subagent-mcp (name only, repeatable)",
+    )
     parser.add_argument("--timeout", metavar="SECONDS", type=_positive_seconds)
     parser.add_argument("--force", action="store_true")
     parser.set_defaults(command_handler=run, _install_parser=parser)

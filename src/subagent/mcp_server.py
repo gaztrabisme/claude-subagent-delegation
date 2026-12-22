@@ -21,8 +21,22 @@ from .config import ConfigError, configure_logging, log
 from .goal import GoalError, parse_goal
 from .goal_runtime import goal_error_messages
 from .guard.supervisor import Supervisor
+from .lane_features import features
 from .lane_status import probe_stale_lanes
 from .promote import served, served_status
+from .roles import (
+    LanePick,
+    ProfileError,
+    RouteError,
+    check_explicit,
+    lane_family,
+    lane_profile,
+    lane_roles,
+    prefix_brief,
+    profile_block,
+    role_coverage,
+    role_order,
+)
 from .router import FALLBACK_MODES
 from .runs import TERMINAL_STATES, Agent, Registry, RegistryError, Run, done_file_path
 from .secrets import redact_secrets
@@ -47,15 +61,17 @@ state and 124 on --timeout, and the client notifies you when it exits. Otherwise
 call await with a short wait_seconds and poll; never block a whole turn on one
 long await.
 
-Every delegation needs a `verification` command -- the command that proves the
-work is done, which this server runs itself after the child finishes. A run is
-only reported `completed` when that command exits 0; otherwise it comes back
-`completed_unverified` with the output.
+Give `verification` a command the server can run independently after the worker
+finishes. Check `verified` in the final result before accepting a change.
+`completed` by itself can mean a turn with no check (`true`). Inspect
+`verification` for the primary check, `uat` for goal rows and `applied_files`
+for files copied back. A failed or pending required check prevents acceptance.
 
-The child's tool calls are gated by a policy classifier before they execute, and
-anything the classifier cannot settle is escalated to you. It still works
-unattended between escalations, so point it at a branch, a worktree, or a
-scratch directory rather than anything you cannot afford to have edited.
+Container workers require a registered linked git worktree. Their executable
+checks run in a separate offline container. Use command goal rows on these
+lanes because prose rows stay pending. Check list for capabilities. Container
+sessions cannot resume. Start a new delegation with context. After reconnecting,
+await can recover evidence for a run ID without restarting a worker.
 
 Autoresearch is a separate MCP server that drives experiment loops and uses this
 server only as a dispatcher through InProcessServer with deny_read set to its
@@ -265,26 +281,33 @@ async def _report(ctx: Context, run: Run, total: float, elapsed: float) -> None:
 
 
 def _result(run: Run) -> dict[str, Any]:
-    out = run.detail()
+    out = run.live_view(detail=True)
     out["done_file"] = str(done_file_path(settings.session_root, run.run_id))
-    if run.state not in TERMINAL_STATES and run.needs_human:
+    agent = registry.find_agent(run.agent_id)
+    out["resumable"] = bool(
+        agent and not agent.closed and agent.session_id and "resume" in features(agent.cfg)
+    )
+    if out["state"] not in TERMINAL_STATES and run.needs_human:
         out["hint"] = "Waiting for a human. Follow human_action outside MCP, then call await again."
-    elif run.state not in TERMINAL_STATES:
+    elif out["state"] not in TERMINAL_STATES:
         out["hint"] = (
             f"Still working. Call await(run_id='{run.run_id}') to keep waiting, "
             f"or transcript(run_id='{run.run_id}') to see what it is doing."
         )
-    elif run.state == "completed":
+    elif out["state"] == "completed" and out.get("verified") is True:
         out["hint"] = (
-            f"Done and verified. Call continue(agent_id='{run.agent_id}', ...) to "
-            "iterate in the same session, or cancel to release the runtime."
+            "Done and verified. Inspect the check results and returned changes, "
+            "then cancel to release the runtime."
         )
-    elif run.state == "completed_unverified":
+    elif out["state"] == "completed":
         out["hint"] = (
-            "One or more server-side acceptance checks did not pass. Read "
-            "`verification.output_tail` and `uat`, then continue "
-            f"(agent_id='{run.agent_id}') with what to fix."
+            "Turn completed without verified acceptance. Run an independent check "
+            "before accepting the changes."
         )
+    elif out["state"] == "completed_unverified":
+        retry = (f"Continue agent {run.agent_id} with feedback." if out["resumable"]
+                 else "Start a new delegation with context if needed.")
+        out["hint"] = f"Check failed or pending. Inspect verification and uat. {retry}"
     return out
 
 
@@ -300,11 +323,15 @@ async def delegate(
     wait_seconds: float = 0,
     provider: str | None = None,
     lane: str | None = None,
+    role: str | None = None,
+    exclude_family: str | None = None,
     fallback: str | None = None,
     goal: str | None = None,
     timeout: float | None = None,
     max_steps: int | None = None,
     override_envelope: str | None = None,
+    require: list[str] | None = None,
+    prefer: str = "configured",
     ctx: Context = None,  # type: ignore[assignment]
 ) -> dict[str, Any]:
     """Start a new subagent on a task.
@@ -318,9 +345,9 @@ async def delegate(
             you clarifying questions, so state the acceptance criteria.
         verification: The shell command that proves the task is done, run by
             this server in the workspace after the child finishes — e.g.
-            "pytest -q" or "npm test && npm run lint". Its exit code decides
-            whether the run is reported completed or completed_unverified. Pass
-            "true" if there is genuinely nothing to check. Leading NAME=value
+            "python -m pytest -q". Require verified=true before accepting a change.
+            Pass "true" only for a turn that needs no check. It cannot establish
+            verification by itself. Leading NAME=value
             assignments are allowed when safe (e.g. "PYTHONPATH=src pytest -q");
             command substitution "$(...)" or backticks is not allowed, so put
             such a check in a script file in the workspace and run that.
@@ -334,6 +361,14 @@ async def delegate(
         provider: Backend to run on, by its configured name (`list` reports
             them). Defaults to the server's default provider.
         lane: Deprecated alias for `provider`.
+        role: Lane role (for example "builder" or "reviewer"). With no provider,
+            picks an open, contained lane that declares the role and prefixes the
+            brief with that lane's profile block. Role routing never falls back.
+        exclude_family: Family no candidate lane may belong to.
+        require: Capabilities from list, e.g. ["offline_verify", "max_steps"].
+            With no provider, consider open contained lanes in configured order.
+        prefer: "configured" or "cost". Cost orders eligible lanes by configured
+            rates, breaking ties in configured order. Cannot override a named provider.
         fallback: Which other providers may take the work if this one refuses
             before doing any work (quota spent, balance empty, usage limit,
             local server down): "full" tries the configured fallback chain,
@@ -342,46 +377,118 @@ async def delegate(
             names the provider that ran and `hops` lists every one tried.
             continue always stays on that provider.
         goal: Optional inline goal block or workspace-relative GOAL.md path.
-            Command rows run on the server; prose rows go to the configured reviewer.
+            All rows must pass. Container lanes run commands offline and leave
+            prose pending. Host lanes can use a configured reviewer for prose.
         timeout: Optional cap on this run in seconds. Clamped to the provider's
             own run_timeout; a value of zero or less is refused. The result's
             `caps` reports the request and the effective limit.
-        max_steps: Optional cap on this run's turns. Clamped to the provider's
-            own max_steps; a value of zero or less is refused.
+        max_steps: Optional positive turn cap, supported by the claude driver
+            via --max-turns. Other drivers reject this option. Use timeout instead.
         override_envelope: Optional non-empty reason to let a run proceed on a
             lane whose usage envelope would refuse it. The override and the
             decision are recorded in the trace; the worker never sees it.
     """
-    if override_envelope is not None and not override_envelope.strip():
-        return {
-            "state": "rejected",
-            "error": "override_envelope requires a non-empty reason",
-            "lane": provider or lane or settings.default_provider,
-            "provider": provider or lane or settings.default_provider,
-            "fallback": fallback or "full",
-        }
     wanted = provider or lane
     deprecated = provider is None and lane is not None
-    try:
-        chosen = registry.select_provider(wanted, fallback)
-    except RegistryError as exc:
-        # Refused before anything is spawned.
+
+    def rejected(error: str, *, lane_name: str | None = None,
+                 provider_name: str | None = None,
+                 provider_hints: bool = False) -> dict[str, Any]:
+        label = wanted or settings.default_provider
         result = {
             "state": "rejected",
-            "error": str(exc),
-            "lane": wanted or settings.default_provider,
-            "provider": wanted or settings.default_provider,
+            "error": error,
+            "role": role,
+            "exclude_family": exclude_family,
+            "lane": lane_name if lane_name is not None else label,
+            "provider": provider_name if provider_name is not None else label,
             "fallback": fallback or "full",
-            "known_providers": list(settings.providers),
-            "fallback_modes": list(FALLBACK_MODES),
         }
+        if provider_hints:
+            result["known_providers"] = list(settings.providers)
+            result["fallback_modes"] = list(FALLBACK_MODES)
         if deprecated:
             result["warning"] = LANE_DEPRECATED
         return result
+
+    if override_envelope is not None and not override_envelope.strip():
+        return rejected("override_envelope requires a non-empty reason")
+    # A role or an excluded family pins the run to the lane checked here: the
+    # fallback chain could otherwise move it to another role or the excluded family.
+    if prefer not in ("configured", "cost"):
+        return rejected("prefer must be 'configured' or 'cost'")
+    if wanted and prefer == "cost":
+        return rejected("prefer='cost' cannot be combined with a named provider")
+    policy = bool(require) or prefer == "cost"
+    required = list(require or [])
+    if max_steps is not None and "max_steps" not in required:
+        required.append("max_steps")
+    pinned = role is not None or exclude_family is not None or policy
+    effective_fallback = "none" if pinned else fallback
+    if pinned and fallback not in (None, "none"):
+        return rejected(
+            f"fallback {fallback!r} cannot be combined with role, exclude_family or policy; "
+            "a pinned lane never falls back"
+        )
+    if exclude_family is not None and not wanted and role is None and not policy:
+        return rejected("exclude_family requires a role or a provider")
+    explicit_pick = None
+    if (role is not None or policy) and wanted is None:
+        try:
+            options = {"require": required, "prefer": prefer}
+            if policy:
+                options["workspace"] = settings.resolve_workspace(workspace)
+            explicit_pick = await anyio.to_thread.run_sync(
+                partial(registry.pick_lane, role, exclude_family, **options)
+            )
+        except (RegistryError, RouteError, OSError) as exc:
+            return rejected(str(exc))
+    elif wanted is not None and (role is not None or exclude_family is not None):
+        cfg = settings.providers.get(wanted)
+        if cfg is not None:
+            refusal = check_explicit(cfg, role, exclude_family)
+            if refusal is not None:
+                return rejected(refusal)
+    wanted_name = explicit_pick.provider if explicit_pick is not None else wanted
+    try:
+        chosen = registry.select_provider(wanted_name, effective_fallback)
+    except RegistryError as exc:
+        # Refused before anything is spawned.
+        return rejected(
+            str(exc), provider_hints=True,
+            lane_name=wanted_name, provider_name=wanted_name,
+        )
+    lane_pick = None
+    if require:
+        missing = sorted(set(require) - set(features(chosen)))
+        if missing:
+            return rejected(f"provider {chosen.name!r} lacks: " + ", ".join(missing))
+    if role is not None or explicit_pick is not None:
+        if explicit_pick is not None:
+            lane_pick = explicit_pick.as_dict()
+        else:
+            lane_pick = LanePick(
+                role=role,
+                provider=chosen.name,
+                family=lane_family(chosen),
+                exclude_family=exclude_family,
+                reason=f"explicit provider {chosen.name} declares role {role!r}",
+                skipped=[],
+                order=role_order(settings, role),
+            ).as_dict()
+        if policy:
+            lane_pick.update(require=required, prefer=prefer)
+    profile_path = lane_profile(chosen)
+    profile_text = None
+    if profile_path is not None:
+        try:
+            profile_text = profile_block(profile_path)
+        except ProfileError as exc:
+            return rejected(str(exc), lane_name=chosen.name, provider_name=chosen.name)
     _bind_supervisor(ctx)
     # Refuse a bad cap before an agent is created: releasing an idle agent for
     # a request that can never run would cancel the slot for nothing.
-    Agent.validate_caps(timeout, max_steps)
+    Agent.validate_caps(timeout, max_steps, driver=chosen.driver)
     try:
         resolved = settings.resolve_workspace(workspace)
     except OSError as exc:
@@ -425,10 +532,10 @@ async def delegate(
         nonlocal agent
         agent = registry.create_agent(
             name=name, workspace=resolved, model=model, provider=chosen.name,
-            fallback=fallback, goal=parsed_goal, goal_reviewer=goal_review,
+            fallback=effective_fallback, goal=parsed_goal, goal_reviewer=goal_review,
             task=task, instructions=instructions,
             provider_explicit=wanted is not None,
-            override_envelope=override_envelope,
+            override_envelope=override_envelope, lane_pick=lane_pick,
         )
         if parsed_goal is None:
             agent.grant_report_files()
@@ -439,6 +546,8 @@ async def delegate(
             if start_error is not None:
                 raise RegistryError(f"Claude Code runtime failed to start: {start_error}")
             prompt = f"{instructions.strip()}\n\n---\n\n{task}" if instructions else task
+            if profile_text is not None:
+                prompt = prefix_brief(chosen.name, profile_text, prompt)
             return agent.delegate(prompt, verification, parent=_parent_context(ctx),
                                   pre_run=pre_run, pre_verify=pre_verify,
                                   timeout=timeout, max_steps=max_steps)
@@ -458,6 +567,8 @@ async def delegate(
     out["model"] = agent.model if agent is not None else (model or chosen.model)
     out["lane"] = run.lane or chosen.name
     out["fallback"] = agent.fallback if agent is not None else run.fallback
+    if lane_pick is not None:
+        out["lane_pick"] = lane_pick
     if deprecated:
         run_warning = out.get("warning")
         out["warning"] = (
@@ -478,12 +589,26 @@ async def await_run(
     Safe to call repeatedly. If the run is still going when wait_seconds
     elapses, this returns the current state rather than an error. Runs whose
     agent has since been reaped are still readable — their results are archived.
+    After reconnecting, returns a read-only snapshot if local evidence exists.
+    Inspect interrupted and unknown results before deciding whether to retry.
 
     Args:
         run_id: The run to wait on, from delegate or continue.
         wait_seconds: Maximum time to block. Use a longer value for big tasks.
     """
-    run = registry.find_run(run_id)
+    try:
+        run = registry.find_run(run_id)
+    except RegistryError:
+        from .recovery import recover_run
+
+        evidence = await anyio.to_thread.run_sync(
+            recover_run, settings.session_root, registry.trace.path, run_id,
+        )
+        if evidence is None:
+            raise
+        evidence = _sanitize_mcp_output(evidence)
+        evidence["done_file"] = str(done_file_path(settings.session_root, run_id))
+        return evidence
     await _wait_for(run, wait_seconds, ctx)
     return _result(run)
 
@@ -497,11 +622,10 @@ async def continue_agent(
     wait_seconds: float = 0,
     ctx: Context = None,  # type: ignore[assignment]
 ) -> dict[str, Any]:
-    """Send follow-up work to an existing subagent, in its original session.
+    """Send follow-up work to an existing subagent on the same provider.
 
-    The child keeps the full context of its earlier turns, so refer to prior
-    work directly ("the migration you just wrote"). Work is queued: if the agent
-    is mid-run, this message runs after it.
+    Requires a live agent with the resume capability. Container sessions cannot
+    resume. Use a new delegate call with context instead.
 
     Args:
         agent_id: Agent to continue, from delegate or list.
@@ -515,6 +639,12 @@ async def continue_agent(
     """
     _bind_supervisor(ctx)
     agent = registry.agent(agent_id)
+    if ("resume" not in features(agent.cfg)
+            or (not agent.session_id and not agent.busy)):
+        raise RegistryError(
+            f"provider {agent.cfg.name!r} cannot resume this session. "
+            "Start a new delegation with the necessary context."
+        )
     pre_run, pre_verify = _goal_guard_hooks(agent)
     run = await anyio.to_thread.run_sync(partial(
         agent.follow_up, message, verification, parent=_parent_context(ctx),
@@ -524,10 +654,27 @@ async def continue_agent(
     return _result(run)
 
 
+@app.tool(name="review")
+async def review(run_id: str, provider: str, timeout: float = 180) -> dict[str, Any]:
+    """Independently review a completed container delivery in this server session.
+
+    Select a configured reviewer from a different family. No fallback, no host
+    edits. Waits up to the worker timeout (maximum 600 seconds) plus cleanup.
+    evidence_verified checks source citations, not the correctness of the opinion.
+    approved additionally requires a passing review and verified source run.
+    """
+    from .direct_review import review as review_delivery
+
+    result = await anyio.to_thread.run_sync(review_delivery, registry, run_id, provider, timeout)
+    return _sanitize_mcp_output(result)
+
+
 @app.tool(name="list")
 @_registry_errors_as_tool_errors
 async def list_agents(ctx: Context = None) -> dict[str, Any]:  # type: ignore[assignment]
     """List every subagent this server owns, with its state, cost, and run history."""
+    from .readiness import container_setup
+
     # Bind here too, so the reported supervisor tier is the real one on the
     # first call rather than a placeholder that reads like a resolved answer.
     _bind_supervisor(ctx)
@@ -548,8 +695,13 @@ async def list_agents(ctx: Context = None) -> dict[str, Any]:  # type: ignore[as
             count_runs=settings.envelope_lane_plan is not None,
         )
     )
+    setup = await anyio.to_thread.run_sync(
+        container_setup, settings, settings.workspace, registry.worktrees
+    )
     for cfg in settings.providers.values():
         view = cfg.as_dict()
+        view["capabilities"] = features(cfg)
+        view.update(setup.get(cfg.name, {}))
         view["status"] = statuses[cfg.name]
         provider_views.append(view)
     result = {
@@ -576,6 +728,8 @@ async def list_agents(ctx: Context = None) -> dict[str, Any]:  # type: ignore[as
             "recent_decisions": supervisor.decisions[-10:],
         },
     }
+    if any(lane_roles(cfg) for cfg in settings.providers.values()):
+        result["role_coverage"] = role_coverage(settings, statuses)
     return _sanitize_mcp_output(result)
 
 
@@ -615,6 +769,7 @@ async def cancel(agent_id: str) -> dict[str, Any]:
     return {
         "agent_id": agent_id,
         "closed": agent.closed,
+        "cleanup_pending": agent.cleanup_pending,
         "interrupted_running_work": was_busy,
         "usage": agent.usage().as_dict(),
         "runs": [r.summary() for r in agent.runs()],
@@ -638,13 +793,14 @@ async def transcript(run_id: str, limit: int = 60, raw: bool = False) -> dict[st
             the original text lives.
     """
     run = registry.find_run(run_id)
+    view = run.live_view()
     lines = list(run.transcript)
     tail = lines[-limit:] if limit > 0 else lines
     out = {
         "run_id": run_id,
         "agent_id": run.agent_id,
-        "state": run.state,
-        "phase": run.phase,
+        "state": view["state"],
+        "phase": view["phase"],
         "usage": run.usage.as_dict(),
         "activity_count": run.event_count,
         "showing": len(tail),

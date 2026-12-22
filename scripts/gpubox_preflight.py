@@ -6,8 +6,9 @@ Usage: python3 scripts/gpubox_preflight.py --workspace DIR --verification "CMD" 
 Checks, one line each; exit 0 only if all pass:
   1. test paths named in the verification command exist in the workspace
   2. no runner flag the server's verification guard refuses
-  3. gpubox's Qwen server answers GET /health on port 8082 (via ssh + curl)
-  4. with --start and a failed health check: start it, wait, confirm xhigh
+  3. gpubox's server answers GET /health on port 8082 (via ssh + curl)
+  4. with --start and a failed health check, start the selected server and wait
+  5. check the NemoChonk alias, or confirm xhigh after starting Qwen4
 
 Never reads key files, never stops a server, never touches the daily
 server on port 8080. The ssh command line of the Qwen server is only
@@ -30,8 +31,10 @@ from pathlib import Path
 GPUBOX_HOSTS = ("192.0.2.17", "198.51.100.34")
 GPUBOX_USER = "gpubox"
 QWEN_PORT = 8082
-START_SCRIPT = "~/projects/qwen4-server/start.sh"
-START_WAIT_S = 200
+# gpubox serves NemoChonk-Nano on 8082 since 2026-12-20.
+# For Qwen4: GPUBOX_START_SCRIPT='~/projects/qwen4-server/start.sh'
+START_SCRIPT = os.environ.get("GPUBOX_START_SCRIPT", "~/projects/nemochonk-server/start.sh")
+START_WAIT_S = 400  # NemoChonk pins ~47 GB of experts before health answers
 SSH_OPTS = ["-o", "BatchMode=yes", "-o", "ConnectTimeout=3"]
 
 # Fallback copy of RUNNER_OPTIONS["pytest"] in src/subagent/guard/classify.py.
@@ -158,6 +161,21 @@ def health() -> tuple[bool, str | None]:
     return False, reached
 
 
+def serves_nemochonk(host: str) -> bool:
+    """The fallback model uses the same port. Check its owner without copying argv."""
+    command = (
+        "ps -C llama-server -o args= | awk '"
+        "{ port=alias=0; for(i=1;i<NF;i++) {"
+        f'if ($i=="--port" && $(i+1)=={QWEN_PORT}) port=1; '
+        'if ($i=="--alias" && $(i+1)=="nemochonk-nano-95b") alias=1; '
+        " } if (port && alias) found=1 } END { exit !found }'"
+    )
+    try:
+        return ssh(host, command).returncode == 0
+    except (subprocess.TimeoutExpired, OSError):
+        return False
+
+
 def has_xhigh(host: str) -> bool:
     """True if the server on QWEN_PORT carries reasoning_effort xhigh. Output is not printed."""
     try:
@@ -171,6 +189,13 @@ def has_xhigh(host: str) -> bool:
 
 
 def start_server(host: str) -> None:
+    if START_SCRIPT == "~/projects/nemochonk-server/start.sh":
+        # Match the automatic dispatch path: serialize starts and respect GPU tenants.
+        subprocess.run(
+            ["/bin/sh", str(Path(__file__).with_name("start_gpubox.sh"))],
+            check=True, timeout=10,
+        )
+        return
     ssh(host, f"nohup setsid {START_SCRIPT} >/dev/null 2>&1 </dev/null &", timeout=20)
 
 
@@ -191,14 +216,18 @@ def main(argv: list[str] | None = None) -> int:
     report("flags", *check_flags(a.verification))
     ok, host = health()
     if ok:
-        report("qwen-health", True, f"port {QWEN_PORT} healthy via {host}")
+        report("gpubox-health", True, f"port {QWEN_PORT} healthy via {host}")
     elif not a.start:
-        report("qwen-health", False, f"port {QWEN_PORT} not healthy"
+        report("gpubox-health", False, f"port {QWEN_PORT} not healthy"
                + (f" (ssh ok via {host}; rerun with --start)" if host else " (gpubox unreachable)"))
     elif host is None:
-        report("qwen-health", False, "gpubox unreachable over ssh, cannot start")
+        report("gpubox-health", False, "gpubox unreachable over ssh, cannot start")
     else:
-        start_server(host)
+        try:
+            start_server(host)
+        except (subprocess.SubprocessError, OSError):
+            report("gpubox-health", False, "startup failed or the GPU is occupied")
+            return 1
         deadline = time.monotonic() + START_WAIT_S
         ok = False
         while time.monotonic() < deadline:
@@ -206,12 +235,17 @@ def main(argv: list[str] | None = None) -> int:
             ok, _ = health()
             if ok:
                 break
-        report("qwen-health", ok, f"started, healthy within {START_WAIT_S}s" if ok
+        report("gpubox-health", ok, f"started, healthy within {START_WAIT_S}s" if ok
                else f"start.sh run, no health after {START_WAIT_S}s")
-        if ok:
+        # reasoning_effort xhigh is a Qwen4 server flag; NemoChonk has none.
+        if ok and "qwen" in START_SCRIPT:
             x = has_xhigh(host)
             report("qwen-xhigh", x, "reasoning_effort xhigh present" if x
                    else "reasoning_effort xhigh NOT in server command line")
+    if ok and host and "nemochonk-server" in START_SCRIPT:
+        matched = serves_nemochonk(host)
+        report("gpubox-model", matched, "nemochonk-nano-95b" if matched
+               else f"cannot confirm nemochonk-nano-95b on port {QWEN_PORT}")
     return 0 if results and all(results) else 1
 
 

@@ -9,6 +9,8 @@ import sys
 from pathlib import Path
 from typing import Any
 
+import pytest
+
 from tests.t12._helpers import CUR, PREV, commit, entry, make_repo, out, pad, repos_file
 
 REASON = "no reading: no outside project listed"
@@ -116,6 +118,7 @@ def _row(data: dict[str, Any], id_: str) -> dict[str, Any]:
     return next(r for r in data["rows"] if r["id"] == id_)
 
 
+@pytest.mark.skipif(not (Path(__file__).resolve().parents[2] / "scripts/owner_dashboard.py").is_file(), reason="Private owner dashboard omitted from the public export")
 def test_dashboard_shows_reason_visibly_when_no_reading(tmp_path: Path) -> None:
     data, warns = _dash(tmp_path, {})
     r = _row(data, "t12trip")
@@ -127,6 +130,7 @@ def test_dashboard_shows_reason_visibly_when_no_reading(tmp_path: Path) -> None:
     assert len(warns) == 1
 
 
+@pytest.mark.skipif(not (Path(__file__).resolve().parents[2] / "scripts/owner_dashboard.py").is_file(), reason="Private owner dashboard omitted from the public export")
 def test_dashboard_tripped_true_as_before(tmp_path: Path) -> None:
     data, warns = _dash(tmp_path, {"tripped": True, "reason": None})
     r = _row(data, "t12trip")
@@ -137,6 +141,7 @@ def test_dashboard_tripped_true_as_before(tmp_path: Path) -> None:
     assert warns == []
 
 
+@pytest.mark.skipif(not (Path(__file__).resolve().parents[2] / "scripts/owner_dashboard.py").is_file(), reason="Private owner dashboard omitted from the public export")
 def test_dashboard_tripped_false_as_before(tmp_path: Path) -> None:
     data, warns = _dash(tmp_path, {"tripped": False, "reason": None})
     r = _row(data, "t12trip")

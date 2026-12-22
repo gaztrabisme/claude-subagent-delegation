@@ -370,3 +370,20 @@ def test_install_default_timeout_refuses_project_run_timeout(tmp_path):
 
     assert cli.main(["install", "--for", "claude", "--target-dir", str(target)]) == 1
     assert not (target / ".mcp.json").exists()
+
+
+def test_generic_only_registers_portable_stdio_server(tmp_path, capsys):
+    target = tmp_path / "target"
+    target.mkdir()
+    cfg = target / ".mcp.json"
+    cfg.write_text('{"mcpServers":{"other":{"command":"other"}}}')
+    assert _run(tmp_path, "generic")[0] == 0
+    assert _json_config(target) == {"mcpServers": {
+        "other": {"command": "other"}, "subagent": {"command": "subagent-mcp", "args": []},
+    }}
+    assert list(target.iterdir()) == [cfg]
+    assert "Configure timeouts" in capsys.readouterr().out
+    assert _run(tmp_path, "generic")[0] == 1
+    assert _run(tmp_path, "generic", "--force")[0] == 0
+    with pytest.raises(SystemExit):
+        _run(tmp_path, "generic", "--timeout", "100")

@@ -1,6 +1,6 @@
 [project]
 name = "subagent"
-version = "2.0.0"
+version = "2.2.0"
 description = "Delegate coding work to a cheaper AI worker on any configured provider (Codex, DeepSeek, GLM, Grok, Gemini, local llama.cpp/vLLM/oMLX): plan, tests, worker rounds, verification, cross-family review, and per-provider cost."
 readme = "README.md"
 license = { text = "MIT" }
@@ -36,6 +36,8 @@ packages = ["src/subagent"]
 
 [tool.hatch.build.targets.wheel.force-include]
 "integrations/dsh-guard" = "subagent/integrations/dsh-guard"
+"examples" = "subagent/examples"
+"images" = "subagent/images"
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

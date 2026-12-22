@@ -12,7 +12,7 @@ from importlib import resources
 from pathlib import Path
 
 INSTALL_ROOT_ENV = "SUBAGENT_INSTALL_ROOT"
-HARNESS_NAMES = ("claude", "codex", "gemini", "copilot")
+HARNESS_NAMES = ("claude", "codex", "gemini", "copilot", "generic")
 PROMPT_NAMES = ("plan", "goal")
 
 
@@ -101,6 +101,8 @@ def _managed_files(target: Path, harness: str, skills: dict[str, str]) -> dict[P
 
 
 def _server_config(harness: str, timeout_seconds: int | float) -> dict:
+    if harness == "generic":
+        return {"command": "subagent-mcp", "args": []}
     if harness == "copilot":
         return {
             "type": "local",
@@ -141,13 +143,6 @@ def _toml_timeout(value: int | float) -> str:
     if isinstance(value, int) or float(value).is_integer():
         return str(int(value))
     return format(float(value), ".15g")
-
-
-def _inline_server(timeout: int | float) -> str:
-    return (
-        '{ command = "subagent-mcp", '
-        f"tool_timeout_sec = {_toml_timeout(timeout)} }}"
-    )
 
 
 def _toml_value_end(raw: str, start: int) -> int:
@@ -200,7 +195,7 @@ def _toml_value_end(raw: str, start: int) -> int:
     return len(raw)
 
 
-def _replace_inline_server(raw: str, timeout: int | float) -> str | None:
+def _replace_inline_server(raw: str, server: str) -> str | None:
     """Replace an inline subagent table without reserializing its neighbors."""
     section_header = re.search(r"(?m)^\[mcp_servers\]\s*(?:#.*)?$", raw)
     if section_header:
@@ -211,7 +206,7 @@ def _replace_inline_server(raw: str, timeout: int | float) -> str | None:
         if assignment:
             start = section_header.end() + assignment.end()
             end = _toml_value_end(raw, start)
-            return raw[:start] + _inline_server(timeout) + raw[end:]
+            return raw[:start] + server + raw[end:]
 
     root_assignment = re.search(r"(?m)^mcp_servers\s*=\s*\{", raw)
     if root_assignment:
@@ -222,11 +217,13 @@ def _replace_inline_server(raw: str, timeout: int | float) -> str | None:
         if assignment:
             start = table_start + 1 + assignment.end()
             end = _toml_value_end(raw, start)
-            return raw[:start] + _inline_server(timeout) + raw[end:]
+            return raw[:start] + server + raw[end:]
     return None
 
 
-def _toml_registration(path: Path, timeout: int | float, force: bool) -> str:
+def _toml_registration(
+    path: Path, timeout: int | float, force: bool, env_vars: tuple[str, ...],
+) -> str:
     try:
         raw = path.read_text(encoding="utf-8") if path.exists() else ""
     except OSError as exc:
@@ -241,11 +238,10 @@ def _toml_registration(path: Path, timeout: int | float, force: bool) -> str:
     if "subagent" in servers and not force:
         raise InstallError("error: MCP server 'subagent' already exists")
 
-    section = (
-        "[mcp_servers.subagent]\n"
-        'command = "subagent-mcp"\n'
-        f"tool_timeout_sec = {_toml_timeout(timeout)}\n"
-    )
+    entries = ['command = "subagent-mcp"', f"tool_timeout_sec = {_toml_timeout(timeout)}"]
+    if env_vars:
+        entries.append(f"env_vars = {json.dumps(list(dict.fromkeys(env_vars)))}")
+    section = "[mcp_servers.subagent]\n" + "\n".join(entries) + "\n"
     header = re.search(r"(?m)^\[mcp_servers\.subagent\]\s*(?:#.*)?\r?$", raw)
     if header:
         next_header = None
@@ -261,7 +257,7 @@ def _toml_registration(path: Path, timeout: int | float, force: bool) -> str:
         end = header.end() + next_header.start() if next_header else len(raw)
         updated = raw[:header.start()] + section + raw[end:]
     elif "subagent" in servers:
-        updated = _replace_inline_server(raw, timeout)
+        updated = _replace_inline_server(raw, "{ " + ", ".join(entries) + " }")
         if updated is None:
             raise InstallError(
                 f"error: cannot update '{path}': existing subagent entry is not a table section"
@@ -282,11 +278,11 @@ def _toml_registration(path: Path, timeout: int | float, force: bool) -> str:
 
 
 def _registration_text(
-    path: Path, harness: str, timeout_seconds: int | float, force: bool
+    path: Path, harness: str, timeout_seconds: int | float, force: bool, env_vars: tuple[str, ...],
 ) -> str:
     server = _server_config(harness, timeout_seconds)
     if harness == "codex":
-        return _toml_registration(path, timeout_seconds, force)
+        return _toml_registration(path, timeout_seconds, force, env_vars)
     return _json_registration(path, server, force)
 
 
@@ -328,10 +324,14 @@ def install(
     target: Path,
     timeout_seconds: int | float,
     force: bool = False,
+    env_vars: tuple[str, ...] = (),
 ) -> InstallResult:
     """Install prompt files and merge one MCP registration for a harness."""
-    skills = _source_skills()
-    files = _managed_files(target, harness, skills)
+    if env_vars and harness != "codex":
+        raise InstallError("error: --env-var is supported only with --for codex")
+    if any(not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", name) for name in env_vars):
+        raise InstallError("error: --env-var requires a variable name without a value")
+    files = {} if harness == "generic" else _managed_files(target, harness, _source_skills())
     registration = target / (
         ".codex/config.toml" if harness == "codex"
         else ".gemini/settings.json" if harness == "gemini"
@@ -348,7 +348,7 @@ def install(
                     f"error: file '{path}' already exists; use --force to overwrite"
                 )
     registration_content = _registration_text(
-        registration, harness, timeout_seconds, force
+        registration, harness, timeout_seconds, force, env_vars
     )
 
     written: list[Path] = []

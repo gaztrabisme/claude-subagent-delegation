@@ -71,7 +71,8 @@ REQUIRED: dict[str, set[str]] = {
 OPTIONAL: dict[str, set[str]] = {
     "run": {"cost", "native_usage", "uat", "usage_unreported", "credits",
             "credits_unit", "cash_usd", "turn_usage", "extra", "needs_human",
-            "human_action", "plan_id", "verification_note"},
+            "human_action", "plan_id", "verification_note", "lane_pick",
+            "end_status", "status_version"},
     "delegation": {"stopped_because", "test_writer", "uat"},
 }
 

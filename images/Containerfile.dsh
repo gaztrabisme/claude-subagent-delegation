@@ -1,0 +1,32 @@
+# subagent-dsh:v1 - EXPERIMENTAL worker image: DeepSeek Harness (dsh) for the contained dsh lane.
+# Built only by `subagent vm build-images --only dsh`. dsh comes from npm with `npm ci
+# --ignore-scripts` from the pinned lockfile; the pinned version and sha512 are checked against
+# the lockfile first. No install script, no fetch tool. The VM is the boundary: no guard plugin.
+ARG BASE_IMAGE
+ARG DSH_VERSION
+ARG DSH_INTEGRITY
+FROM ${BASE_IMAGE}
+ARG DSH_VERSION
+ARG DSH_INTEGRITY
+USER root
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends python3 \
+    && apt-get clean \
+    && find /var/lib/apt/lists -type f -delete
+COPY dsh-package.json /opt/dsh/package.json
+COPY dsh-package-lock.json /opt/dsh/package-lock.json
+RUN grep -qF -- "\"integrity\": \"${DSH_INTEGRITY}\"" /opt/dsh/package-lock.json \
+    && grep -qF -- "/dsh-${DSH_VERSION}.tgz\"" /opt/dsh/package-lock.json
+RUN cd /opt/dsh \
+    && npm ci --ignore-scripts --no-audit --no-fund \
+    && npm cache clean --force \
+    && ln -s /opt/dsh/node_modules/.bin/dsh /usr/local/bin/dsh \
+    && printf '%s\n' "${DSH_VERSION}" > /usr/local/share/dsh-version
+RUN userdel -r node \
+    && groupadd -g 1000 worker \
+    && useradd -u 1000 -g 1000 -m -d /home/worker -s /bin/sh worker
+COPY subagent-dsh /usr/local/bin/subagent-dsh
+COPY subagent-canary /usr/local/bin/subagent-canary
+RUN chmod 0755 /usr/local/bin/subagent-dsh /usr/local/bin/subagent-canary
+USER 1000:1000
+WORKDIR /workspace

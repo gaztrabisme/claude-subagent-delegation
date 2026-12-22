@@ -3,6 +3,8 @@
 [base]
 claude = "node:22-slim@sha256:be979e5523c76fa4d5ca4ebd3099078f220aa47ec39c48ad5b5df9314debd6eb"
 verify_py = "node:22-slim@sha256:be979e5523c76fa4d5ca4ebd3099078f220aa47ec39c48ad5b5df9314debd6eb"
+# EXPERIMENTAL dsh image base: dsh needs Node >= 24.9.
+dsh = "node:24-slim@sha256:f3690d9da7fcdea20facb2f14f08cbd0f6e442164d8b4bae44f11e850597b48f"
 
 [claude]
 version = "2.1.332"
@@ -22,3 +24,16 @@ version = "8.3.4"
 version = "1.5.26"
 url = "https://storage.googleapis.com/antigravity-public/antigravity-cli/1.5.26-5842117080252416/linux-arm/cli_linux_arm64.tar.gz"
 sha512 = "e4c21ab9f2d4e201f987eac13a57a984874d5ac5baea8f8aed7a976bd218f1a691c6cb6ac67aa9316f1653c4da83bc1df2d44748d00b4748cfe507ee5f0c7f4a"
+
+# v2.1 login lane: built only with `subagent vm build-images --only codex`.
+# OpenAI's linux arm64 musl release tarball; the build checks the sha256 (the release asset
+# digest) before unpacking.
+[codex]
+version = "0.160.1"
+url = "https://github.com/openai/codex/releases/download/rust-v0.160.1/codex-aarch64-unknown-linux-musl.tar.gz"
+sha256 = "f54dc5852042445bf41da3aa31156f3cb02f52c5a1a04074de73dc5598f7e1f7"
+# EXPERIMENTAL: built only with `subagent vm build-images --only dsh`.
+# DeepSeek Harness from npm, installed with `npm ci --ignore-scripts` from images/dsh-package-lock.json.
+[dsh]
+version = "0.2.2-rc.5"
+integrity = "sha512-cNbp12tLYLUTXaVli7zwwMjzmmEVCD1PRldg4oKtXM4+lFYckcaliMS2PU/FoThB4iAN/fKOSID0nrtRZU4Gjw=="

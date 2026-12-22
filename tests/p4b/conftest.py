@@ -41,6 +41,9 @@ ROLES = {
     "anthropic": ("ANTHROPIC_BASE_URL", "ANTHROPIC_AUTH_TOKEN"),
     "gemini": ("GOOGLE_GEMINI_BASE_URL", "GEMINI_API_KEY"),
     "deepseek": ("DEEPSEEK_BASE_URL", "DEEPSEEK_API_KEY"),
+    # v2.1 login lanes (tests/v21_login).
+    "codex": ("SUBAGENT_CODEX_BASE_URL", "SUBAGENT_CODEX_KEY"),
+    "gemini-login": ("HTTPS_PROXY", "SUBAGENT_SLOT_TOKEN"),
 }
 ROLE_NAMES = frozenset(name for pair in ROLES.values() for name in pair)
 GATEWAY_URL = "http://10.77.1.1:8787"  # slot 1, the P2 default subnet base and proxy port

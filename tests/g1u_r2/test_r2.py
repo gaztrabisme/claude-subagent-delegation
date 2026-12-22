@@ -93,6 +93,8 @@ def _parallel_autopilot(tmp_path, monkeypatch, credits, *, review_credits=None):
     manifest.write_text(json.dumps({"tasks": tasks}), encoding="utf-8")
     settings = make_settings(root)
     object.__setattr__(settings.loop, "auto_review", review_credits is not None)
+    # S0 3b: no whole-suite default; these tests cover credits with an explicit check.
+    object.__setattr__(settings.loop, "test_cmd", "true")
     trace = SimpleNamespace(set_context=lambda **kw: None, delegation=lambda **rec: None)
     server = SimpleNamespace(settings=settings,
                              registry=SimpleNamespace(trace=trace, agents=lambda: []))

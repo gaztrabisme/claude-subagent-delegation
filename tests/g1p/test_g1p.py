@@ -12,7 +12,6 @@ from typing import Any
 import pytest
 
 from tests.m0._synth import assistant_record, make_usage, write_session
-from tests.owner_dash._helpers import FIX, load, ok_run, rows_by
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 PRICING = REPO_ROOT / "src" / "subagent" / "pricing.toml"
@@ -209,6 +208,8 @@ def test_guard_cli_json_carries_unpriced_models(coord_meter: Any, tmp_path: Path
 
 
 def _spend(tmp_path: Path, **total_over: Any) -> dict[str, Any]:
+    from tests.owner_dash._helpers import FIX, load, ok_run, rows_by
+
     meter = json.loads((FIX / "meter.json").read_text(encoding="utf-8"))
     meter["total"].update(total_over)
     path = tmp_path / "meter.json"
@@ -218,18 +219,21 @@ def _spend(tmp_path: Path, **total_over: Any) -> dict[str, Any]:
     return rows_by(load(out, "scorecard"), "id")["spend"]
 
 
+@pytest.mark.skipif(not (Path(__file__).resolve().parents[2] / "scripts/owner_dashboard.py").is_file(), reason="Private owner dashboard omitted from the public export")
 def test_dashboard_spend_note_names_unpriced_models(tmp_path: Path) -> None:
     row = _spend(tmp_path, unpriced_models=["claude-unknown-9"])
     assert "claude-unknown-9 unpriced" in row["note"]
     assert row["value"] == 12.35  # the priced part is still shown
 
 
+@pytest.mark.skipif(not (Path(__file__).resolve().parents[2] / "scripts/owner_dashboard.py").is_file(), reason="Private owner dashboard omitted from the public export")
 def test_dashboard_spend_note_names_several_unpriced_models(tmp_path: Path) -> None:
     row = _spend(tmp_path, unpriced_models=["alpha-model", "zeta-model"])
     assert "alpha-model" in row["note"] and "zeta-model" in row["note"]
     assert "unpriced" in row["note"]
 
 
+@pytest.mark.skipif(not (Path(__file__).resolve().parents[2] / "scripts/owner_dashboard.py").is_file(), reason="Private owner dashboard omitted from the public export")
 def test_guard_dashboard_spend_note_unchanged_when_all_priced(tmp_path: Path) -> None:
     for over in ({}, {"unpriced_models": []}):
         d = tmp_path / ("a" if not over else "b")

@@ -1,0 +1,11 @@
+{"type":"session","sessionId":"session-5b6c7d8e-9f0a-4b1c-8d2e-3f4a5b6c7d8e","cwd":"/workspace"}
+{"type":"status","phase":"turn_start"}
+{"type":"status","phase":"step_start"}
+{"type":"tool_call","callId":"toolu_1","tool":"bash","input":{"description":"echo test","command":"echo hi > /tmp/y$(id -u) && cat /tmp/y$(id -u); id; uname -m"}}
+{"type":"tool_result","callId":"toolu_1","status":"completed","result":"hi\nuid=1000(worker) gid=1000(worker) groups=1000(worker)\naarch64\n"}
+{"type":"status","phase":"step_end","usage":{"inputTokens":120,"outputTokens":6,"totalTokens":126}}
+{"type":"status","phase":"step_start"}
+{"type":"text","text":"ok"}
+{"type":"status","phase":"step_end","usage":{"inputTokens":80,"outputTokens":4,"totalTokens":84}}
+{"type":"status","phase":"turn_end","reason":{"kind":"completed"}}
+{"type":"final","sessionId":"session-5b6c7d8e-9f0a-4b1c-8d2e-3f4a5b6c7d8e","reason":{"kind":"completed"},"text":"ok"}

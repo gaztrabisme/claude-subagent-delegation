@@ -48,7 +48,13 @@ KIND_HTTP = "http"
 KIND_OMLX = "omlx"
 KIND_LLAMACPP = "llamacpp"
 
-_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *args, **kwargs):
+        # Never forward a provider credential to a redirect target.
+        return None
+
+
+_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect())
 
 
 @dataclass(frozen=True, slots=True)
@@ -59,6 +65,7 @@ class Health:
     base_url: str | None
     message: str = ""
     cold_load: bool = False
+    unreachable: bool = False
 
 
 def _http_get_once(url: str, headers: dict[str, str], timeout: float
@@ -152,7 +159,8 @@ def check_llamacpp(cfg: ProviderConfig) -> Health:
         found = _http_get(f"{cfg.base_url}/health")
         if found is not None and found[0] == 200:
             return Health(True, cfg.base_url, cold_load=_backend_stopped(found[1]))
-        return Health(False, None, f"{cfg.name}: {cfg.base_url}/health did not answer 200")
+        return Health(False, None, f"{cfg.name}: {cfg.base_url}/health did not answer 200",
+                      unreachable=found is None)
     urls = resolve_urls(cfg)
     for base in urls:
         found = _http_get(f"{base}/health")

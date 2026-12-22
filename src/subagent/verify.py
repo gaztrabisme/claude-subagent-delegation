@@ -39,6 +39,13 @@ from .process_tree import descendant_pids as _descendant_pids
 OUTPUT_TAIL_CHARS = 2000
 
 
+def is_noop_verification(command: str | None) -> bool:
+    """Recognize the documented no-check sentinel, not arbitrary shell semantics."""
+    return (command or "").strip().removesuffix(";").strip() in {
+        "", "true", ":", "/bin/true", "/usr/bin/true",
+    }
+
+
 @dataclass
 class VerificationResult:
     command: str

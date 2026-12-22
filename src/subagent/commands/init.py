@@ -174,7 +174,9 @@ def run(args: argparse.Namespace) -> int:
         return 2
     if args.yes:
         merged = seed or {}
-        merged = _include_subscription_clis(merged, detected)
+        # An explicit preset must be reproducible across different caller CLIs.
+        if args.from_example is None:
+            merged = _include_subscription_clis(merged, detected)
         return _write(merged, args)
     return _wizard(seed, args, detected)
 
@@ -184,7 +186,8 @@ def register(subparsers: argparse._SubParsersAction) -> argparse.ArgumentParser:
     parser.add_argument("--from", dest="from_example", metavar="EXAMPLE",
                         help="seed the wizard with one example")
     parser.add_argument("--yes", action="store_true",
-                        help="write --from EXAMPLE and all detected CLIs non-interactively")
+                        help="write the named preset alone, or full plus detected CLIs "
+                             "when --from is omitted")
     parser.add_argument("--force", action="store_true",
                         help="overwrite an existing config file")
     parser.add_argument("--path", metavar="PATH",

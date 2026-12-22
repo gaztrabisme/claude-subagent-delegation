@@ -26,10 +26,11 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-from . import envelope, health
+from . import container_driver, envelope, health
 from .config import log
 from .lane_state import LaneState
-from .providers.base import os_boundary_refusal, uncontained_refusal
+from .providers.base import lane_refusal, os_boundary_refusal
+from .roles import lane_family, lane_profile, lane_roles
 from .router import clip
 from .secrets import redact_secrets
 from .telemetry.cost import _offpeak_multiplier
@@ -530,7 +531,7 @@ class LaneStatusStore:
                 closed_until = until.isoformat() if isinstance(until, datetime) else None
                 reason = _reason(closure.get("code"), closure.get("message"), "lane is closed")
             driver = getattr(cfg, "driver", "") or ""
-            refusal = os_boundary_refusal(driver) or uncontained_refusal(driver)
+            refusal = os_boundary_refusal(driver) or lane_refusal(cfg)
             if refusal is not None:
                 # RR-17 or CG-1: this driver cannot run here, so the lane is
                 # closed at read time whatever the stored record says. The
@@ -583,6 +584,10 @@ class LaneStatusStore:
                 ),
                 "local": bool(getattr(cfg, "local", False)),
                 "driver": getattr(cfg, "driver", None),
+                "roles": list(lane_roles(cfg)),
+                "family": lane_family(cfg),
+                "contained": container_driver.is_container_lane(cfg),
+                "profile": lane_profile(cfg),
                 "harness_version": harness_version,
                 "harness_state": harness_state,
                 "money": _lane_money(cfg, entry, spent_since, name),

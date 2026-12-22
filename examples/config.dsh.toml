@@ -21,3 +21,17 @@ network_allow = ["api.deepseek.com"]
 model = "deepseek-flash"
 max_agents = 1
 experimental = true
+
+# EXPERIMENTAL: the same API-key lane inside the container lane. dsh runs in the
+# subagent-dsh:v1 image (build it once with `subagent vm build-images --only dsh`); the
+# worker gets a per-slot token, and the host proxy swaps it for the real key on the one
+# DeepSeek route (POST /v1/messages). Account login is refused here.
+[providers.deepseek-container]
+driver = "dsh"
+vendor = "deepseek"
+isolation = "container"
+model = "deepseek-flash"
+base_url = "https://api.deepseek.com/anthropic"
+api_key_env = "DEEPSEEK_API_KEY"
+network_allow = ["api.deepseek.com"]
+experimental = true

@@ -5,7 +5,8 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any
 
-from tests.g1f._helpers import overhead, row, scorecard, write_json
+import pytest
+
 from tests.t12._helpers import CUR, PREV, commit, entry, make_repo, out, pad, repos_file
 
 
@@ -53,7 +54,10 @@ def test_both_windows_present_still_reads(tmp_path: Path) -> None:  # guard
     assert t["tripped"] is True and t["reason"] is None
 
 
+@pytest.mark.skipif(not (Path(__file__).resolve().parents[2] / "scripts/owner_dashboard.py").is_file(), reason="Private owner dashboard omitted from the public export")
 def test_dashboard_shows_reason_for_null_previous(tmp_path: Path) -> None:  # guard: dashboard already shows a reason
+    from tests.g1f._helpers import overhead, row, scorecard, write_json
+
     reason = "no reading: no commits in the previous window"
     ov = overhead(tripwire__previous=None, tripwire__tripped=None, tripwire__cut_list=[], tripwire__reason=reason)
     data, warns = scorecard(tmp_path / "o", ["--overhead", str(write_json(tmp_path / "ov.json", ov))])
@@ -63,7 +67,10 @@ def test_dashboard_shows_reason_for_null_previous(tmp_path: Path) -> None:  # gu
     assert any(reason in w for w in warns)
 
 
+@pytest.mark.skipif(not (Path(__file__).resolve().parents[2] / "scripts/owner_dashboard.py").is_file(), reason="Private owner dashboard omitted from the public export")
 def test_dashboard_shows_reason_for_null_current(tmp_path: Path) -> None:  # guard
+    from tests.g1f._helpers import overhead, row, scorecard, write_json
+
     reason = "no reading: no commits in the current window"
     ov = overhead(tripwire__current=None, tripwire__tripped=None, tripwire__cut_list=[], tripwire__reason=reason)
     data, _ = scorecard(tmp_path / "o", ["--overhead", str(write_json(tmp_path / "ov.json", ov))])

@@ -69,6 +69,20 @@ def uncontained_refusal(driver: str) -> str | None:
     return f"the {driver} driver is refused until it runs in a container lane"
 
 
+# v2.1: drivers that have a container lane. Such a provider is refused (CG-1) unless it says
+# `isolation = "container"` explicitly; the default and `isolation = "host"` stay refused.
+CONTAINED_LANE_DRIVERS = frozenset({DRIVER_CODEX})
+
+
+def lane_refusal(cfg: object) -> str | None:
+    """CG-1 for one provider: None for an explicitly contained lane of a driver that has one."""
+    driver = getattr(cfg, "driver", "") or ""
+    extra = getattr(cfg, "extra", None) or {}
+    if driver in CONTAINED_LANE_DRIVERS and extra.get("isolation") == "container":
+        return None
+    return uncontained_refusal(driver)
+
+
 # Every driver name the config file accepts.
 DRIVERS = (
     DRIVER_CLAUDE, DRIVER_CODEX, DRIVER_DSH, DRIVER_GROK, DRIVER_ANTIGRAVITY,
@@ -116,6 +130,8 @@ class HealthSpec:
     warm: bool = False
     warm_path: str = "/v1/models"
     cold_load_seconds: float = 0.0
+    start_command: str | None = None
+    require_model: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -209,8 +225,8 @@ class ProviderConfig:
         boundary = os_boundary_refusal(self.driver)
         if boundary:
             return boundary
-        # CG-1: refused whatever `extra["auth"]` says, until a container lane.
-        uncontained = uncontained_refusal(self.driver)
+        # CG-1: refused whatever `extra["auth"]` says, unless an explicit container lane.
+        uncontained = lane_refusal(self)
         if uncontained:
             return uncontained
         if self.extra.get("auth") == "login":

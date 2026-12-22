@@ -48,7 +48,16 @@ from typing import Any
 from .amounts import checked_sum, read_amount, read_part, signed_difference
 from .config import ConfigError
 from .config import load as config_load
-from .telemetry.cost import DEFAULT_TRACES, M, Pricing, lane_rows, print_table, provider_costs
+from .telemetry.cost import (
+    DEFAULT_TRACES,
+    M,
+    Pricing,
+    lane_rows,
+    print_table,
+    provider_costs,
+    recorded_verdict,
+)
+from .verify import is_noop_verification
 
 TEMPLATE = Path(__file__).with_name("report_template.html")
 
@@ -209,6 +218,7 @@ def _run_row(rec: Mapping[str, Any], pricing: Pricing | None, cf_model: str | No
              specs: dict[str, dict[str, Any]],
              aliases: Mapping[str, str] | None = None) -> dict[str, Any]:
     usage = rec.get("usage") or {}
+    passed = recorded_verdict(rec, rec.get("verification_passed"))
     raw = rec.get("provider") or rec.get("lane") or "?"
     provider = (aliases or {}).get(raw, raw)
     bad_usage = [False]
@@ -258,7 +268,7 @@ def _run_row(rec: Mapping[str, Any], pricing: Pricing | None, cf_model: str | No
         "turns": turns_t,
         "tool_calls": raw_calls if isinstance(raw_calls, (int, float)) else None,
         "usage_invalid": bad_usage[0],
-        "verification_passed": rec.get("verification_passed"),
+        "verification_passed": passed,
         "input": input_t,
         "output": output_t,
         "cache_read": cache_read_t,
@@ -580,6 +590,13 @@ def _entry_result(item: Mapping[str, Any], run_flag: Any) -> str:
     elif status is not None and status != "done":
         return "fail"
     tests = item["tests"]
+    if (
+        isinstance(tests, Mapping)
+        and "cmd" in tests
+        and isinstance(tests["cmd"], str)
+        and is_noop_verification(tests["cmd"])
+    ):
+        return "pass" if item["lifted"] else "none"
     no_result = _round_passed(tests, False) != _round_passed(tests, True)
     if not no_result:
         return "pass" if _round_passed(tests, False) else "fail"

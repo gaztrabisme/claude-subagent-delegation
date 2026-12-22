@@ -13,6 +13,9 @@ _SECRET_PATTERNS = (
     (re.compile(r"\bgh[pousr]_(?:[A-Za-z0-9]\s*){19,}[A-Za-z0-9]\b"), "[REDACTED]"),
     (re.compile(r"\bxox[baprs]-(?:[A-Za-z0-9-]\s*){9,}[A-Za-z0-9-]\b"), "[REDACTED]"),
     (re.compile(r"\bAKIA(?:[0-9A-Z]\s*){15,}[0-9A-Z]\b"), "[REDACTED]"),
+    # Google OAuth access and offline refresh tokens (v2.1 agy token-copy lane).
+    (re.compile(r"\bya29\.[0-9A-Za-z_-]{20,}"), "[REDACTED]"),
+    (re.compile(r"(?<![0-9A-Za-z_-])1//0[0-9A-Za-z_-]{30,}"), "[REDACTED]"),
 )
 
 
